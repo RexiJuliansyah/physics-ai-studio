@@ -4,12 +4,14 @@
 Dependencies strictly flow downward. Cyclic dependencies or upward imports are forbidden.
 
 ```text
-                ┌─────────────────────────┐
-                │       sim-studio        │  (Dioxus Desktop UI, AI Client, Preview)
-                └───────────┬─────────────┘
-                            │ depends on
-             ┌──────────────┴──────────────┐
-             ▼                             ▼
+┌─────────────────────────┐   ┌─────────────────────────┐
+│        sim-cli          │   │       sim-studio        │
+│ (Phase 1: validate,     │   │ (Phase 2: Dioxus UI,    │
+│  schema, hunt, render)  │   │  AI Client, Preview)    │
+└───────────┬─────────────┘   └───────────┬─────────────┘
+            │ depends on                  │ depends on
+            ├──────────────┬──────────────┤
+            ▼              ▼              ▼
 ┌─────────────────────────┐   ┌─────────────────────────┐
 │       sim-render        │──▶│        sim-core         │
 │ (wgpu, lyon, ffmpeg)    │   │ (rapier2d, rhai, serde) │

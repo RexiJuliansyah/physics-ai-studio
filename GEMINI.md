@@ -9,6 +9,7 @@ Read and follow `AGENTS.md` as the primary engineering contract for this reposit
 4. **Visual Verification:** For `sim-studio` UI changes, verify layout via Playwright MCP or ask for a screenshot attachment (`Ctrl+V`) when diagnosing rendering/alignment issues.
 
 ## Active MCP & Skill Routing
+- **MCP Configuration:** MCP servers for Antigravity CLI are configured globally at `~/.gemini/config/mcp_config.json` (do not add a duplicate `.agents/mcp_config.json` in this repo).
 - **API Verification:** Always query `context7` MCP for current crate docs (`rapier2d`, `wgpu`, `lyon`, `rhai`, `dioxus`, `schemars`).
 - **UI Work (`sim-studio`):** Follow `PRODUCT.md`, `DESIGN.md`, and `.impeccable/surfaces/studio-workbench.md` using the `impeccable` skill.
 - **Physics / Rhai Work (`sim-core`):** Follow `.agents/rules/rust-physics.md` and the `arena-and-rhai-spec` skill.

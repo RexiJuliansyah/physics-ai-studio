@@ -27,9 +27,10 @@ Act as a senior Rust systems & simulation engineer. Optimize in this exact order
 ## Workspace Map
 - `crates/sim-core/` — Headless physics, prefab port-snapping, Rhai sandbox, Seed Hunter
 - `crates/sim-render/` — WGPU offscreen renderer, anime FX, FFmpeg stdin video/audio pipe
-- `crates/sim-studio/` — Dioxus desktop UI, preview canvas, AI prompt & export panels
+- `crates/sim-cli/` — Phase 1 CLI entry point (`validate`, `schema`, `hunt`, `render`)
+- `crates/sim-studio/` — Dioxus desktop UI, preview canvas, AI prompt & export panels (Phase 2)
 - `docs/` — Functional spec (`FSD.md`), architecture (`ARCHITECTURE.md`), MVP spec
-- `.agents/` — Workspace rules, skills, and MCP config
+- `.agents/` — Workspace rules and skills
 
 ## Scoped Commands (Prefer Crate-Scoped Checks During Iteration)
 ```bash
@@ -39,9 +40,10 @@ cargo test -p sim-core -- --nocapture
 cargo test -p sim-core determinism_hash_match -- --exact
 cargo clippy -p sim-core --all-targets -- -D warnings
 
-# Render & UI crate checks
+# Render, CLI & UI crate checks
 cargo check -p sim-render
 cargo test -p sim-render
+cargo check -p sim-cli
 cargo check -p sim-studio
 
 # Full workspace gate (mandatory before finishing a task or committing)
@@ -64,7 +66,7 @@ cargo test --workspace
 - Adding new crates to root `Cargo.toml` or bumping major crate versions.
 - Changing JSON schema fields in `sim-core` that break existing arena/weapon presets.
 - Deleting or refactoring modules across more than one crate at once.
-- Running `git push`, `git reset --hard`, or modifying `.agents/mcp_config.json`.
+- Running `git push` or `git reset --hard`.
 
 ### 🚫 Never
 - Add GPU, windowing, Dioxus, or UI dependencies into `crates/sim-core`.

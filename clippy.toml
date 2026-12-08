@@ -1,0 +1,43 @@
+# Clippy configuration — Rust 2D Physics AI Studio
+# Follows `rust-best-practices` and `AGENTS.md` safety/determinism standards.
+#
+# Pair with `[workspace.lints.clippy]` in root `Cargo.toml`:
+#   unwrap_used = "deny"
+#   expect_used = "deny"
+#   panic = "deny"
+#   dbg_macro = "deny"
+#   indexing_slicing = "warn"
+#   pedantic = { level = "warn", priority = -1 }
+
+# Minimum Supported Rust Version (Rust Edition 2024 requires 1.85+)
+msrv = "1.85"
+
+# Keep production simulation & scripting panic-free while allowing ergonomic test assertions
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-indexing-in-tests = true
+
+# Healthy function complexity & readability limits
+cognitive-complexity-threshold = 20
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 100
+type-complexity-threshold = 250
+
+# Recognize project-specific technical identifiers in rustdoc (`clippy::doc_markdown`)
+doc-valid-idents = [
+    "Rapier2D",
+    "WebGPU",
+    "WGPU",
+    "FFmpeg",
+    "FFprobe",
+    "Rhai",
+    "Dioxus",
+    "HitStop",
+    "SeedHunter",
+    "RenderSnapshot",
+    "ActionBuffer",
+    "Colosseum",
+    "..",
+]
