@@ -1,0 +1,14 @@
+# Rust build output
+/target/
+**/target/
+
+# Local environment / secrets
+.env
+.env.*
+
+# Logs
+*.log
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
