@@ -1,9 +1,27 @@
-//! Offscreen cel-shaded renderer and FFmpeg export pipeline for Rust 2D Physics AI Studio.
+//! Offscreen cel-shaded WGPU renderer, deterministic SFX synthesizer, and FFmpeg 60 FPS pipeline.
 //!
-//! Milestone 1 provides the strongly typed render configuration contract and snapshot validator
-//! while keeping GPU/WGPU and FFmpeg encoding isolated for Milestones 3 and 4.
+//! All coordinate conversion (`sim-core` meters `+Y` up -> screen pixels `+Y` down) is isolated
+//! inside [`camera`], and all colors strictly follow the grounded *Ancient Stone Colosseum*
+//! palette in `DESIGN.md`.
+
+pub mod audio;
+pub mod camera;
+pub mod error;
+pub mod export;
+pub mod fx;
+pub mod gpu;
+pub mod mesh;
+pub mod palette;
+pub mod scene;
 
 use sim_core::RenderSnapshot;
+
+pub use audio::{AUDIO_SAMPLE_RATE, AudioTrack, SAMPLES_PER_TICK};
+pub use camera::Camera2D;
+pub use error::RenderError;
+pub use export::{DEFAULT_POST_KO_TICKS, ExportOptions, ExportSummary, export_match_to_mp4};
+pub use fx::FxState;
+pub use gpu::{OffscreenRenderer, align_to_copy_row};
 
 /// Supported output video aspect ratios (60 FPS MP4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +30,23 @@ pub enum AspectRatio {
     Widescreen16x9,
     /// Vertical Shorts format (`1080x1920`).
     Vertical9x16,
+}
+
+impl AspectRatio {
+    /// Parses a CLI aspect ratio string (`"16:9"` or `"9:16"`).
+    ///
+    /// # Errors
+    /// Returns [`RenderError::InvalidConfig`] for unsupported aspect strings.
+    pub fn parse_str(value: &str) -> Result<Self, RenderError> {
+        match value.trim() {
+            "16:9" | "16x9" | "widescreen" => Ok(Self::Widescreen16x9),
+            "9:16" | "9x16" | "shorts" | "vertical" => Ok(Self::Vertical9x16),
+            other => Err(RenderError::InvalidConfig {
+                field: "aspect",
+                reason: format!("unsupported aspect ratio `{other}` (expected `16:9` or `9:16`)"),
+            }),
+        }
+    }
 }
 
 /// Configuration for deterministic offscreen rendering and FFmpeg export.

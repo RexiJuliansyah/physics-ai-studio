@@ -1,0 +1,255 @@
+//! Deterministic 48 kHz stereo PCM SFX synthesizer driven exclusively by `SimEvent` logs.
+//!
+//! Zero external WAV files and zero audio hardware dependencies: every clash, impact, wall bounce,
+//! hazard hit, and KO boom is synthesized deterministically at exact sample offset
+//! `frame_index * SAMPLES_PER_TICK` (`800` samples per 60 Hz frame = zero A/V drift).
+
+use std::f32::consts::TAU;
+use std::path::Path;
+
+use sim_core::SimEvent;
+
+use crate::error::RenderError;
+
+/// Output audio sample rate in Hz (`48_000 / 60 = 800` exact samples per video frame).
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+/// Exact number of stereo audio sample frames per 60 FPS simulation tick.
+pub const SAMPLES_PER_TICK: usize = 800;
+
+/// Deterministic offline stereo audio buffer synchronized to 60 FPS video frames.
+#[derive(Debug, Clone)]
+pub struct AudioTrack {
+    total_frames: usize,
+    /// Interleaved stereo floating-point samples `[L0, R0, L1, R1, ...]`.
+    samples: Vec<f32>,
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+impl AudioTrack {
+    /// Allocates a silent stereo buffer sized for exact `video_frame_count` 60 FPS frames.
+    #[must_use]
+    pub fn new(video_frame_count: u64) -> Self {
+        let total_frames = usize::try_from(video_frame_count)
+            .unwrap_or(0)
+            .saturating_mul(SAMPLES_PER_TICK);
+        Self {
+            total_frames,
+            samples: vec![0.0_f32; total_frames.saturating_mul(2)],
+        }
+    }
+
+    /// Returns the total number of stereo sample frames (`video_frames * 800`).
+    #[must_use]
+    pub const fn total_sample_frames(&self) -> usize {
+        self.total_frames
+    }
+
+    /// Returns the raw interleaved stereo floating-point samples (`[L, R, ...]`).
+    #[must_use]
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    /// Mixes all discrete events from a single rendered frame at exact sample offset.
+    pub fn mix_frame_events(
+        &mut self,
+        frame_index: u64,
+        events: &[SimEvent],
+        arena_half_width: f32,
+    ) {
+        let start_frame = usize::try_from(frame_index)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(SAMPLES_PER_TICK);
+        if start_frame >= self.total_frames {
+            return;
+        }
+        let inv_half_w = if arena_half_width > 0.1 {
+            1.0 / arena_half_width
+        } else {
+            0.1
+        };
+
+        for event in events {
+            match event {
+                SimEvent::Parry {
+                    position,
+                    impact_speed,
+                    ..
+                } => {
+                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
+                    let gain = (0.45 + (*impact_speed / 25.0).clamp(0.0, 0.45)).min(0.85);
+                    self.mix_parry_clang(start_frame, gain, pan);
+                }
+                SimEvent::Impact {
+                    damage, position, ..
+                } => {
+                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
+                    let gain = (0.50 + (*damage / 35.0).clamp(0.0, 0.40)).min(0.90);
+                    self.mix_impact_thud(start_frame, gain, pan);
+                }
+                SimEvent::WallBounce {
+                    position, speed, ..
+                } => {
+                    if *speed >= 1.5 {
+                        let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
+                        let gain = ((*speed / 18.0) * 0.35).clamp(0.10, 0.38);
+                        self.mix_wall_tap(start_frame, gain, pan);
+                    }
+                }
+                SimEvent::HazardHit { position, .. } => {
+                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
+                    self.mix_hazard_grind(start_frame, 0.55, pan);
+                }
+                SimEvent::Eliminated { position, .. } => {
+                    let pan = (position[0] * inv_half_w).clamp(-0.5, 0.5);
+                    self.mix_ko_boom(start_frame, 0.95, pan);
+                }
+            }
+        }
+    }
+
+    /// Writes the soft-limited 16-bit stereo 48 kHz WAV file to `path`.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::AudioEncode`] if WAV creation or writing fails.
+    pub fn write_wav(&self, path: &Path) -> Result<(), RenderError> {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer =
+            hound::WavWriter::create(path, spec).map_err(|err| RenderError::AudioEncode {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            })?;
+
+        for &sample in &self.samples {
+            // Soft limiter (`tanh`) prevents harsh clipping during dense multi-parry exchanges.
+            let limited = sample.tanh().clamp(-1.0, 1.0);
+            #[allow(clippy::cast_possible_truncation)]
+            let pcm = (limited * f32::from(i16::MAX)).round() as i16;
+            writer
+                .write_sample(pcm)
+                .map_err(|err| RenderError::AudioEncode {
+                    path: path.to_path_buf(),
+                    reason: err.to_string(),
+                })?;
+        }
+
+        writer.finalize().map_err(|err| RenderError::AudioEncode {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+        Ok(())
+    }
+
+    fn mix_parry_clang(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Metallic dual-inharmonic steel ring (~1480 Hz + 2210 Hz + 3570 Hz) with crisp attack.
+        let len = (AUDIO_SAMPLE_RATE as usize * 220) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let env = (-t * 18.0).exp();
+            let ring = (TAU * 1480.0 * t).sin() * 0.45
+                + (TAU * 2210.0 * t).sin() * 0.35
+                + (TAU * 3570.0 * t).sin() * 0.20;
+            let click = if i < 96 {
+                deterministic_noise(i as u32 ^ 0x51A7) * (1.0 - (i as f32 / 96.0)) * 0.45
+            } else {
+                0.0
+            };
+            let s = (ring * env + click) * 0.75;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_impact_thud(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Heavy downward pitch sweep (170 Hz -> 48 Hz) + short crunch transient.
+        let len = (AUDIO_SAMPLE_RATE as usize * 190) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        let mut phase = 0.0_f32;
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let freq = 48.0 + 122.0 * (-t * 28.0).exp();
+            phase += TAU * freq / (AUDIO_SAMPLE_RATE as f32);
+            let env = (-t * 16.0).exp();
+            let crunch = deterministic_noise(i as u32 ^ 0x9E37) * (-t * 55.0).exp() * 0.38;
+            let s = (phase.sin() * 0.85 + crunch) * env;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_wall_tap(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Short dry stone knock (~310 Hz).
+        let len = (AUDIO_SAMPLE_RATE as usize * 65) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let env = (-t * 62.0).exp();
+            let body =
+                (TAU * 310.0 * t).sin() * 0.65 + deterministic_noise(i as u32 ^ 0x2468) * 0.35;
+            let s = body * env;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_hazard_grind(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Metallic iron cog scrape (~420 Hz FM + grit).
+        let len = (AUDIO_SAMPLE_RATE as usize * 150) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let env = (-t * 20.0).exp();
+            let mod_sig = (TAU * 95.0 * t).sin() * 2.5;
+            let fm = (TAU * 420.0 * t + mod_sig).sin();
+            let grit = deterministic_noise(i as u32 ^ 0xC065) * 0.30;
+            let s = (fm * 0.70 + grit) * env;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_ko_boom(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Deep dramatic sub-bass KO impact (110 Hz -> 32 Hz) + metallic shimmer + stone rumble.
+        let len = (AUDIO_SAMPLE_RATE as usize * 650) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        let mut phase = 0.0_f32;
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let freq = 32.0 + 78.0 * (-t * 10.0).exp();
+            phase += TAU * freq / (AUDIO_SAMPLE_RATE as f32);
+            let sub_env = (-t * 4.5).exp();
+            let rumble = deterministic_noise(i as u32 ^ 0xDEAD) * (-t * 9.0).exp() * 0.32;
+            let chime = (TAU * 880.0 * t).sin() * (-t * 12.0).exp() * 0.25;
+            let s = phase.sin() * sub_env * 0.85 + rumble + chime;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn add_stereo(&mut self, frame_idx: usize, left: f32, right: f32) {
+        let base = frame_idx.saturating_mul(2);
+        if let Some(slot) = self.samples.get_mut(base) {
+            *slot += left;
+        }
+        if let Some(slot) = self.samples.get_mut(base + 1) {
+            *slot += right;
+        }
+    }
+}
+
+fn stereo_gains(gain: f32, pan: f32) -> (f32, f32) {
+    let p = f32::midpoint(pan.clamp(-1.0, 1.0), 1.0);
+    (gain * (1.0 - p).sqrt(), gain * p.sqrt())
+}
+
+/// Pure deterministic hash-based white noise in `[-1.0, 1.0]` (zero PRNG state needed).
+#[allow(clippy::cast_precision_loss)]
+fn deterministic_noise(n: u32) -> f32 {
+    let mut x = n.wrapping_mul(0x27D4_EB2D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    let unit = (x as f32) / (u32::MAX as f32);
+    unit * 2.0 - 1.0
+}

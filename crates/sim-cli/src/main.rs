@@ -10,7 +10,9 @@ use sim_core::{
     FIXED_DT, HuntConfig, MatchConfig, arena_config_schema, hunt_seeds, match_config_schema,
     validate_match_config, weapon_config_schema,
 };
-use sim_render::{AspectRatio, RenderConfig};
+use sim_render::{
+    AspectRatio, DEFAULT_POST_KO_TICKS, ExportOptions, RenderConfig, export_match_to_mp4,
+};
 
 /// Rust 2D Physics AI Studio — Phase 1 CLI.
 #[derive(Debug, Parser)]
@@ -59,6 +61,27 @@ enum Commands {
         #[arg(long = "out")]
         out: Option<PathBuf>,
     },
+    /// Render a deterministic 60 FPS cel-shaded MP4 video via offscreen WGPU and FFmpeg pipe.
+    Render {
+        /// Path to the JSON `MatchConfig` file to simulate and render.
+        #[arg(long = "match")]
+        match_path: PathBuf,
+        /// Deterministic simulation seed to render.
+        #[arg(long = "seed")]
+        seed: u64,
+        /// Destination `.mp4` output file path.
+        #[arg(long = "out")]
+        out: PathBuf,
+        /// Target aspect ratio (`16:9` for 1920x1080 or `9:16` for 1080x1920 Shorts).
+        #[arg(long = "aspect", default_value = "16:9")]
+        aspect: String,
+        /// Optional maximum simulation ticks before forcing stop (defaults to `max_duration_secs * 60`).
+        #[arg(long = "max-ticks")]
+        max_ticks: Option<u64>,
+        /// Disable deterministic synthesized SFX audio muxing.
+        #[arg(long = "no-audio", default_value_t = false)]
+        no_audio: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -81,6 +104,14 @@ fn main() -> Result<()> {
             top_k,
             out.as_deref(),
         ),
+        Commands::Render {
+            match_path,
+            seed,
+            out,
+            aspect,
+            max_ticks,
+            no_audio,
+        } => run_render(&match_path, seed, &out, &aspect, max_ticks, !no_audio),
     }
 }
 
@@ -217,6 +248,47 @@ fn run_hunt(
         println!("wrote {}", dest.display());
     }
 
+    Ok(())
+}
+
+fn run_render(
+    match_path: &Path,
+    seed: u64,
+    out_path: &Path,
+    aspect_str: &str,
+    max_ticks: Option<u64>,
+    enable_audio: bool,
+) -> Result<()> {
+    let aspect = AspectRatio::parse_str(aspect_str)
+        .with_context(|| format!("invalid --aspect argument `{aspect_str}`"))?;
+    let config = load_match_config(match_path)?;
+
+    let options = ExportOptions {
+        aspect,
+        max_ticks,
+        post_ko_ticks: DEFAULT_POST_KO_TICKS,
+        enable_audio,
+        out_path: out_path.to_path_buf(),
+    };
+
+    let started = Instant::now();
+    let summary = export_match_to_mp4(&config, seed, &options)
+        .with_context(|| format!("render failed for {}", match_path.display()))?;
+    let elapsed = started.elapsed();
+
+    let winner = summary.winner_id.as_deref().unwrap_or("-");
+    println!(
+        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} duration={:.2}s winner={} audio={} elapsed={:.2}s",
+        summary.out_path.display(),
+        summary.seed,
+        summary.width,
+        summary.height,
+        summary.total_frames,
+        summary.duration_secs,
+        winner,
+        if summary.audio_enabled { "on" } else { "off" },
+        elapsed.as_secs_f64()
+    );
     Ok(())
 }
 

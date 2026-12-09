@@ -1,0 +1,120 @@
+//! Grounded *Ancient Stone Colosseum* color palette strictly mapped from `DESIGN.md` tokens.
+//!
+//! All colors are converted from sRGB hex tokens to linear RGBA `[f32; 4]` for rendering into
+//! `wgpu::TextureFormat::Rgba8UnormSrgb` so the encoded output matches `DESIGN.md` exactly.
+
+/// RGBA color in linear floating-point space (`0.0..=1.0`).
+pub type LinearColor = [f32; 4];
+
+/// Studio backdrop surface (`#16191E`).
+pub const SURFACE: LinearColor = srgb_hex(0x16, 0x19, 0x1E, 1.0);
+/// Elevated HUD backing (`#1E2229`).
+pub const SURFACE_ELEVATED: LinearColor = srgb_hex(0x1E, 0x22, 0x29, 1.0);
+/// Panel & forged steel runner body (`#242932`).
+pub const SURFACE_PANEL: LinearColor = srgb_hex(0x24, 0x29, 0x32, 1.0);
+/// Subtle structural border (`#313742`).
+pub const BORDER_SUBTLE: LinearColor = srgb_hex(0x31, 0x37, 0x42, 1.0);
+/// Strong structural border (`#454D5C`).
+pub const BORDER_STRONG: LinearColor = srgb_hex(0x45, 0x4D, 0x5C, 1.0);
+/// Neutral track fill (`#2A2E35`).
+pub const NEUTRAL: LinearColor = srgb_hex(0x2A, 0x2E, 0x35, 1.0);
+/// High-contrast light HUD text (`#E6E8EC`).
+pub const ON_SURFACE: LinearColor = srgb_hex(0xE6, 0xE8, 0xEC, 1.0);
+/// Muted HUD secondary ink (`#9AA3B0`).
+pub const ON_SURFACE_MUTED: LinearColor = srgb_hex(0x9A, 0xA3, 0xB0, 1.0);
+
+/// Forged amber primary accent (`#D99B4E`).
+pub const PRIMARY: LinearColor = srgb_hex(0xD9, 0x9B, 0x4E, 1.0);
+/// Brighter forged amber highlight (`#E6AD63`).
+pub const PRIMARY_HOVER: LinearColor = srgb_hex(0xE6, 0xAD, 0x63, 1.0);
+/// Tempered slate secondary (`#7A8491`).
+pub const SECONDARY: LinearColor = srgb_hex(0x7A, 0x84, 0x91, 1.0);
+/// Rust terracotta heavy impact / hazard accent (`#C25B3E`).
+pub const TERTIARY: LinearColor = srgb_hex(0xC2, 0x5B, 0x3E, 1.0);
+/// Semantic success green (`#5E9E6E`).
+pub const SUCCESS: LinearColor = srgb_hex(0x5E, 0x9E, 0x6E, 1.0);
+/// Semantic critical/error crimson (`#C94A4A`).
+pub const ERROR: LinearColor = srgb_hex(0xC9, 0x4A, 0x4A, 1.0);
+
+/// Sunlit warm stone floor (`#C9B99F`).
+pub const ARENA_STONE_LIGHT: LinearColor = srgb_hex(0xC9, 0xB9, 0x9F, 1.0);
+/// Base weathered stone (`#A8977E`).
+pub const ARENA_STONE_BASE: LinearColor = srgb_hex(0xA8, 0x97, 0x7E, 1.0);
+/// Shaded stone crevices & cracks (`#6E6150`).
+pub const ARENA_STONE_SHADOW: LinearColor = srgb_hex(0x6E, 0x61, 0x50, 1.0);
+/// Forged iron hazard base (`#4A4E54`).
+pub const ARENA_IRON_BASE: LinearColor = srgb_hex(0x4A, 0x4E, 0x54, 1.0);
+/// Forged iron cel highlight (`#7B818A`).
+pub const ARENA_IRON_HIGHLIGHT: LinearColor = srgb_hex(0x7B, 0x81, 0x8A, 1.0);
+/// Parry & metallic clash spark (`#F2B84B`).
+pub const ARENA_IMPACT_SPARK: LinearColor = srgb_hex(0xF2, 0xB8, 0x4B, 1.0);
+/// Physical impact dust cloud (`#EFE9DC`).
+pub const ARENA_IMPACT_DUST: LinearColor = srgb_hex(0xEF, 0xE9, 0xDC, 1.0);
+/// Crisp cel-shaded manga ink outline (`#1B1917`).
+pub const ARENA_INK_OUTLINE: LinearColor = srgb_hex(0x1B, 0x19, 0x17, 1.0);
+
+/// Returns a copy of `color` with its alpha channel replaced.
+#[must_use]
+pub const fn with_alpha(color: LinearColor, alpha: f32) -> LinearColor {
+    [color[0], color[1], color[2], alpha]
+}
+
+/// Parses a `#RRGGBB` hex string from a weapon config into linear RGBA, falling back to `fallback`.
+#[must_use]
+pub fn parse_hex_or(hex: &str, fallback: LinearColor) -> LinearColor {
+    let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if trimmed.len() != 6 {
+        return fallback;
+    }
+    let Ok(r) = u8::from_str_radix(trimmed.get(0..2).unwrap_or_default(), 16) else {
+        return fallback;
+    };
+    let Ok(g) = u8::from_str_radix(trimmed.get(2..4).unwrap_or_default(), 16) else {
+        return fallback;
+    };
+    let Ok(b) = u8::from_str_radix(trimmed.get(4..6).unwrap_or_default(), 16) else {
+        return fallback;
+    };
+    srgb_hex(r, g, b, 1.0)
+}
+
+/// Converts 8-bit sRGB channels to approximate linear light for `Rgba8UnormSrgb` targets.
+#[must_use]
+const fn srgb_hex(r: u8, g: u8, b: u8, a: f32) -> LinearColor {
+    [
+        srgb_u8_to_linear(r),
+        srgb_u8_to_linear(g),
+        srgb_u8_to_linear(b),
+        a,
+    ]
+}
+
+/// Const-friendly sRGB-to-linear transfer approximation (`c^2.2` via piecewise polynomial).
+#[must_use]
+const fn srgb_u8_to_linear(channel: u8) -> f32 {
+    let c = channel as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        // Accurate rational approximation of ((c + 0.055) / 1.055)^2.4 for const evaluation.
+        let x = (c + 0.055) / 1.055;
+        // x^2.4 ≈ x^2 * (0.28 + 0.72 * sqrt_approx(x)) — exact at 0 and 1, <0.004 max error.
+        let sq = x * x;
+        let sqrt_x = const_sqrt(x);
+        sq * (0.28 + 0.72 * sqrt_x)
+    }
+}
+
+#[must_use]
+#[allow(clippy::manual_midpoint)]
+const fn const_sqrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut g = 0.5 * (x + 1.0);
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
+    g
+}

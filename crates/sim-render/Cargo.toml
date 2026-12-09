@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Offscreen 2D cel-shaded renderer and FFmpeg export pipeline (Milestone 1 stub)."
+description = "Offscreen 2D cel-shaded WGPU renderer, deterministic SFX synthesizer, and FFmpeg 60 FPS pipe."
 
 [dependencies]
 sim-core.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+hound.workspace = true
 
 [lints]
 workspace = true

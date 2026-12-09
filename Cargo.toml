@@ -28,6 +28,9 @@ sha2 = "0.11"
 thiserror = "2.0"
 clap = { version = "4.6", features = ["derive"] }
 anyhow = "1.0"
+wgpu = "31.0"
+pollster = "1.0"
+hound = "3.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
