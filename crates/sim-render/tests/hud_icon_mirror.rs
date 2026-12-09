@@ -35,6 +35,11 @@ fn mirrored_weapon_icon_is_the_exact_horizontal_reflection() {
         WeaponArchetype::HeavyCrush,
         WeaponArchetype::ChargeParry,
         WeaponArchetype::RapidSlash,
+        WeaponArchetype::BattleAxe,
+        WeaponArchetype::Spear,
+        WeaponArchetype::Shield,
+        WeaponArchetype::Bow,
+        WeaponArchetype::Wand,
     ] {
         let mut upright = MeshBuilder::with_capacity(2048, 4096);
         upright.push_weapon_icon_badge(cam, x, y, size, archetype, PRIMARY, false);

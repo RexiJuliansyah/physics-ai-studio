@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_4, PI, TAU};
 
 use sim_core::{
-    ArenaConfig, BodySnapshot, ContestantConfig, PrefabKind, RenderSnapshot, WeaponArchetype,
+    ArenaConfig, BodySnapshot, ContestantConfig, PrefabKind, ProjectileKind, RenderSnapshot,
+    WeaponArchetype,
 };
 
 use crate::camera::Camera2D;
@@ -236,6 +237,9 @@ pub fn build_scene_mesh(
         let is_flashing = fx.hit_flash_by_runner.contains_key(&body.id);
         draw_runner_and_weapon(mesh, cam, body, cfg, is_flashing, snapshot.tick);
     }
+
+    // 6.5. Deterministic flat 2D projectiles (`Arrow` & `ArcaneOrb` + short non-neon trails).
+    draw_projectiles(mesh, cam, &contestant_map, snapshot, fx);
 
     // 7. Dynamic FX (shock rings, sparks, dust puffs, floating callouts).
     draw_fx_layer(mesh, cam, fx);
@@ -732,6 +736,61 @@ fn draw_runner_and_weapon(
                 accent,
             );
         }
+        WeaponArchetype::BattleAxe => {
+            mesh.push_world_battle_axe(
+                cam,
+                body.position,
+                body_r,
+                blade_len,
+                blade_half_t,
+                body.weapon_angle,
+                accent,
+            );
+        }
+        WeaponArchetype::Spear => {
+            mesh.push_world_spear(
+                cam,
+                body.position,
+                body_r,
+                blade_len,
+                blade_half_t,
+                body.weapon_angle,
+                accent,
+            );
+        }
+        WeaponArchetype::Shield => {
+            mesh.push_world_shield(
+                cam,
+                body.position,
+                body_r,
+                blade_len,
+                blade_half_t,
+                body.weapon_angle,
+                accent,
+            );
+        }
+        WeaponArchetype::Bow => {
+            mesh.push_world_bow(
+                cam,
+                body.position,
+                body_r,
+                blade_len,
+                blade_half_t,
+                body.weapon_angle,
+                accent,
+            );
+        }
+        WeaponArchetype::Wand => {
+            mesh.push_world_wand(
+                cam,
+                body.position,
+                body_r,
+                blade_len,
+                blade_half_t,
+                body.weapon_angle,
+                accent,
+            );
+        }
     }
 
     // 2. Forged dark-steel runner ball with thick manga ink outline.
@@ -795,6 +854,49 @@ fn draw_runner_and_weapon(
         ERROR
     };
     mesh.push_screen_rect(cam, bx, by, bar_w * hp_ratio, bar_h, hp_color);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn draw_projectiles(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+) {
+    for proj in &snapshot.projectiles {
+        let accent = contestant_map
+            .get(proj.owner_id.as_str())
+            .map_or(PRIMARY, |cfg| parse_hex_or(&cfg.weapon.color_hex, PRIMARY));
+        let pos = [proj.x, proj.y];
+        match proj.kind {
+            ProjectileKind::Arrow => {
+                let angle = proj.vy.atan2(proj.vx);
+                mesh.push_world_arrow_projectile(cam, pos, proj.radius, angle, accent);
+            }
+            ProjectileKind::ArcaneOrb => {
+                // Short flat non-neon trail behind bouncing crystalline orb.
+                if let Some(samples) = fx.projectile_trails.get(&proj.id)
+                    && samples.len() >= 2
+                {
+                    let total = (samples.len() - 1) as f32;
+                    for i in 0..(samples.len() - 1) {
+                        if let (Some(&a), Some(&b)) = (samples.get(i), samples.get(i + 1)) {
+                            let frac = ((i + 1) as f32) / total;
+                            mesh.push_world_segment(
+                                cam,
+                                a,
+                                b,
+                                proj.radius * (0.45 + 0.65 * frac),
+                                with_alpha(accent, 0.42 * frac),
+                            );
+                        }
+                    }
+                }
+                mesh.push_world_arcane_orb_projectile(cam, pos, proj.radius, accent);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1941,15 +2043,15 @@ pub fn format_passive_hud_readout(
             let bonus_dmg = (body.current_damage - initial_damage).max(0.0).round();
             format!("+{bonus_dmg:.0} DMG")
         }
-        WeaponArchetype::ChargeParry => {
+        WeaponArchetype::ChargeParry => format!("PARRY {}", body.parry_count),
+        WeaponArchetype::BattleAxe => format!("EXEC {}", body.stacks),
+        WeaponArchetype::Spear => {
             let scale_ratio = (body.weapon_scale / initial_scale).clamp(1.0, 9.9);
-            if scale_ratio > 1.04 {
-                format!("REACH {scale_ratio:.1}X")
-            } else {
-                let bonus_dmg = (body.current_damage - initial_damage).max(0.0).round();
-                format!("+{bonus_dmg:.0} DMG")
-            }
+            format!("REACH {scale_ratio:.1}X")
         }
+        WeaponArchetype::Shield => format!("THORNS {}", body.stacks),
+        WeaponArchetype::Bow => format!("ARROWS {}", body.stacks),
+        WeaponArchetype::Wand => format!("ORBS {}", body.stacks),
     };
 
     PassiveHudReadout {

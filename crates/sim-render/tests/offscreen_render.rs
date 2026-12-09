@@ -1491,3 +1491,174 @@ fn arena_weapon_hilt_and_crossguard_are_visible_outside_fighter_rim()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn all_eight_weapons_and_projectiles_render_cleanly_in_9x16_and_16x9_with_safe_zone()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::{ProjectileKind, ProjectileState, build_duel_match};
+    use sim_render::scene::format_passive_hud_readout;
+
+    let matchups = [
+        ("demon_katana", "dragon_slayer", "SPIN 1.0X", "+0 DMG"),
+        ("colosseum_gladius", "executioner_axe", "PARRY 0", "EXEC 0"),
+        ("primal_spear", "aegis_shield", "REACH 1.0X", "THORNS 0"),
+        ("titan_bow", "arcane_wand", "ARROWS 0", "ORBS 0"),
+    ];
+
+    let render_9x16 = RenderConfig::new(AspectRatio::Vertical9x16);
+    let render_16x9 = RenderConfig::new(AspectRatio::Widescreen16x9);
+    let mut renderer_9x16 = OffscreenRenderer::try_new(render_9x16)?;
+    let mut renderer_16x9 = OffscreenRenderer::try_new(render_16x9)?;
+    let (w9, h9) = render_9x16.dimensions();
+    let stride9 = usize::try_from(w9)?;
+    let h9_usize = usize::try_from(h9)?;
+
+    for (left_id, right_id, expected_left_passive, expected_right_passive) in matchups {
+        let mut cfg = build_duel_match(48_243, left_id, right_id)?;
+        cfg.rules.ultimates_enabled = true;
+        let world = SimulationWorld::try_new(&cfg)?;
+        let mut snap = world.snapshot();
+        let mut fx = FxState::default();
+        fx.update_with_contestants(&snap, &cfg.contestants);
+
+        // Verify baseline [PASSIVE] HUD readouts for every one of the 8 weapons at tick 0.
+        for (id, expected) in [
+            (left_id, expected_left_passive),
+            (right_id, expected_right_passive),
+        ] {
+            let body = snap
+                .bodies
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or("missing body")?;
+            let contestant = cfg
+                .contestants
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or("missing contestant config")?;
+            let readout = format_passive_hud_readout(body, Some(contestant), &fx);
+            assert_eq!(
+                readout.passive_value, expected,
+                "tick-0 passive readout mismatch for {id}"
+            );
+        }
+
+        // Inject active Arrow and ArcaneOrb projectiles to exercise projectile rendering + trails.
+        snap.projectiles = vec![
+            ProjectileState {
+                id: 1,
+                owner_id: left_id.to_owned(),
+                kind: ProjectileKind::Arrow,
+                x: -1.5,
+                y: 1.2,
+                vx: 15.0,
+                vy: 2.0,
+                radius: 0.22,
+                damage: 9.0,
+                ttl_ticks: 90,
+                remaining_bounces: 0,
+            },
+            ProjectileState {
+                id: 2,
+                owner_id: right_id.to_owned(),
+                kind: ProjectileKind::ArcaneOrb,
+                x: 1.5,
+                y: -1.2,
+                vx: -11.0,
+                vy: 4.0,
+                radius: 0.28,
+                damage: 10.0,
+                ttl_ticks: 140,
+                remaining_bounces: 3,
+            },
+        ];
+        fx.update_with_contestants(&snap, &cfg.contestants);
+        snap.projectiles[1].x = 1.2;
+        snap.projectiles[1].y = -1.0;
+        fx.update_with_contestants(&snap, &cfg.contestants);
+
+        let rgba9 = renderer_9x16.render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?;
+        assert_eq!(rgba9.len(), stride9 * h9_usize * 4);
+        let (bg_r, bg_g, bg_b) = (rgba9[0], rgba9[1], rgba9[2]);
+        for y in 1498..h9_usize {
+            for x in 0..stride9 {
+                let idx = (y * stride9 + x) * 4;
+                assert_eq!(
+                    (rgba9[idx], rgba9[idx + 1], rgba9[idx + 2]),
+                    (bg_r, bg_g, bg_b),
+                    "9:16 bottom safe zone leaked for {left_id} vs {right_id} at ({x}, {y})"
+                );
+            }
+        }
+
+        let rgba16 = renderer_16x9.render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?;
+        let (w16, h16) = render_16x9.dimensions();
+        assert_eq!(
+            rgba16.len(),
+            usize::try_from(w16)? * usize::try_from(h16)? * 4
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn audio_projectile_sfx_is_deterministic_audible_and_clip_free() {
+    use sim_core::{ProjectileKind, SimEvent};
+
+    let events = [
+        SimEvent::ProjectileSpawned {
+            tick: 1,
+            projectile_id: 1,
+            owner_id: "titan_bow".to_owned(),
+            projectile_kind: ProjectileKind::Arrow,
+            position: [-2.0, 0.0],
+            velocity: [15.0, 0.0],
+        },
+        SimEvent::ProjectileSpawned {
+            tick: 1,
+            projectile_id: 2,
+            owner_id: "arcane_wand".to_owned(),
+            projectile_kind: ProjectileKind::ArcaneOrb,
+            position: [2.0, 0.0],
+            velocity: [-12.0, 0.0],
+        },
+        SimEvent::ProjectileHit {
+            tick: 10,
+            projectile_id: 1,
+            owner_id: "titan_bow".to_owned(),
+            target_id: "arcane_wand".to_owned(),
+            projectile_kind: ProjectileKind::Arrow,
+            damage: 9.0,
+            position: [1.5, 0.0],
+        },
+        SimEvent::ProjectileHit {
+            tick: 10,
+            projectile_id: 2,
+            owner_id: "arcane_wand".to_owned(),
+            target_id: "titan_bow".to_owned(),
+            projectile_kind: ProjectileKind::ArcaneOrb,
+            damage: 10.0,
+            position: [-1.5, 0.0],
+        },
+    ];
+
+    let mut track_a = AudioTrack::new(30);
+    let mut track_b = AudioTrack::new(30);
+    track_a.mix_frame_events(0, &events[0..2], 12.0);
+    track_a.mix_frame_events(10, &events[2..4], 12.0);
+    track_b.mix_frame_events(0, &events[0..2], 12.0);
+    track_b.mix_frame_events(10, &events[2..4], 12.0);
+
+    assert_eq!(track_a.samples(), track_b.samples());
+    let mut peak = 0.0_f32;
+    for &s in track_a.samples() {
+        assert!(s.is_finite(), "projectile SFX sample must be finite");
+        peak = peak.max(s.abs());
+    }
+    assert!(
+        peak > 0.08 && peak <= 1.5,
+        "projectile SFX should be clearly audible and controlled, peak={peak}"
+    );
+}

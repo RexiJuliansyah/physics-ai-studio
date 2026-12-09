@@ -4,10 +4,12 @@ pub mod combat;
 pub mod error;
 pub mod hunter;
 pub mod prefab;
+pub mod projectile;
 pub mod schema;
 pub mod script;
 pub mod snapshot;
 pub mod units;
+pub mod weapons;
 pub mod world;
 
 pub use combat::{
@@ -25,6 +27,12 @@ pub use prefab::{
     CompiledArena, PortSpec, ResolvedPrefab, prefab_ports, validate_and_compile_arena,
     validate_match_config,
 };
+pub use projectile::{
+    MAX_ACTIVE_PROJECTILES, MAX_PROJECTILE_BOUNCES, MAX_PROJECTILE_DAMAGE, MAX_PROJECTILE_RADIUS,
+    MAX_PROJECTILE_SPEED, MAX_PROJECTILE_TTL_TICKS, MAX_PROJECTILES_PER_RUNNER_PER_TICK,
+    MIN_PROJECTILE_DAMAGE, MIN_PROJECTILE_RADIUS, MIN_PROJECTILE_SPEED, MIN_PROJECTILE_TTL_TICKS,
+    ProjectileKind, ProjectileSpawnRequest, ProjectileState,
+};
 pub use schema::{
     ArenaConfig, ArenaTheme, ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
     DEFAULT_GAUGE_PER_IMPACT, DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS,
@@ -34,11 +42,12 @@ pub use schema::{
     match_config_schema, weapon_config_schema,
 };
 pub use script::{
-    CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS, MAX_SCRIPT_KNOCKBACK,
-    MAX_SCRIPT_SELF_DAMAGE, MAX_SCRIPT_SELF_IMPULSE, MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE,
-    MIN_WEAPON_SCALE, SCRIPT_MAX_ARRAY_SIZE, SCRIPT_MAX_CALL_LEVELS, SCRIPT_MAX_EXPR_DEPTH,
-    SCRIPT_MAX_FN_EXPR_DEPTH, SCRIPT_MAX_MAP_SIZE, SCRIPT_MAX_OPERATIONS, SCRIPT_MAX_STRING_SIZE,
-    SanitizedScriptActions, ScriptHook, ScriptRunOutcome, ScriptStateSnapshot, WeaponScriptEngine,
+    CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_BONUS_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS,
+    MAX_SCRIPT_KNOCKBACK, MAX_SCRIPT_SELF_DAMAGE, MAX_SCRIPT_SELF_IMPULSE, MAX_WEAPON_SCALE,
+    MIN_EFFECTIVE_DAMAGE, MIN_WEAPON_SCALE, SCRIPT_MAX_ARRAY_SIZE, SCRIPT_MAX_CALL_LEVELS,
+    SCRIPT_MAX_EXPR_DEPTH, SCRIPT_MAX_FN_EXPR_DEPTH, SCRIPT_MAX_MAP_SIZE, SCRIPT_MAX_OPERATIONS,
+    SCRIPT_MAX_STRING_SIZE, SanitizedScriptActions, ScriptHook, ScriptRunOutcome,
+    ScriptStateSnapshot, WeaponScriptEngine,
 };
 pub use snapshot::{
     BodySnapshot, MatchStats, PrefabSnapshot, RenderSnapshot, ScriptDiagnostic, SimEvent,
@@ -46,6 +55,10 @@ pub use snapshot::{
 pub use units::{
     DEFAULT_ARENA_HEIGHT_METERS, DEFAULT_ARENA_WIDTH_METERS, FIXED_DT, MAX_ANGULAR_SPEED,
     MAX_LINEAR_SPEED, PIXELS_PER_METER, SUBSTEP_DT, SUBSTEPS_PER_TICK, sanitize_finite,
+};
+pub use weapons::{
+    AEGIS_SHIELD_SCRIPT, ARCANE_WAND_SCRIPT, COLOSSEUM_GLADIUS_SCRIPT, EXECUTIONER_AXE_SCRIPT,
+    PRIMAL_SPEAR_SCRIPT, TITAN_BOW_SCRIPT, build_duel_match, starter_weapon_catalog,
 };
 pub use world::{
     GROUP_ARENA_HAZARD, GROUP_ARENA_WALL, GROUP_RUNNER_BODY, GROUP_WEAPON_BLADE, SimulationWorld,

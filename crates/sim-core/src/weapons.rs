@@ -1,0 +1,537 @@
+//! Starter 8-Weapon Roster catalog and deterministic duel match builder.
+
+use crate::error::SimError;
+use crate::schema::{
+    ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN, DEFAULT_GAUGE_PER_IMPACT,
+    DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS, DEMON_KATANA_SCRIPT,
+    DRAGON_GREATSWORD_SCRIPT, MatchConfig, MatchRules, PassiveSkillSpec, SCHEMA_VERSION,
+    UltimateSkillSpec, WeaponArchetype, WeaponConfig, default_colosseum_arena,
+};
+
+/// Starter Rhai script for the Colosseum Gladius (`ChargeParry` archetype).
+pub const COLOSSEUM_GLADIUS_SCRIPT: &str = "\
+fn on_weapon_impact(ctx) {
+    ctx.add_damage(0.8);
+    ctx.add_hitstop(1);
+}
+
+fn on_parry(ctx) {
+    ctx.add_spin_speed(1.4);
+    ctx.add_move_impulse(4.0);
+    ctx.add_stacks(1);
+    ctx.add_hitstop(1);
+}
+
+fn on_ultimate(ctx) {
+    ctx.add_spin_speed(6.0);
+    ctx.add_damage(4.0);
+    ctx.add_move_impulse(18.0);
+    ctx.add_hitstop(2);
+}
+
+fn on_ultimate_end(ctx) {
+    ctx.add_spin_speed(-6.0);
+    ctx.add_damage(-4.0);
+}
+";
+
+/// Starter Rhai script for the Executioner Axe (`BattleAxe` archetype).
+pub const EXECUTIONER_AXE_SCRIPT: &str = "\
+fn on_weapon_impact(ctx) {
+    ctx.add_damage(1.5);
+    ctx.add_hitstop(1);
+    let hp_ratio = ctx.target_hp_ratio();
+    if hp_ratio > 0.5 {
+        return;
+    }
+    ctx.deal_bonus_damage(6.0);
+    ctx.add_stacks(1);
+    ctx.add_hitstop(2);
+}
+
+fn on_parry(ctx) {
+    ctx.add_hitstop(1);
+}
+
+fn on_ultimate(ctx) {
+    ctx.add_damage(10.0);
+    ctx.add_weapon_scale(0.20);
+    ctx.add_hitstop(3);
+}
+
+fn on_ultimate_end(ctx) {
+    ctx.add_damage(-10.0);
+    ctx.add_weapon_scale(-0.20);
+}
+";
+
+/// Starter Rhai script for the Primal Spear (`Spear` archetype).
+pub const PRIMAL_SPEAR_SCRIPT: &str = "\
+fn on_weapon_impact(ctx) {
+    ctx.add_weapon_scale(0.10);
+    ctx.add_damage(1.0);
+    ctx.add_stacks(1);
+    ctx.add_hitstop(1);
+}
+
+fn on_parry(ctx) {
+    ctx.add_weapon_scale(0.03);
+}
+
+fn on_ultimate(ctx) {
+    ctx.add_weapon_scale(0.45);
+    ctx.add_move_impulse(20.0);
+    ctx.add_damage(4.0);
+    ctx.add_hitstop(2);
+}
+
+fn on_ultimate_end(ctx) {
+    ctx.add_weapon_scale(-0.45);
+    ctx.add_damage(-4.0);
+}
+";
+
+/// Starter Rhai script for the Aegis Shield (`Shield` archetype).
+pub const AEGIS_SHIELD_SCRIPT: &str = "\
+fn on_weapon_impact(ctx) {
+    ctx.apply_knockback(8.0);
+    ctx.add_hitstop(1);
+}
+
+fn on_parry(ctx) {
+    let thorns = 4.0;
+    let ult = ctx.is_ultimate_active();
+    if ult {
+        thorns = 8.0;
+    }
+    ctx.deal_bonus_damage(thorns);
+    ctx.add_stacks(1);
+    ctx.apply_knockback(5.0);
+    ctx.add_hitstop(1);
+}
+
+fn on_ultimate(ctx) {
+    ctx.add_weapon_scale(0.35);
+    ctx.add_damage(4.0);
+    ctx.add_hitstop(2);
+}
+
+fn on_ultimate_end(ctx) {
+    ctx.add_weapon_scale(-0.35);
+    ctx.add_damage(-4.0);
+}
+";
+
+/// Starter Rhai script for the Titan Bow (`Bow` ranged archetype).
+pub const TITAN_BOW_SCRIPT: &str = "\
+fn on_tick(ctx) {
+    let t = ctx.tick();
+    if t == 0 {
+        return;
+    }
+    let ult = ctx.is_ultimate_active();
+    let r_ult = t % 45;
+    let r_base = t % 50;
+    let fire_ult = ult && r_ult == 0;
+    if !fire_ult && r_base != 0 {
+        return;
+    }
+    let spd = 15.0;
+    let dmg = 9.0;
+    let ttl = 110;
+    if fire_ult {
+        spd = 17.0;
+        dmg = 10.0;
+        ttl = 115;
+    }
+    ctx.spawn_projectile(\"arrow\", spd, dmg, 0.22, ttl, 0);
+    ctx.add_stacks(1);
+    if !fire_ult {
+        return;
+    }
+    ctx.spawn_projectile(\"arrow\", spd, dmg, 0.22, ttl, 0);
+    ctx.add_stacks(1);
+}
+
+fn on_parry(ctx) {
+    ctx.spawn_projectile(\"arrow\", 16.5, 8.0, 0.20, 95, 0);
+    ctx.add_stacks(1);
+}
+
+fn on_ultimate(ctx) {
+    ctx.spawn_projectile(\"arrow\", 17.5, 11.0, 0.24, 120, 0);
+    ctx.spawn_projectile(\"arrow\", 17.5, 11.0, 0.24, 120, 0);
+    ctx.spawn_projectile(\"arrow\", 17.5, 11.0, 0.24, 120, 0);
+    ctx.add_stacks(3);
+    ctx.add_hitstop(2);
+}
+";
+
+/// Starter Rhai script for the Arcane Wand (`Wand` ranged archetype).
+pub const ARCANE_WAND_SCRIPT: &str = "\
+fn on_tick(ctx) {
+    let t = ctx.tick();
+    if t == 0 {
+        return;
+    }
+    let ult = ctx.is_ultimate_active();
+    let r_ult = t % 55;
+    let r_base = t % 60;
+    let fire_ult = ult && r_ult == 0;
+    if !fire_ult && r_base != 0 {
+        return;
+    }
+    let spd = 11.5;
+    let ttl = 180;
+    let bounces = 3;
+    if fire_ult {
+        spd = 12.5;
+        ttl = 200;
+        bounces = 4;
+    }
+    ctx.spawn_projectile(\"arcane_orb\", spd, 10.0, 0.28, ttl, bounces);
+    ctx.add_stacks(1);
+    if !fire_ult {
+        return;
+    }
+    ctx.spawn_projectile(\"arcane_orb\", spd, 10.0, 0.28, ttl, bounces);
+    ctx.add_stacks(1);
+}
+
+fn on_parry(ctx) {
+    ctx.spawn_projectile(\"arcane_orb\", 12.0, 8.5, 0.26, 150, 2);
+    ctx.add_stacks(1);
+}
+
+fn on_ultimate(ctx) {
+    ctx.spawn_projectile(\"arcane_orb\", 13.0, 11.0, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 13.0, 11.0, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 13.0, 11.0, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 13.0, 11.0, 0.30, 220, 4);
+    ctx.add_stacks(4);
+    ctx.add_hitstop(2);
+}
+";
+
+/// Returns the deterministic canonical Starter 8-Weapon Roster (`6` Melee + `2` Ranged).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
+    vec![
+        WeaponConfig {
+            schema_version: SCHEMA_VERSION,
+            id: "demon_katana".to_owned(),
+            display_name: "Demon Katana".to_owned(),
+            archetype: WeaponArchetype::RapidSlash,
+            base_hp: 100.0,
+            body_radius: 0.55,
+            body_mass: 2.1,
+            restitution: 0.85,
+            weapon_length: 1.6,
+            weapon_thickness: 0.16,
+            weapon_mass: 1.3,
+            base_damage: 9.0,
+            initial_angular_velocity: -12.5,
+            color_hex: "#3D4F63".to_owned(),
+            script_path: None,
+            script_source: Some(DEMON_KATANA_SCRIPT.to_owned()),
+            passive: Some(PassiveSkillSpec {
+                name: "Blood Frenzy".to_owned(),
+                hud_tag: Some("SPIN".to_owned()),
+            }),
+            ultimate: Some(UltimateSkillSpec {
+                name: "Phantom Flurry".to_owned(),
+                hud_label: Some("DASH + TURBO SPIN".to_owned()),
+                duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+            }),
+        },
+        WeaponConfig {
+            schema_version: SCHEMA_VERSION,
+            id: "dragon_slayer".to_owned(),
+            display_name: "Dragon Slayer".to_owned(),
+            archetype: WeaponArchetype::HeavyCrush,
+            base_hp: 120.0,
+            body_radius: 0.65,
+            body_mass: 4.8,
+            restitution: 0.65,
+            weapon_length: 1.8,
+            weapon_thickness: 0.28,
+            weapon_mass: 3.2,
+            base_damage: 14.0,
+            initial_angular_velocity: 5.5,
+            color_hex: "#9E3B2E".to_owned(),
+            script_path: None,
+            script_source: Some(DRAGON_GREATSWORD_SCRIPT.to_owned()),
+            passive: Some(PassiveSkillSpec {
+                name: "Crushing Momentum".to_owned(),
+                hud_tag: Some("DMG".to_owned()),
+            }),
+            ultimate: Some(UltimateSkillSpec {
+                name: "Colossus Cleave".to_owned(),
+                hud_label: Some("GIANT +8 DMG".to_owned()),
+                duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+            }),
+        },
+        WeaponConfig {
+            schema_version: SCHEMA_VERSION,
+            id: "colosseum_gladius".to_owned(),
+            display_name: "Colosseum Gladius".to_owned(),
+            archetype: WeaponArchetype::ChargeParry,
+            base_hp: 110.0,
+            body_radius: 0.58,
+            body_mass: 2.8,
+            restitution: 0.78,
+            weapon_length: 1.45,
+            weapon_thickness: 0.20,
+            weapon_mass: 1.8,
+            base_damage: 10.0,
+            initial_angular_velocity: 10.5,
+            color_hex: "#C48A3E".to_owned(),
+            script_path: None,
+            script_source: Some(COLOSSEUM_GLADIUS_SCRIPT.to_owned()),
+            passive: Some(PassiveSkillSpec {
+                name: "Parry Tempo".to_owned(),
+                hud_tag: Some("PARRY".to_owned()),
+            }),
+            ultimate: Some(UltimateSkillSpec {
+                name: "Gladiator Rush".to_owned(),
+                hud_label: Some("BLITZ + RAPID HIT".to_owned()),
+                duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+            }),
+        },
+        WeaponConfig {
+            schema_version: SCHEMA_VERSION,
+            id: "executioner_axe".to_owned(),
+            display_name: "Executioner Axe".to_owned(),
+            archetype: WeaponArchetype::BattleAxe,
+            base_hp: 118.0,
+            body_radius: 0.63,
+            body_mass: 4.2,
+            restitution: 0.68,
+            weapon_length: 1.65,
+            weapon_thickness: 0.34,
+            weapon_mass: 3.0,
+            base_damage: 13.0,
+            initial_angular_velocity: 6.2,
+            color_hex: "#C25B3E".to_owned(),
+            script_path: None,
+            script_source: Some(EXECUTIONER_AXE_SCRIPT.to_owned()),
+            passive: Some(PassiveSkillSpec {
+                name: "Execute".to_owned(),
+                hud_tag: Some("EXEC".to_owned()),
+            }),
+            ultimate: Some(UltimateSkillSpec {
+                name: "Guillotine Swing".to_owned(),
+                hud_label: Some("HEAVY +10 DMG".to_owned()),
+                duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+            }),
+        },
+        WeaponConfig {
+            schema_version: SCHEMA_VERSION,
+            id: "primal_spear".to_owned(),
+            display_name: "Primal Spear".to_owned(),
+            archetype: WeaponArchetype::Spear,
+            base_hp: 105.0,
+            body_radius: 0.56,
+            body_mass: 2.5,
+            restitution: 0.78,
+            weapon_length: 1.95,
+            weapon_thickness: 0.15,
+            weapon_mass: 1.7,
+            base_damage: 10.0,
+            initial_angular_velocity: 8.8,
+            color_hex: "#5E9E6E".to_owned(),
+            script_path: None,
+            script_source: Some(PRIMAL_SPEAR_SCRIPT.to_owned()),
+            passive: Some(PassiveSkillSpec {
+                name: "Long Reach".to_owned(),
+                hud_tag: Some("REACH".to_owned()),
+            }),
+            ultimate: Some(UltimateSkillSpec {
+                name: "Impale Charge".to_owned(),
+                hud_label: Some("LONG REACH + DASH".to_owned()),
+                duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+            }),
+        },
+        WeaponConfig {
+            schema_version: SCHEMA_VERSION,
+            id: "aegis_shield".to_owned(),
+            display_name: "Aegis Shield".to_owned(),
+            archetype: WeaponArchetype::Shield,
+            base_hp: 145.0,
+            body_radius: 0.66,
+            body_mass: 5.2,
+            restitution: 0.72,
+            weapon_length: 1.20,
+            weapon_thickness: 0.42,
+            weapon_mass: 3.4,
+            base_damage: 8.0,
+            initial_angular_velocity: -7.0,
+            color_hex: "#7A8491".to_owned(),
+            script_path: None,
+            script_source: Some(AEGIS_SHIELD_SCRIPT.to_owned()),
+            passive: Some(PassiveSkillSpec {
+                name: "Iron Thorns".to_owned(),
+                hud_tag: Some("THORNS".to_owned()),
+            }),
+            ultimate: Some(UltimateSkillSpec {
+                name: "Aegis Bastion".to_owned(),
+                hud_label: Some("IRON WALL + THORNS".to_owned()),
+                duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+            }),
+        },
+        WeaponConfig {
+            schema_version: SCHEMA_VERSION,
+            id: "titan_bow".to_owned(),
+            display_name: "Titan Bow".to_owned(),
+            archetype: WeaponArchetype::Bow,
+            base_hp: 96.0,
+            body_radius: 0.54,
+            body_mass: 2.0,
+            restitution: 0.88,
+            weapon_length: 1.15,
+            weapon_thickness: 0.24,
+            weapon_mass: 1.2,
+            base_damage: 6.0,
+            initial_angular_velocity: 7.5,
+            color_hex: "#4A7C6F".to_owned(),
+            script_path: None,
+            script_source: Some(TITAN_BOW_SCRIPT.to_owned()),
+            passive: Some(PassiveSkillSpec {
+                name: "Hunter Shot".to_owned(),
+                hud_tag: Some("ARROW".to_owned()),
+            }),
+            ultimate: Some(UltimateSkillSpec {
+                name: "Arrow Volley".to_owned(),
+                hud_label: Some("3X ARROW VOLLEY".to_owned()),
+                duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+            }),
+        },
+        WeaponConfig {
+            schema_version: SCHEMA_VERSION,
+            id: "arcane_wand".to_owned(),
+            display_name: "Arcane Wand".to_owned(),
+            archetype: WeaponArchetype::Wand,
+            base_hp: 94.0,
+            body_radius: 0.53,
+            body_mass: 1.9,
+            restitution: 0.88,
+            weapon_length: 1.25,
+            weapon_thickness: 0.16,
+            weapon_mass: 1.0,
+            base_damage: 6.0,
+            initial_angular_velocity: -8.0,
+            color_hex: "#86628E".to_owned(),
+            script_path: None,
+            script_source: Some(ARCANE_WAND_SCRIPT.to_owned()),
+            passive: Some(PassiveSkillSpec {
+                name: "Ricochet Orb".to_owned(),
+                hud_tag: Some("ORB".to_owned()),
+            }),
+            ultimate: Some(UltimateSkillSpec {
+                name: "Arcane Barrage".to_owned(),
+                hud_label: Some("RICOCHET ORBS".to_owned()),
+                duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+            }),
+        },
+    ]
+}
+
+/// Builds a ready-to-run Colosseum duel [`MatchConfig`] pairing `left_weapon_id` (west spawn, `x < 0`)
+/// against `right_weapon_id` (east spawn, `x > 0`).
+///
+/// Mirror matchups (`left_weapon_id == right_weapon_id`) receive distinct `_left` / `_right`
+/// contestant identifiers automatically.
+///
+/// # Errors
+/// Returns [`SimError::UnknownWeaponId`] if either weapon ID is not present in
+/// [`starter_weapon_catalog`].
+pub fn build_duel_match(
+    seed: u64,
+    left_weapon_id: &str,
+    right_weapon_id: &str,
+) -> Result<MatchConfig, SimError> {
+    let catalog = starter_weapon_catalog();
+    let available = catalog
+        .iter()
+        .map(|w| w.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let left_weapon = catalog
+        .iter()
+        .find(|w| w.id == left_weapon_id)
+        .cloned()
+        .ok_or_else(|| SimError::UnknownWeaponId {
+            id: left_weapon_id.to_owned(),
+            available: available.clone(),
+        })?;
+    let mut right_weapon = catalog
+        .iter()
+        .find(|w| w.id == right_weapon_id)
+        .cloned()
+        .ok_or_else(|| SimError::UnknownWeaponId {
+            id: right_weapon_id.to_owned(),
+            available,
+        })?;
+
+    // Ensure opposing initial spin direction on mirror matchups so clashes stay lively.
+    if left_weapon_id == right_weapon_id {
+        right_weapon.initial_angular_velocity = -left_weapon.initial_angular_velocity;
+    }
+
+    let (left_id, right_id) = if left_weapon_id == right_weapon_id {
+        (
+            format!("{left_weapon_id}_left"),
+            format!("{right_weapon_id}_right"),
+        )
+    } else {
+        (left_weapon.id.clone(), right_weapon.id.clone())
+    };
+
+    Ok(MatchConfig {
+        schema_version: SCHEMA_VERSION,
+        seed,
+        max_duration_secs: 90.0,
+        arena: default_colosseum_arena(),
+        contestants: vec![
+            ContestantConfig {
+                id: left_id,
+                spawn_node_id: "spawn_west".to_owned(),
+                weapon: left_weapon,
+                ultimate_override: None,
+            },
+            ContestantConfig {
+                id: right_id,
+                spawn_node_id: "spawn_east".to_owned(),
+                weapon: right_weapon,
+                ultimate_override: None,
+            },
+        ],
+        rules: MatchRules::default(),
+    })
+}

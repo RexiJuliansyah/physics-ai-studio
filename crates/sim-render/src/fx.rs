@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 
-use sim_core::{ContestantConfig, FIXED_DT, RenderSnapshot, SimEvent};
+use sim_core::{ContestantConfig, FIXED_DT, ProjectileKind, RenderSnapshot, SimEvent};
 
 use crate::palette::{LinearColor, PRIMARY, parse_hex_or};
 
 /// Maximum historical weapon samples retained per runner for 2D arc slash trails.
 pub const MAX_TRAIL_SAMPLES: usize = 7;
+/// Maximum historical positions retained per active projectile for short non-neon trails.
+pub const MAX_PROJECTILE_TRAIL_SAMPLES: usize = 5;
 
 /// Per-runner tick-0 baseline and live weapon spin speed tracked deterministically for HUD readouts.
 #[derive(Debug, Clone, Copy)]
@@ -137,6 +139,8 @@ pub struct FxState {
     pub callouts: Vec<Callout>,
     /// Per-runner historical weapon poses for semi-transparent 2D arc slash trails (`BTreeMap` for determinism).
     pub weapon_trails: BTreeMap<String, VecDeque<WeaponTrailSample>>,
+    /// Per-projectile historical positions for short flat 2D trails (`BTreeMap` for determinism).
+    pub projectile_trails: BTreeMap<u64, VecDeque<[f32; 2]>>,
     /// Per-runner initial baselines and live weapon spin speed (`BTreeMap` for determinism).
     pub runner_baselines: BTreeMap<String, RunnerHudBaseline>,
     /// Remaining hit-flash ticks keyed by contestant ID (`BTreeMap` for determinism).
@@ -321,6 +325,19 @@ impl FxState {
                 trail.pop_front();
             }
         }
+
+        // Record short deterministic projectile trails and prune despawned projectile IDs.
+        let mut active_proj_ids = std::collections::BTreeSet::new();
+        for proj in &snapshot.projectiles {
+            active_proj_ids.insert(proj.id);
+            let trail = self.projectile_trails.entry(proj.id).or_default();
+            trail.push_back([proj.x, proj.y]);
+            while trail.len() > MAX_PROJECTILE_TRAIL_SAMPLES {
+                trail.pop_front();
+            }
+        }
+        self.projectile_trails
+            .retain(|id, _| active_proj_ids.contains(id));
 
         // Ingest new discrete events deterministically.
         for (idx, event) in snapshot.events.iter().enumerate() {
@@ -515,6 +532,42 @@ impl FxState {
                         16,
                         ParticleKind::DustPuff,
                         seed_phase,
+                    );
+                }
+                SimEvent::ProjectileSpawned {
+                    projectile_kind,
+                    position,
+                    ..
+                } => {
+                    let kind = match projectile_kind {
+                        ProjectileKind::Arrow => ParticleKind::DustPuff,
+                        ProjectileKind::ArcaneOrb => ParticleKind::ParrySpark,
+                    };
+                    self.spawn_burst(*position, 4, 2.8, 0.11, 10, kind, seed_phase);
+                }
+                SimEvent::ProjectileHit {
+                    target_id,
+                    damage,
+                    position,
+                    ..
+                } => {
+                    self.shake_intensity = self.shake_intensity.max(0.32);
+                    self.hit_flash_by_runner.insert(target_id.clone(), 6);
+                    self.spawn_burst(
+                        *position,
+                        8,
+                        7.2,
+                        0.15,
+                        16,
+                        ParticleKind::ImpactChip,
+                        seed_phase,
+                    );
+                    let dmg_display = damage.round().max(1.0);
+                    self.push_callout_non_overlapping(
+                        format!("-{dmg_display:.0}"),
+                        [position[0], position[1] + 0.65],
+                        22,
+                        CalloutKind::Damage,
                     );
                 }
             }

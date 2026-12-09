@@ -14,6 +14,12 @@ use rhai::packages::{CorePackage, Package};
 use rhai::{AST, Dynamic, Engine, Scope};
 
 use crate::error::SimError;
+use crate::projectile::{
+    MAX_PROJECTILE_BOUNCES, MAX_PROJECTILE_DAMAGE, MAX_PROJECTILE_RADIUS, MAX_PROJECTILE_SPEED,
+    MAX_PROJECTILE_TTL_TICKS, MAX_PROJECTILES_PER_RUNNER_PER_TICK, MIN_PROJECTILE_DAMAGE,
+    MIN_PROJECTILE_RADIUS, MIN_PROJECTILE_SPEED, MIN_PROJECTILE_TTL_TICKS, ProjectileKind,
+    ProjectileSpawnRequest,
+};
 use crate::units::{MAX_ANGULAR_SPEED, sanitize_finite};
 
 /// Hard operation limit per hook invocation to prevent infinite loops (`loop {}`).
@@ -57,6 +63,9 @@ pub const MAX_SCRIPT_SELF_IMPULSE: f32 = 35.0;
 
 /// Maximum self-damage a script may inflict per hook.
 pub const MAX_SCRIPT_SELF_DAMAGE: f32 = 50.0;
+
+/// Maximum bonus target damage (e.g. Execute / Thorns) a script may inflict per hook.
+pub const MAX_SCRIPT_BONUS_DAMAGE: f32 = 25.0;
 
 /// Maximum hit-stop ticks a script may request per hook.
 pub const MAX_SCRIPT_HITSTOP_TICKS: u32 = 10;
@@ -117,6 +126,8 @@ pub struct ScriptStateSnapshot {
     pub ultimate_gauge: f32,
     /// Runner remaining active Ultimate Skill ticks (`0` when inactive).
     pub ultimate_active_ticks: u32,
+    /// Target (or nearest living opponent) HP ratio in `0.0..=1.0` (`1.0` if none).
+    pub target_hp_ratio: f32,
     /// World X coordinate of the triggering contact (or runner position for `on_tick`).
     pub hit_x: f32,
     /// World Y coordinate of the triggering contact (or runner position for `on_tick`).
@@ -127,7 +138,7 @@ pub struct ScriptStateSnapshot {
     pub tick: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum BufferedAction {
     AddDamage(f64),
     AddSpinSpeed(f64),
@@ -135,9 +146,18 @@ enum BufferedAction {
     SetWeaponScale(f64),
     AddStacks(i64),
     SelfDamage(f64),
+    DealBonusDamage(f64),
     ApplyKnockback(f64),
     AddMoveImpulse(f64),
     AddHitstop(i64),
+    SpawnProjectile {
+        kind: String,
+        speed: Option<f64>,
+        damage: Option<f64>,
+        radius: Option<f64>,
+        ttl_ticks: Option<i64>,
+        max_bounces: Option<i64>,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -171,12 +191,16 @@ pub struct SanitizedScriptActions {
     pub stacks_delta: i32,
     /// Non-negative self-damage to apply to the script owner.
     pub self_damage: f32,
+    /// Non-negative bonus target damage (Execute / Thorns) clamped to `[0.0, MAX_SCRIPT_BONUS_DAMAGE]`.
+    pub bonus_target_damage: f32,
     /// Non-negative bonus knockback impulse magnitude.
     pub bonus_knockback: f32,
     /// Non-negative self-movement dash impulse magnitude directed toward nearest living opponent.
     pub self_impulse: f32,
     /// Additional hit-stop ticks requested.
     pub hitstop_ticks: u32,
+    /// Sanitized projectile spawn requests capped to `MAX_PROJECTILES_PER_RUNNER_PER_TICK`.
+    pub projectile_spawns: Vec<ProjectileSpawnRequest>,
     /// Non-fatal sanitization warnings (e.g., rejected `NaN` or `Inf` values).
     pub warnings: Vec<String>,
 }
@@ -289,6 +313,18 @@ fn apply_buffered_action(out: &mut SanitizedScriptActions, action: BufferedActio
                     .push(format!("rejected non-finite self_damage({val})"));
             }
         }
+        BufferedAction::DealBonusDamage(val) => {
+            if !val.is_finite() || val <= 0.0 {
+                out.warnings
+                    .push(format!("rejected invalid deal_bonus_damage({val})"));
+            } else if let Some(clean) = sanitize_f64_to_f32(val, 0.0, MAX_SCRIPT_BONUS_DAMAGE) {
+                out.bonus_target_damage =
+                    (out.bonus_target_damage + clean).clamp(0.0, MAX_SCRIPT_BONUS_DAMAGE);
+            } else {
+                out.warnings
+                    .push(format!("rejected non-finite deal_bonus_damage({val})"));
+            }
+        }
         BufferedAction::ApplyKnockback(val) => {
             if let Some(clean) = sanitize_f64_to_f32(val, 0.0, MAX_SCRIPT_KNOCKBACK) {
                 out.bonus_knockback =
@@ -314,6 +350,83 @@ fn apply_buffered_action(out: &mut SanitizedScriptActions, action: BufferedActio
                 .saturating_add(clamped)
                 .min(MAX_SCRIPT_HITSTOP_TICKS);
         }
+        BufferedAction::SpawnProjectile {
+            kind,
+            speed,
+            damage,
+            radius,
+            ttl_ticks,
+            max_bounces,
+        } => sanitize_spawn_projectile(out, &kind, speed, damage, radius, ttl_ticks, max_bounces),
+    }
+}
+
+fn sanitize_spawn_projectile(
+    out: &mut SanitizedScriptActions,
+    kind: &str,
+    speed: Option<f64>,
+    damage: Option<f64>,
+    radius: Option<f64>,
+    ttl_ticks: Option<i64>,
+    max_bounces: Option<i64>,
+) {
+    let Some(parsed_kind) = ProjectileKind::parse_str(kind) else {
+        out.warnings
+            .push(format!("rejected unknown projectile kind `{kind}`"));
+        return;
+    };
+    let Some(clean_speed) =
+        speed.and_then(|v| sanitize_f64_to_f32(v, MIN_PROJECTILE_SPEED, MAX_PROJECTILE_SPEED))
+    else {
+        out.warnings.push(format!(
+            "rejected non-finite spawn_projectile speed ({speed:?})"
+        ));
+        return;
+    };
+    let Some(clean_damage) =
+        damage.and_then(|v| sanitize_f64_to_f32(v, MIN_PROJECTILE_DAMAGE, MAX_PROJECTILE_DAMAGE))
+    else {
+        out.warnings.push(format!(
+            "rejected non-finite spawn_projectile damage ({damage:?})"
+        ));
+        return;
+    };
+    let Some(clean_radius) =
+        radius.and_then(|v| sanitize_f64_to_f32(v, MIN_PROJECTILE_RADIUS, MAX_PROJECTILE_RADIUS))
+    else {
+        out.warnings.push(format!(
+            "rejected non-finite spawn_projectile radius ({radius:?})"
+        ));
+        return;
+    };
+    let Some(raw_ttl) = ttl_ticks else {
+        out.warnings
+            .push("rejected invalid spawn_projectile ttl_ticks".to_owned());
+        return;
+    };
+    let Some(raw_bounces) = max_bounces else {
+        out.warnings
+            .push("rejected invalid spawn_projectile max_bounces".to_owned());
+        return;
+    };
+    let clean_ttl = u32::try_from(raw_ttl.clamp(
+        i64::from(MIN_PROJECTILE_TTL_TICKS),
+        i64::from(MAX_PROJECTILE_TTL_TICKS),
+    ))
+    .unwrap_or(MIN_PROJECTILE_TTL_TICKS);
+    let clean_bounces =
+        u8::try_from(raw_bounces.clamp(0, i64::from(MAX_PROJECTILE_BOUNCES))).unwrap_or(0);
+
+    let max_per_hook = usize::try_from(MAX_PROJECTILES_PER_RUNNER_PER_TICK).unwrap_or(5);
+    if out.projectile_spawns.len() < max_per_hook {
+        out.projectile_spawns.push(ProjectileSpawnRequest {
+            kind: parsed_kind,
+            speed: clean_speed,
+            damage: clean_damage,
+            radius: clean_radius,
+            ttl_ticks: clean_ttl,
+            max_bounces: clean_bounces,
+        });
     }
 }
 
@@ -488,6 +601,9 @@ fn register_script_context(engine: &mut Engine) {
     engine.register_fn("is_ultimate_active", |ctx: &mut ScriptContext| {
         ctx.state.ultimate_active_ticks > 0
     });
+    engine.register_fn("target_hp_ratio", |ctx: &mut ScriptContext| {
+        f64::from(ctx.state.target_hp_ratio)
+    });
     engine.register_fn("hit_x", |ctx: &mut ScriptContext| {
         f64::from(ctx.state.hit_x)
     });
@@ -499,6 +615,10 @@ fn register_script_context(engine: &mut Engine) {
         i64::try_from(ctx.state.tick).unwrap_or(i64::MAX)
     });
 
+    register_script_mutators(engine);
+}
+
+fn register_script_mutators(engine: &mut Engine) {
     // Bounded mutation recorders (float + integer overloads for ergonomic scripting).
     engine.register_fn("add_damage", |ctx: &mut ScriptContext, delta: f64| {
         ctx.record(BufferedAction::AddDamage(delta));
@@ -554,6 +674,64 @@ fn register_script_context(engine: &mut Engine) {
     engine.register_fn("add_hitstop", |ctx: &mut ScriptContext, ticks: i64| {
         ctx.record(BufferedAction::AddHitstop(ticks));
     });
+
+    engine.register_fn(
+        "deal_bonus_damage",
+        |ctx: &mut ScriptContext, amount: f64| {
+            ctx.record(BufferedAction::DealBonusDamage(amount));
+        },
+    );
+    engine.register_fn(
+        "deal_bonus_damage",
+        |ctx: &mut ScriptContext, amount: i64| {
+            #[allow(clippy::cast_precision_loss)]
+            ctx.record(BufferedAction::DealBonusDamage(amount as f64));
+        },
+    );
+
+    engine.register_fn(
+        "spawn_projectile",
+        |ctx: &mut ScriptContext,
+         kind: &str,
+         speed: Dynamic,
+         damage: Dynamic,
+         radius: Dynamic,
+         ttl_ticks: Dynamic,
+         max_bounces: Dynamic| {
+            ctx.record(BufferedAction::SpawnProjectile {
+                kind: kind.to_owned(),
+                speed: dynamic_to_f64(&speed),
+                damage: dynamic_to_f64(&damage),
+                radius: dynamic_to_f64(&radius),
+                ttl_ticks: dynamic_to_i64(&ttl_ticks),
+                max_bounces: dynamic_to_i64(&max_bounces),
+            });
+        },
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn dynamic_to_f64(val: &Dynamic) -> Option<f64> {
+    if let Ok(f) = val.as_float() {
+        Some(f)
+    } else if let Ok(i) = val.as_int() {
+        Some(i as f64)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn dynamic_to_i64(val: &Dynamic) -> Option<i64> {
+    if let Ok(i) = val.as_int() {
+        Some(i)
+    } else if let Ok(f) = val.as_float()
+        && f.is_finite()
+    {
+        Some(f.round().clamp(-1e9, 1e9) as i64)
+    } else {
+        None
+    }
 }
 
 const _: () = {

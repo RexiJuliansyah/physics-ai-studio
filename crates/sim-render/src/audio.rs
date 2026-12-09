@@ -7,7 +7,7 @@
 use std::f32::consts::TAU;
 use std::path::Path;
 
-use sim_core::SimEvent;
+use sim_core::{ProjectileKind, SimEvent};
 
 use crate::error::RenderError;
 
@@ -125,6 +125,30 @@ impl AudioTrack {
                     self.mix_ultimate_gong(start_frame, 0.85, pan);
                 }
                 SimEvent::UltimateEnded { .. } => {}
+                SimEvent::ProjectileSpawned {
+                    projectile_kind,
+                    position,
+                    ..
+                } => {
+                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
+                    match projectile_kind {
+                        ProjectileKind::Arrow => self.mix_bow_twang(start_frame, 0.42, pan),
+                        ProjectileKind::ArcaneOrb => self.mix_arcane_cast(start_frame, 0.36, pan),
+                    }
+                }
+                SimEvent::ProjectileHit {
+                    projectile_kind,
+                    damage,
+                    position,
+                    ..
+                } => {
+                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
+                    let gain = (0.38 + (*damage / 30.0).clamp(0.0, 0.35)).min(0.75);
+                    match projectile_kind {
+                        ProjectileKind::Arrow => self.mix_arrow_hit(start_frame, gain, pan),
+                        ProjectileKind::ArcaneOrb => self.mix_arcane_hit(start_frame, gain, pan),
+                    }
+                }
             }
         }
     }
@@ -294,6 +318,76 @@ impl AudioTrack {
                 0.0
             };
             let s = (bronze * body_env * 0.88 + chime + strike) * 0.85;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_bow_twang(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Crisp taut bowstring twang (245 Hz -> 145 Hz) + brief feathered air whoosh (~110 ms).
+        let len = (AUDIO_SAMPLE_RATE as usize * 110) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        let mut phase = 0.0_f32;
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let freq = 145.0 + 100.0 * (-t * 28.0).exp();
+            phase += TAU * freq / (AUDIO_SAMPLE_RATE as f32);
+            let env = (-t * 24.0).exp();
+            let string_sig = phase.sin() * 0.65 + (phase * 2.0).sin() * 0.25;
+            let whoosh = deterministic_noise(i as u32 ^ 0xB077) * (-t * 48.0).exp() * 0.22;
+            let s = (string_sig * env + whoosh) * 0.78;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_arcane_cast(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Soft crystalline arcane chime triad (660 Hz / 990 Hz / 1320 Hz, ~140 ms).
+        let len = (AUDIO_SAMPLE_RATE as usize * 140) / 1000;
+        let attack = (AUDIO_SAMPLE_RATE as usize * 6) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let att = if i < attack {
+                (i as f32) / (attack.max(1) as f32)
+            } else {
+                1.0
+            };
+            let env = att * (-t * 19.0).exp();
+            let chime = (TAU * 660.0 * t).sin() * 0.48
+                + (TAU * 990.0 * t).sin() * 0.32
+                + (TAU * 1320.0 * t).sin() * 0.20;
+            let s = chime * env * 0.72;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_arrow_hit(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Sharp piercer thunk (~95 ms, crisp wood/stone thwack + short transient).
+        let len = (AUDIO_SAMPLE_RATE as usize * 95) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        let mut phase = 0.0_f32;
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let freq = 95.0 + 185.0 * (-t * 45.0).exp();
+            phase += TAU * freq / (AUDIO_SAMPLE_RATE as f32);
+            let env = (-t * 32.0).exp();
+            let snap = deterministic_noise(i as u32 ^ 0xA880) * (-t * 85.0).exp() * 0.36;
+            let s = (phase.sin() * 0.75 + snap) * env;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_arcane_hit(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Crystalline shatter-pop (~120 ms, decaying glassy chime + light punch).
+        let len = (AUDIO_SAMPLE_RATE as usize * 120) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let env = (-t * 24.0).exp();
+            let glass = (TAU * 1180.0 * t).sin() * 0.42
+                + (TAU * 1760.0 * t).sin() * 0.30
+                + (TAU * 220.0 * t).sin() * 0.28;
+            let pop = deterministic_noise(i as u32 ^ 0xC815) * (-t * 70.0).exp() * 0.25;
+            let s = (glass * 0.80 + pop) * env;
             self.add_stereo(start_frame + i, s * gl, s * gr);
         }
     }

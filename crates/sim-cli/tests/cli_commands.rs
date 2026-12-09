@@ -285,3 +285,91 @@ fn cli_hunt_supports_ultimates_on_and_off_override() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn cli_list_weapons_and_hunt_left_right_matchup_work_and_reject_invalid_args() {
+    // 1. Both `--list-weapons` and `weapons` print all 8 starter weapon IDs & names.
+    for args in [&["--list-weapons"][..], &["weapons"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+            .args(args)
+            .output()
+            .expect("run sim-cli list weapons");
+        assert!(
+            output.status.success(),
+            "sim-cli {args:?} must exit 0, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for id in [
+            "demon_katana",
+            "dragon_slayer",
+            "colosseum_gladius",
+            "executioner_axe",
+            "primal_spear",
+            "aegis_shield",
+            "titan_bow",
+            "arcane_wand",
+        ] {
+            assert!(
+                stdout.contains(id),
+                "expected `{id}` in weapon list output, got:\n{stdout}"
+            );
+        }
+    }
+
+    // 2. `hunt --left titan_bow --right arcane_wand` succeeds cleanly.
+    let work_dir = unique_temp_dir("hunt_left_right").expect("create temp dir");
+    let out_json = work_dir.join("bow_vs_wand_hunt.json");
+    let hunt_ok = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args([
+            "hunt",
+            "--left",
+            "titan_bow",
+            "--right",
+            "arcane_wand",
+            "--seeds",
+            "4",
+            "--start-seed",
+            "48240",
+            "--max-ticks",
+            "900",
+            "--ultimates",
+            "on",
+            "--out",
+        ])
+        .arg(&out_json)
+        .output()
+        .expect("run sim-cli hunt --left --right");
+    assert!(
+        hunt_ok.status.success(),
+        "hunt --left --right failed: {}",
+        String::from_utf8_lossy(&hunt_ok.stderr)
+    );
+    let parsed: HuntReport =
+        serde_json::from_str(&fs::read_to_string(&out_json).expect("read hunt json"))
+            .expect("parse hunt json");
+    assert_eq!(parsed.reports.len(), 4);
+
+    // 3. Partial `--left` without `--right` or unknown weapon ID fails cleanly.
+    let partial = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args(["hunt", "--left", "titan_bow", "--seeds", "2"])
+        .output()
+        .expect("run sim-cli hunt partial");
+    assert!(!partial.status.success(), "partial --left must fail");
+
+    let unknown = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args([
+            "hunt",
+            "--left",
+            "titan_bow",
+            "--right",
+            "railgun_9000",
+            "--seeds",
+            "2",
+        ])
+        .output()
+        .expect("run sim-cli hunt unknown weapon");
+    assert!(!unknown.status.success(), "unknown weapon id must fail");
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

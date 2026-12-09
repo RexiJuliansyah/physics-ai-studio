@@ -6,8 +6,8 @@ use sim_core::WeaponArchetype;
 
 use crate::camera::Camera2D;
 use crate::palette::{
-    ARENA_BRONZE_GUARD, ARENA_INK_OUTLINE, ARENA_IRON_BASE, ARENA_IRON_HIGHLIGHT,
-    ARENA_LEATHER_GRIP, LinearColor, ON_SURFACE, PRIMARY,
+    ARENA_BRONZE_GUARD, ARENA_IMPACT_DUST, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
+    ARENA_IRON_HIGHLIGHT, ARENA_LEATHER_GRIP, LinearColor, ON_SURFACE, PRIMARY,
 };
 
 /// Byte stride of a single vertex (`position: [f32; 2]` + `color: [f32; 4]`).
@@ -382,7 +382,355 @@ impl MeshBuilder {
                     accent,
                 );
             }
+            WeaponArchetype::BattleAxe => {
+                // Double-bit executioner battle-axe on a diagonal shaft.
+                let outline = size * 0.042;
+                // Shaft
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.04, 0.0),
+                    size * 0.36 + outline,
+                    size * 0.04 + outline,
+                    oriented_angle(angle),
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.04, 0.0),
+                    size * 0.36,
+                    size * 0.036,
+                    oriented_angle(angle),
+                    ARENA_LEATHER_GRIP,
+                );
+                // Pommel
+                self.push_screen_circle(
+                    cam,
+                    to_screen(-0.37, 0.0),
+                    size * 0.06 + outline,
+                    12,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_circle(
+                    cam,
+                    to_screen(-0.37, 0.0),
+                    size * 0.055,
+                    12,
+                    ARENA_BRONZE_GUARD,
+                );
+                // Flared double-bit axe head (upper & lower blades)
+                for side in [-1.0_f32, 1.0_f32] {
+                    let out_quad = [
+                        to_screen(0.05, side * 0.04),
+                        to_screen(0.28, side * 0.04),
+                        to_screen(0.36, side * 0.30),
+                        to_screen(-0.02, side * 0.25),
+                    ];
+                    let blade_quad = [
+                        to_screen(0.08, side * 0.06),
+                        to_screen(0.25, side * 0.06),
+                        to_screen(0.31, side * 0.25),
+                        to_screen(0.02, side * 0.21),
+                    ];
+                    self.push_screen_quad(cam, out_quad, ARENA_INK_OUTLINE);
+                    self.push_screen_quad(cam, blade_quad, ARENA_IRON_HIGHLIGHT);
+                }
+                // Central socket collar in accent
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.17, 0.0),
+                    size * 0.095,
+                    size * 0.085,
+                    oriented_angle(angle),
+                    accent,
+                );
+            }
+            WeaponArchetype::Spear => {
+                // Slender long-reach spear shaft + bronze collar + leaf spearhead.
+                let outline = size * 0.04;
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.10, 0.0),
+                    size * 0.30 + outline,
+                    size * 0.032 + outline,
+                    oriented_angle(angle),
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.10, 0.0),
+                    size * 0.30,
+                    size * 0.028,
+                    oriented_angle(angle),
+                    ARENA_LEATHER_GRIP,
+                );
+                // Collar band
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.14, 0.0),
+                    size * 0.04 + outline,
+                    size * 0.08 + outline,
+                    oriented_angle(angle),
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.14, 0.0),
+                    size * 0.036,
+                    size * 0.072,
+                    oriented_angle(angle),
+                    PRIMARY,
+                );
+                // Elongated diamond/leaf spearhead
+                let out_head = [
+                    to_screen(0.15, 0.0),
+                    to_screen(0.26, -0.13),
+                    to_screen(0.46, 0.0),
+                    to_screen(0.26, 0.13),
+                ];
+                let fill_head = [
+                    to_screen(0.18, 0.0),
+                    to_screen(0.26, -0.092),
+                    to_screen(0.42, 0.0),
+                    to_screen(0.26, 0.092),
+                ];
+                self.push_screen_quad(cam, out_head, ARENA_INK_OUTLINE);
+                self.push_screen_quad(cam, fill_head, ON_SURFACE);
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.28, 0.0),
+                    size * 0.09,
+                    size * 0.018,
+                    oriented_angle(angle),
+                    accent,
+                );
+            }
+            WeaponArchetype::Shield => {
+                // Kite bastion shield with bronze boss & diagonal emblem.
+                let out_kite = [
+                    to_screen(-0.28, -0.22),
+                    to_screen(0.20, -0.24),
+                    to_screen(0.38, 0.0),
+                    to_screen(0.20, 0.24),
+                    to_screen(-0.28, 0.22),
+                ];
+                let body_kite = [
+                    to_screen(-0.23, -0.175),
+                    to_screen(0.17, -0.19),
+                    to_screen(0.32, 0.0),
+                    to_screen(0.17, 0.19),
+                    to_screen(-0.23, 0.175),
+                ];
+                self.push_screen_pentagon(cam, out_kite, ARENA_INK_OUTLINE);
+                self.push_screen_pentagon(cam, body_kite, ARENA_IRON_BASE);
+                // Inner accent plate + bronze boss
+                let inner_kite = [
+                    to_screen(-0.16, -0.115),
+                    to_screen(0.12, -0.125),
+                    to_screen(0.23, 0.0),
+                    to_screen(0.12, 0.125),
+                    to_screen(-0.16, 0.115),
+                ];
+                self.push_screen_pentagon(cam, inner_kite, accent);
+                self.push_screen_circle(
+                    cam,
+                    to_screen(0.02, 0.0),
+                    size * 0.095,
+                    14,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_circle(cam, to_screen(0.02, 0.0), size * 0.072, 14, PRIMARY);
+            }
+            WeaponArchetype::Bow => {
+                // Curved recurve bow arch (riser -> mid-limb -> back tips) + taut bowstring +
+                // fletched nocked arrow pointing up-right (or mirrored up-left).
+                let limb_thick = size * 0.062;
+                let outline = size * 0.044;
+                let p_riser = to_screen(0.14, 0.0);
+                let p_up_mid = to_screen(0.08, -0.19);
+                let p_up_tip = to_screen(-0.11, -0.33);
+                let p_lo_mid = to_screen(0.08, 0.19);
+                let p_lo_tip = to_screen(-0.11, 0.33);
+                let p_tail = to_screen(-0.28, 0.0);
+                let p_shaft_end = to_screen(0.24, 0.0);
+
+                // 1. Taut bowstring connecting the two recurved limb tips.
+                self.push_screen_segment(cam, p_up_tip, p_lo_tip, size * 0.026, ON_SURFACE);
+
+                // 2. Dark ink silhouette for curved upper/lower limbs + riser.
+                for (a, b) in [
+                    (p_riser, p_up_mid),
+                    (p_up_mid, p_up_tip),
+                    (p_riser, p_lo_mid),
+                    (p_lo_mid, p_lo_tip),
+                ] {
+                    self.push_screen_segment(cam, a, b, limb_thick + outline, ARENA_INK_OUTLINE);
+                }
+                for pt in [p_up_mid, p_lo_mid, p_up_tip, p_lo_tip, p_riser] {
+                    self.push_screen_circle(
+                        cam,
+                        pt,
+                        f32::midpoint(limb_thick, outline),
+                        10,
+                        ARENA_INK_OUTLINE,
+                    );
+                }
+
+                // 3. Forged bronze bow limbs + accent riser wrap.
+                for (a, b) in [
+                    (p_riser, p_up_mid),
+                    (p_up_mid, p_up_tip),
+                    (p_riser, p_lo_mid),
+                    (p_lo_mid, p_lo_tip),
+                ] {
+                    self.push_screen_segment(cam, a, b, limb_thick, ARENA_BRONZE_GUARD);
+                }
+                for pt in [p_up_mid, p_lo_mid, p_up_tip, p_lo_tip] {
+                    self.push_screen_circle(cam, pt, limb_thick * 0.5, 10, ARENA_BRONZE_GUARD);
+                }
+                self.push_screen_oriented_rect(
+                    cam,
+                    p_riser,
+                    size * 0.045,
+                    size * 0.075,
+                    oriented_angle(angle),
+                    accent,
+                );
+
+                // 4. Nocked arrow: fletching + shaft + sharp iron arrowhead.
+                let fletch_out = [
+                    to_screen(-0.34, -0.095),
+                    to_screen(-0.17, -0.032),
+                    to_screen(-0.17, 0.032),
+                    to_screen(-0.34, 0.095),
+                ];
+                let fletch_fill = [
+                    to_screen(-0.31, -0.068),
+                    to_screen(-0.19, -0.022),
+                    to_screen(-0.19, 0.022),
+                    to_screen(-0.31, 0.068),
+                ];
+                self.push_screen_quad(cam, fletch_out, ARENA_INK_OUTLINE);
+                self.push_screen_quad(cam, fletch_fill, accent);
+                self.push_screen_segment(
+                    cam,
+                    p_tail,
+                    p_shaft_end,
+                    size * 0.044 + outline * 0.85,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_segment(
+                    cam,
+                    p_tail,
+                    p_shaft_end,
+                    size * 0.040,
+                    ARENA_LEATHER_GRIP,
+                );
+                let head_out = [
+                    to_screen(0.18, -0.125),
+                    to_screen(0.42, 0.0),
+                    to_screen(0.18, 0.125),
+                    to_screen(0.24, 0.0),
+                ];
+                let head_fill = [
+                    to_screen(0.22, -0.088),
+                    to_screen(0.38, 0.0),
+                    to_screen(0.22, 0.088),
+                    to_screen(0.26, 0.0),
+                ];
+                self.push_screen_quad(cam, head_out, ARENA_INK_OUTLINE);
+                self.push_screen_quad(cam, head_fill, ON_SURFACE);
+            }
+            WeaponArchetype::Wand => {
+                // Carved bronze wand shaft + fluted collar + faceted crystal finial.
+                let outline = size * 0.04;
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.12, 0.0),
+                    size * 0.25 + outline,
+                    size * 0.038 + outline,
+                    oriented_angle(angle),
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.12, 0.0),
+                    size * 0.25,
+                    size * 0.032,
+                    oriented_angle(angle),
+                    ARENA_LEATHER_GRIP,
+                );
+                // Fluted bronze collar
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.11, 0.0),
+                    size * 0.042 + outline,
+                    size * 0.092 + outline,
+                    oriented_angle(angle),
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.11, 0.0),
+                    size * 0.038,
+                    size * 0.082,
+                    oriented_angle(angle),
+                    PRIMARY,
+                );
+                // Faceted diamond crystal orb
+                let out_gem = [
+                    to_screen(0.13, 0.0),
+                    to_screen(0.27, -0.155),
+                    to_screen(0.44, 0.0),
+                    to_screen(0.27, 0.155),
+                ];
+                let fill_gem = [
+                    to_screen(0.17, 0.0),
+                    to_screen(0.27, -0.115),
+                    to_screen(0.39, 0.0),
+                    to_screen(0.27, 0.115),
+                ];
+                let core_gem = [
+                    to_screen(0.22, 0.0),
+                    to_screen(0.27, -0.055),
+                    to_screen(0.33, 0.0),
+                    to_screen(0.27, 0.055),
+                ];
+                self.push_screen_quad(cam, out_gem, ARENA_INK_OUTLINE);
+                self.push_screen_quad(cam, fill_gem, accent);
+                self.push_screen_quad(cam, core_gem, ARENA_IMPACT_DUST);
+            }
         }
+    }
+
+    fn push_screen_quad(&mut self, cam: Camera2D, pts: [[f32; 2]; 4], color: LinearColor) {
+        let mut idx = [0_u32; 4];
+        for (slot, pt) in idx.iter_mut().zip(pts) {
+            *slot = self.push_ndc_vertex(cam.screen_px_to_ndc(pt), color);
+        }
+        self.push_triangle(idx[0], idx[1], idx[2]);
+        self.push_triangle(idx[0], idx[2], idx[3]);
+    }
+
+    fn push_screen_segment(
+        &mut self,
+        cam: Camera2D,
+        a_px: [f32; 2],
+        b_px: [f32; 2],
+        thickness_px: f32,
+        color: LinearColor,
+    ) {
+        let dx = b_px[0] - a_px[0];
+        let dy = b_px[1] - a_px[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-4 || thickness_px <= 0.0 {
+            return;
+        }
+        let mid = [
+            f32::midpoint(a_px[0], b_px[0]),
+            f32::midpoint(a_px[1], b_px[1]),
+        ];
+        let angle = dy.atan2(dx);
+        self.push_screen_oriented_rect(cam, mid, len * 0.5, thickness_px * 0.5, angle, color);
     }
 
     fn push_screen_pentagon(&mut self, cam: Camera2D, pts: [[f32; 2]; 5], color: LinearColor) {
@@ -987,6 +1335,602 @@ impl MeshBuilder {
             angle_rad,
             accent,
         );
+    }
+
+    /// Draws an Executioner Battle-Axe with exposed pommel & leather shaft outside `body_r`
+    /// and a heavy flared double-bit iron axe head reaching `start_offset_m + length_m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_battle_axe(
+        &mut self,
+        cam: Camera2D,
+        origin_m: [f32; 2],
+        start_offset_m: f32,
+        length_m: f32,
+        half_thick_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                origin_m[0] + lx * cos_a - ly * sin_a,
+                origin_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let outline = 0.08_f32;
+        let x_rim = start_offset_m + 0.09;
+        let x_tip = start_offset_m + length_m;
+        let shaft_cx = f32::midpoint(x_rim, x_tip - 0.10);
+        let shaft_half_len = ((x_tip - 0.10 - x_rim) * 0.5).max(0.15);
+        let shaft_half_thick = 0.072_f32;
+        let head_start = (x_tip - length_m * 0.48).max(x_rim + 0.25);
+        let head_span = (half_thick_m * 2.45).clamp(0.38, 0.62);
+
+        // 1. Dark ink silhouette for pommel, shaft, and double-bit axe head.
+        self.push_world_circle(
+            cam,
+            to_world(x_rim + 0.04, 0.0),
+            0.095 + outline,
+            12,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(shaft_cx, 0.0),
+            shaft_half_len + outline,
+            shaft_half_thick + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        for side in [-1.0_f32, 1.0_f32] {
+            self.push_world_quad_gradient(
+                cam,
+                [
+                    to_world(head_start - outline, side * 0.05),
+                    to_world(x_tip - 0.08 + outline, side * 0.05),
+                    to_world(x_tip + outline, side * (head_span + outline)),
+                    to_world(
+                        head_start - 0.12 - outline,
+                        side * (head_span * 0.84 + outline),
+                    ),
+                ],
+                [ARENA_INK_OUTLINE; 4],
+            );
+        }
+
+        // 2. Leather-wrapped shaft + bronze pommel.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(shaft_cx, 0.0),
+            shaft_half_len,
+            shaft_half_thick,
+            angle_rad,
+            ARENA_LEATHER_GRIP,
+        );
+        self.push_world_circle(
+            cam,
+            to_world(x_rim + 0.04, 0.0),
+            0.095,
+            12,
+            ARENA_BRONZE_GUARD,
+        );
+
+        // 3. Forged iron double-bit blades + bright cutting edge bevels + accent socket.
+        for side in [-1.0_f32, 1.0_f32] {
+            self.push_world_quad_gradient(
+                cam,
+                [
+                    to_world(head_start, side * 0.06),
+                    to_world(x_tip - 0.10, side * 0.06),
+                    to_world(x_tip - 0.02, side * head_span),
+                    to_world(head_start - 0.08, side * (head_span * 0.82)),
+                ],
+                [ARENA_IRON_BASE; 4],
+            );
+            self.push_world_quad_gradient(
+                cam,
+                [
+                    to_world(head_start - 0.04, side * (head_span * 0.62)),
+                    to_world(x_tip - 0.04, side * (head_span * 0.72)),
+                    to_world(x_tip - 0.02, side * head_span),
+                    to_world(head_start - 0.08, side * (head_span * 0.82)),
+                ],
+                [ON_SURFACE; 4],
+            );
+        }
+        self.push_world_oriented_rect(
+            cam,
+            to_world(f32::midpoint(head_start, x_tip - 0.10), 0.0),
+            (x_tip - 0.10 - head_start).max(0.14) * 0.45,
+            0.14,
+            angle_rad,
+            accent,
+        );
+    }
+
+    /// Draws a long-reach Primal Spear with exposed butt-cap, leather-bound wooden shaft,
+    /// bronze collar, and leaf-shaped barbed spearhead reaching `start_offset_m + length_m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_spear(
+        &mut self,
+        cam: Camera2D,
+        origin_m: [f32; 2],
+        start_offset_m: f32,
+        length_m: f32,
+        half_thick_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                origin_m[0] + lx * cos_a - ly * sin_a,
+                origin_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let outline = 0.075_f32;
+        let x_rim = start_offset_m + 0.09;
+        let x_tip = start_offset_m + length_m;
+        let head_len = (length_m * 0.34).clamp(0.45, 0.95);
+        let x_collar = (x_tip - head_len).max(x_rim + 0.35);
+        let shaft_cx = f32::midpoint(x_rim, x_collar);
+        let shaft_half_len = ((x_collar - x_rim) * 0.5).max(0.12);
+        let shaft_half_thick = 0.056_f32;
+        let head_ht = (half_thick_m * 1.9).clamp(0.14, 0.24);
+
+        // 1. Dark ink silhouette.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(shaft_cx, 0.0),
+            shaft_half_len + outline,
+            shaft_half_thick + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_collar, 0.0),
+            0.065 + outline,
+            head_ht * 0.9 + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_collar - 0.02, 0.0),
+                to_world(x_collar + head_len * 0.35, -(head_ht + outline)),
+                to_world(x_tip + outline * 1.1, 0.0),
+                to_world(x_collar + head_len * 0.35, head_ht + outline),
+            ],
+            [ARENA_INK_OUTLINE; 4],
+        );
+
+        // 2. Shaft + butt-cap + bronze collar.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(shaft_cx, 0.0),
+            shaft_half_len,
+            shaft_half_thick,
+            angle_rad,
+            ARENA_LEATHER_GRIP,
+        );
+        self.push_world_circle(
+            cam,
+            to_world(x_rim + 0.04, 0.0),
+            0.075,
+            10,
+            ARENA_BRONZE_GUARD,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_collar, 0.0),
+            0.06,
+            head_ht * 0.82,
+            angle_rad,
+            PRIMARY,
+        );
+
+        // 3. Leaf spearhead + accent central rib.
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_collar + 0.03, 0.0),
+                to_world(x_collar + head_len * 0.35, -head_ht),
+                to_world(x_tip, 0.0),
+                to_world(x_collar + head_len * 0.35, head_ht),
+            ],
+            [ON_SURFACE; 4],
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_collar + head_len * 0.44, 0.0),
+            head_len * 0.30,
+            0.036,
+            angle_rad,
+            accent,
+        );
+    }
+
+    /// Draws an Aegis Bastion Shield with exposed iron arm-mount outside `body_r` and a thick
+    /// iron-and-bronze kite shield face extending to `start_offset_m + length_m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_shield(
+        &mut self,
+        cam: Camera2D,
+        origin_m: [f32; 2],
+        start_offset_m: f32,
+        length_m: f32,
+        half_thick_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                origin_m[0] + lx * cos_a - ly * sin_a,
+                origin_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let outline = 0.085_f32;
+        let x_rim = start_offset_m + 0.09;
+        let x_tip = start_offset_m + length_m;
+        let x_shield_back = x_rim + 0.24;
+        let shield_span = (half_thick_m * 2.15).clamp(0.42, 0.72);
+        let shield_mid = f32::midpoint(x_shield_back, x_tip);
+
+        // 1. Dark ink silhouette for arm-strap grip and kite bastion slab.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(f32::midpoint(x_rim, x_shield_back), 0.0),
+            ((x_shield_back - x_rim) * 0.5).max(0.08) + outline,
+            0.10 + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_shield_back - outline, -(shield_span + outline)),
+                to_world(x_tip - 0.12 + outline, -(shield_span * 0.85 + outline)),
+                to_world(x_tip + outline, 0.0),
+                to_world(x_tip - 0.12 + outline, shield_span * 0.85 + outline),
+            ],
+            [ARENA_INK_OUTLINE; 4],
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_shield_back - outline, -(shield_span + outline)),
+                to_world(x_tip + outline, 0.0),
+                to_world(x_tip - 0.12 + outline, shield_span * 0.85 + outline),
+                to_world(x_shield_back - outline, shield_span + outline),
+            ],
+            [ARENA_INK_OUTLINE; 4],
+        );
+
+        // 2. Leather grip strap + iron shield plate.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(f32::midpoint(x_rim, x_shield_back), 0.0),
+            ((x_shield_back - x_rim) * 0.5).max(0.08),
+            0.09,
+            angle_rad,
+            ARENA_LEATHER_GRIP,
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_shield_back, -shield_span),
+                to_world(x_tip - 0.14, -(shield_span * 0.82)),
+                to_world(x_tip - 0.02, 0.0),
+                to_world(x_shield_back, shield_span),
+            ],
+            [ARENA_IRON_BASE; 4],
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_shield_back, shield_span),
+                to_world(x_tip - 0.02, 0.0),
+                to_world(x_tip - 0.14, shield_span * 0.82),
+                to_world(x_shield_back, shield_span * 0.75),
+            ],
+            [ARENA_IRON_BASE; 4],
+        );
+
+        // 3. Accent inner bastion trim + forged gold center boss.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(shield_mid - 0.06, 0.0),
+            ((x_tip - x_shield_back) * 0.28).max(0.10),
+            shield_span * 0.68,
+            angle_rad,
+            accent,
+        );
+        self.push_world_circle(cam, to_world(shield_mid, 0.0), 0.16, 14, ARENA_INK_OUTLINE);
+        self.push_world_circle(cam, to_world(shield_mid, 0.0), 0.12, 14, PRIMARY);
+    }
+
+    /// Draws a Titan Recurved Bow with exposed riser grip outside `body_r`, recurved bronze
+    /// limbs, taut bowstring, and a nocked arrow reaching `start_offset_m + length_m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_bow(
+        &mut self,
+        cam: Camera2D,
+        origin_m: [f32; 2],
+        start_offset_m: f32,
+        length_m: f32,
+        _half_thick_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                origin_m[0] + lx * cos_a - ly * sin_a,
+                origin_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let outline = 0.065_f32;
+        let x_rim = start_offset_m + 0.09;
+        let x_tip = start_offset_m + length_m;
+        let x_riser = x_rim + length_m * 0.46;
+        let x_string = x_rim + 0.12;
+        let limb_span = (length_m * 0.56).clamp(0.45, 0.78);
+
+        // 1. Bowstring + recurved limbs (ink outline then bronze fill).
+        self.push_world_segment(
+            cam,
+            to_world(x_string, -limb_span),
+            to_world(x_string, limb_span),
+            0.036,
+            ON_SURFACE,
+        );
+        for side in [-1.0_f32, 1.0_f32] {
+            let a = to_world(x_riser, side * 0.06);
+            let b = to_world(x_string, side * limb_span);
+            self.push_world_segment(cam, a, b, 0.11 + outline, ARENA_INK_OUTLINE);
+            self.push_world_segment(cam, a, b, 0.095, ARENA_BRONZE_GUARD);
+        }
+
+        // 2. Riser grip handle in leather + accent wrap.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_riser, 0.0),
+            0.09 + outline * 0.7,
+            0.16 + outline * 0.7,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_riser, 0.0),
+            0.08,
+            0.15,
+            angle_rad,
+            ARENA_LEATHER_GRIP,
+        );
+        self.push_world_oriented_rect(cam, to_world(x_riser, 0.0), 0.05, 0.10, angle_rad, accent);
+
+        // 3. Nocked arrow shaft + arrowhead pointing cleanly to `x_tip`.
+        let arrow_cx = f32::midpoint(x_string, x_tip - 0.14);
+        let arrow_hl = ((x_tip - 0.14 - x_string) * 0.5).max(0.15);
+        self.push_world_oriented_rect(
+            cam,
+            to_world(arrow_cx, 0.0),
+            arrow_hl + 0.04,
+            0.042 + 0.03,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(arrow_cx, 0.0),
+            arrow_hl,
+            0.036,
+            angle_rad,
+            ARENA_LEATHER_GRIP,
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_tip - 0.24, -0.14),
+                to_world(x_tip + 0.04, 0.0),
+                to_world(x_tip - 0.24, 0.14),
+                to_world(x_tip - 0.18, 0.0),
+            ],
+            [ARENA_INK_OUTLINE; 4],
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_tip - 0.21, -0.095),
+                to_world(x_tip, 0.0),
+                to_world(x_tip - 0.21, 0.095),
+                to_world(x_tip - 0.16, 0.0),
+            ],
+            [ON_SURFACE; 4],
+        );
+    }
+
+    /// Draws an Arcane Wand with leather grip outside `body_r`, bronze collar, and a flat
+    /// faceted crystal finial reaching `start_offset_m + length_m` (zero neon glow).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_wand(
+        &mut self,
+        cam: Camera2D,
+        origin_m: [f32; 2],
+        start_offset_m: f32,
+        length_m: f32,
+        _half_thick_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                origin_m[0] + lx * cos_a - ly * sin_a,
+                origin_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let outline = 0.07_f32;
+        let x_rim = start_offset_m + 0.09;
+        let x_tip = start_offset_m + length_m;
+        let gem_len = (length_m * 0.34).clamp(0.34, 0.52);
+        let x_collar = (x_tip - gem_len).max(x_rim + 0.28);
+        let shaft_cx = f32::midpoint(x_rim, x_collar);
+        let shaft_hl = ((x_collar - x_rim) * 0.5).max(0.10);
+        let gem_r = (gem_len * 0.52).clamp(0.18, 0.28);
+        let gem_cx = f32::midpoint(x_collar, x_tip);
+
+        // 1. Dark ink silhouette.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(shaft_cx, 0.0),
+            shaft_hl + outline,
+            0.058 + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_collar, 0.0),
+            0.065 + outline,
+            0.14 + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_collar - 0.02, 0.0),
+                to_world(gem_cx, -(gem_r + outline)),
+                to_world(x_tip + outline, 0.0),
+                to_world(gem_cx, gem_r + outline),
+            ],
+            [ARENA_INK_OUTLINE; 4],
+        );
+
+        // 2. Leather grip + bronze collar.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(shaft_cx, 0.0),
+            shaft_hl,
+            0.055,
+            angle_rad,
+            ARENA_LEATHER_GRIP,
+        );
+        self.push_world_oriented_rect(cam, to_world(x_collar, 0.0), 0.06, 0.13, angle_rad, PRIMARY);
+
+        // 3. Flat faceted crystal finial + warm cream inner facet.
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(x_collar + 0.04, 0.0),
+                to_world(gem_cx, -gem_r),
+                to_world(x_tip, 0.0),
+                to_world(gem_cx, gem_r),
+            ],
+            [accent; 4],
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(gem_cx - gem_len * 0.22, 0.0),
+                to_world(gem_cx, -(gem_r * 0.48)),
+                to_world(gem_cx + gem_len * 0.22, 0.0),
+                to_world(gem_cx, gem_r * 0.48),
+            ],
+            [ARENA_IMPACT_DUST; 4],
+        );
+    }
+
+    /// Draws a flat 2D feathered Arrow projectile oriented along `angle_rad` with `#1B1917` outline.
+    pub fn push_world_arrow_projectile(
+        &mut self,
+        cam: Camera2D,
+        pos_m: [f32; 2],
+        radius_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                pos_m[0] + lx * cos_a - ly * sin_a,
+                pos_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let half_len = (radius_m * 2.4).clamp(0.36, 0.65);
+        let outline = 0.05_f32;
+
+        // Fletching feathers (tail) + shaft + sharp arrowhead.
+        self.push_world_oriented_rect(
+            cam,
+            pos_m,
+            half_len + outline,
+            0.045 + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(-half_len - 0.06, -0.17),
+                to_world(-half_len + 0.24, -0.05),
+                to_world(-half_len + 0.24, 0.05),
+                to_world(-half_len - 0.06, 0.17),
+            ],
+            [ARENA_INK_OUTLINE; 4],
+        );
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(half_len - 0.22, -0.16),
+                to_world(half_len + 0.18, 0.0),
+                to_world(half_len - 0.22, 0.16),
+                to_world(half_len - 0.14, 0.0),
+            ],
+            [ARENA_INK_OUTLINE; 4],
+        );
+
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(-half_len - 0.02, -0.12),
+                to_world(-half_len + 0.20, -0.04),
+                to_world(-half_len + 0.20, 0.04),
+                to_world(-half_len - 0.02, 0.12),
+            ],
+            [accent; 4],
+        );
+        self.push_world_oriented_rect(cam, pos_m, half_len, 0.042, angle_rad, ARENA_LEATHER_GRIP);
+        self.push_world_quad_gradient(
+            cam,
+            [
+                to_world(half_len - 0.19, -0.115),
+                to_world(half_len + 0.12, 0.0),
+                to_world(half_len - 0.19, 0.115),
+                to_world(half_len - 0.12, 0.0),
+            ],
+            [ON_SURFACE; 4],
+        );
+    }
+
+    /// Draws a flat 2D crystalline `ArcaneOrb` projectile framed in `#1B1917` with a bright cream core.
+    pub fn push_world_arcane_orb_projectile(
+        &mut self,
+        cam: Camera2D,
+        pos_m: [f32; 2],
+        radius_m: f32,
+        accent: LinearColor,
+    ) {
+        let r = radius_m.clamp(0.14, 0.45);
+        let outline = 0.065_f32;
+        self.push_world_circle(cam, pos_m, r + outline, 8, ARENA_INK_OUTLINE);
+        self.push_world_circle(cam, pos_m, r, 8, accent);
+        self.push_world_circle(cam, pos_m, r * 0.50, 8, ARENA_IMPACT_DUST);
     }
 
     /// Draws `@kurok2d`-style sharp angled white eye silhouettes inside a circular fighter body.

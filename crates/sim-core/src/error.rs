@@ -127,6 +127,15 @@ pub enum SimError {
         /// Explanation of why the parameter is invalid.
         reason: String,
     },
+
+    /// A requested weapon identifier was not found in the starter weapon catalog.
+    #[error("unknown weapon id `{id}` (available: {available})")]
+    UnknownWeaponId {
+        /// Unknown weapon identifier supplied by the caller.
+        id: String,
+        /// Comma-separated list of valid starter weapon IDs.
+        available: String,
+    },
 }
 
 const _: () = {

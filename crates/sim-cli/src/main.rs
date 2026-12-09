@@ -7,8 +7,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use sim_core::{
-    FIXED_DT, HuntConfig, MatchConfig, arena_config_schema, hunt_seeds, match_config_schema,
-    validate_match_config, weapon_config_schema,
+    FIXED_DT, HuntConfig, MatchConfig, WeaponArchetype, arena_config_schema, build_duel_match,
+    hunt_seeds, match_config_schema, starter_weapon_catalog, validate_match_config,
+    weapon_config_schema,
 };
 use sim_render::{
     AspectRatio, DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, ExportOptions, RenderConfig,
@@ -38,12 +39,17 @@ impl ToggleArg {
     about = "Deterministic 2D Physics AI Studio CLI"
 )]
 struct Cli {
+    /// Print all 8 starter weapon IDs and names, then exit.
+    #[arg(long = "list-weapons", default_value_t = false)]
+    list_weapons: bool,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// List all 8 starter weapon IDs, display names, passives, and ultimates.
+    Weapons,
     /// Export AI-ready JSON Schema files for `ArenaConfig`, `WeaponConfig`, and `MatchConfig`.
     Schema {
         /// Output directory where `.schema.json` files will be written.
@@ -58,13 +64,19 @@ enum Commands {
     },
     /// Run the parallel headless Seed Hunter to rank the most dramatic seeds.
     Hunt {
-        /// Path to the JSON `MatchConfig` file to simulate.
+        /// Path to the JSON `MatchConfig` file to simulate (omit when using `--left` and `--right`).
         #[arg(long = "match")]
-        match_path: PathBuf,
+        match_path: Option<PathBuf>,
+        /// Starter weapon ID for the west/left fighter (must be paired with `--right`).
+        #[arg(long = "left")]
+        left: Option<String>,
+        /// Starter weapon ID for the east/right fighter (must be paired with `--left`).
+        #[arg(long = "right")]
+        right: Option<String>,
         /// Number of consecutive seeds to evaluate (`>= 1`).
         #[arg(long = "seeds")]
         seed_count: u32,
-        /// Starting seed (defaults to `seed` in the match JSON).
+        /// Starting seed (defaults to `seed` in the match JSON or `48209`).
         #[arg(long = "start-seed")]
         start_seed: Option<u64>,
         /// Maximum 60 Hz simulation ticks per seed (defaults to `max_duration_secs * 60`).
@@ -82,9 +94,15 @@ enum Commands {
     },
     /// Render a deterministic 60 FPS cel-shaded MP4 video via offscreen WGPU and FFmpeg pipe.
     Render {
-        /// Path to the JSON `MatchConfig` file to simulate and render.
+        /// Path to the JSON `MatchConfig` file to simulate and render (omit when using `--left` and `--right`).
         #[arg(long = "match")]
-        match_path: PathBuf,
+        match_path: Option<PathBuf>,
+        /// Starter weapon ID for the west/left fighter (must be paired with `--right`).
+        #[arg(long = "left")]
+        left: Option<String>,
+        /// Starter weapon ID for the east/right fighter (must be paired with `--left`).
+        #[arg(long = "right")]
+        right: Option<String>,
         /// Deterministic simulation seed to render.
         #[arg(long = "seed")]
         seed: u64,
@@ -114,11 +132,24 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
+    if cli.list_weapons {
+        print_starter_weapons();
+        return Ok(());
+    }
+    let Some(command) = cli.command else {
+        bail!("missing subcommand (use `--help` or `--list-weapons`)");
+    };
+    match command {
+        Commands::Weapons => {
+            print_starter_weapons();
+            Ok(())
+        }
         Commands::Schema { out } => run_schema_export(&out),
         Commands::Validate { match_path } => run_validate(&match_path),
         Commands::Hunt {
             match_path,
+            left,
+            right,
             seed_count,
             start_seed,
             max_ticks,
@@ -126,7 +157,9 @@ fn main() -> Result<()> {
             out,
             ultimates,
         } => run_hunt(
-            &match_path,
+            match_path.as_deref(),
+            left.as_deref(),
+            right.as_deref(),
             seed_count,
             start_seed,
             max_ticks,
@@ -136,6 +169,8 @@ fn main() -> Result<()> {
         ),
         Commands::Render {
             match_path,
+            left,
+            right,
             seed,
             out,
             aspect,
@@ -145,7 +180,9 @@ fn main() -> Result<()> {
             bgm_volume,
             ultimates,
         } => run_render(
-            &match_path,
+            match_path.as_deref(),
+            left.as_deref(),
+            right.as_deref(),
             seed,
             &out,
             &aspect,
@@ -155,6 +192,54 @@ fn main() -> Result<()> {
             bgm_volume,
             ultimates,
         ),
+    }
+}
+
+fn print_starter_weapons() {
+    println!(
+        "{:<20} | {:<18} | {:<6} | {:<18} | {:<20}",
+        "ID", "NAME", "CLASS", "PASSIVE", "ULTIMATE"
+    );
+    println!("{}", "-".repeat(94));
+    for weapon in starter_weapon_catalog() {
+        let class = match weapon.archetype {
+            WeaponArchetype::Bow | WeaponArchetype::Wand => "Ranged",
+            _ => "Melee",
+        };
+        let passive = weapon.passive.as_ref().map_or("-", |p| p.name.as_str());
+        let ultimate = weapon.ultimate.as_ref().map_or("-", |u| u.name.as_str());
+        println!(
+            "{:<20} | {:<18} | {:<6} | {:<18} | {:<20}",
+            weapon.id, weapon.display_name, class, passive, ultimate
+        );
+    }
+}
+
+fn resolve_match_config(
+    match_path: Option<&Path>,
+    left: Option<&str>,
+    right: Option<&str>,
+    seed: u64,
+) -> Result<(MatchConfig, String)> {
+    match (match_path, left, right) {
+        (None, Some(l), Some(r)) => {
+            let cfg = build_duel_match(seed, l, r)
+                .with_context(|| format!("failed to build duel `{l}` vs `{r}`"))?;
+            Ok((cfg, format!("{l}_vs_{r}")))
+        }
+        (Some(path), None, None) => {
+            let cfg = load_match_config(path)?;
+            Ok((cfg, path.display().to_string()))
+        }
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            bail!("cannot combine `--match` with `--left`/`--right`")
+        }
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            bail!("both `--left` and `--right` must be specified together")
+        }
+        (None, None, None) => {
+            bail!("specify either `--match <path>` or both `--left <id> --right <id>`")
+        }
     }
 }
 
@@ -210,8 +295,11 @@ fn run_validate(match_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_hunt(
-    match_path: &Path,
+    match_path: Option<&Path>,
+    left: Option<&str>,
+    right: Option<&str>,
     seed_count: u32,
     start_seed: Option<u64>,
     max_ticks: Option<u64>,
@@ -223,7 +311,8 @@ fn run_hunt(
         bail!("--top must be at least 1");
     }
 
-    let mut config = load_match_config(match_path)?;
+    let (mut config, source_label) =
+        resolve_match_config(match_path, left, right, start_seed.unwrap_or(48_209))?;
     if let Some(toggle) = ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
     }
@@ -240,7 +329,7 @@ fn run_hunt(
 
     let started = Instant::now();
     let report = hunt_seeds(&config, &hunt_cfg)
-        .with_context(|| format!("seed hunt failed for {}", match_path.display()))?;
+        .with_context(|| format!("seed hunt failed for {source_label}"))?;
     let elapsed = started.elapsed();
 
     let end_seed = resolved_start.saturating_add(u64::from(seed_count.saturating_sub(1)));
@@ -306,7 +395,9 @@ fn run_hunt(
 
 #[allow(clippy::too_many_arguments)]
 fn run_render(
-    match_path: &Path,
+    match_path: Option<&Path>,
+    left: Option<&str>,
+    right: Option<&str>,
     seed: u64,
     out_path: &Path,
     aspect_str: &str,
@@ -318,7 +409,7 @@ fn run_render(
 ) -> Result<()> {
     let aspect = AspectRatio::parse_str(aspect_str)
         .with_context(|| format!("invalid --aspect argument `{aspect_str}`"))?;
-    let mut config = load_match_config(match_path)?;
+    let (mut config, source_label) = resolve_match_config(match_path, left, right, seed)?;
     if let Some(toggle) = ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
     }
@@ -335,7 +426,7 @@ fn run_render(
 
     let started = Instant::now();
     let summary = export_match_to_mp4(&config, seed, &options)
-        .with_context(|| format!("render failed for {}", match_path.display()))?;
+        .with_context(|| format!("render failed for {source_label}"))?;
     let elapsed = started.elapsed();
 
     let winner = summary.winner_id.as_deref().unwrap_or("-");

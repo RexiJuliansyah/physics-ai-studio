@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::projectile::{ProjectileKind, ProjectileState};
+
 /// Immutable transform and combat snapshot of a single runner body at a simulation tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodySnapshot {
@@ -152,6 +154,38 @@ pub enum SimEvent {
         /// World position `[x, y]` in meters when the ultimate ended.
         position: [f32; 2],
     },
+    /// Ranged weapon spawned a deterministic projectile.
+    ProjectileSpawned {
+        /// Tick index when the projectile spawned.
+        tick: u64,
+        /// Monotonic projectile identifier.
+        projectile_id: u64,
+        /// Contestant identifier that fired the projectile.
+        owner_id: String,
+        /// Projectile archetype (`Arrow` or `ArcaneOrb`).
+        projectile_kind: ProjectileKind,
+        /// World spawn position `[x, y]` in meters.
+        position: [f32; 2],
+        /// Initial linear velocity `[vx, vy]` in meters/second.
+        velocity: [f32; 2],
+    },
+    /// Deterministic projectile struck an opponent's body.
+    ProjectileHit {
+        /// Tick index when the projectile hit.
+        tick: u64,
+        /// Monotonic projectile identifier.
+        projectile_id: u64,
+        /// Contestant identifier that fired the projectile.
+        owner_id: String,
+        /// Defending contestant identifier struck by the projectile.
+        target_id: String,
+        /// Projectile archetype (`Arrow` or `ArcaneOrb`).
+        projectile_kind: ProjectileKind,
+        /// Damage dealt to the target.
+        damage: f32,
+        /// World contact position `[x, y]` in meters.
+        position: [f32; 2],
+    },
 }
 
 /// Structured non-fatal warning or runtime fault emitted by the sandboxed Rhai engine.
@@ -205,6 +239,9 @@ pub struct RenderSnapshot {
     pub bodies: Vec<BodySnapshot>,
     /// Arena prefab snapshots sorted deterministically by `id`.
     pub prefabs: Vec<PrefabSnapshot>,
+    /// Active deterministic projectiles sorted by monotonic `id`.
+    #[serde(default)]
+    pub projectiles: Vec<ProjectileState>,
     /// Discrete combat/physics events emitted during this tick in deterministic order.
     pub events: Vec<SimEvent>,
     /// Script warnings/faults recorded during this tick.
@@ -222,6 +259,7 @@ impl RenderSnapshot {
         let mut out = Vec::with_capacity(
             128 + self.bodies.len() * 88
                 + self.prefabs.len() * 32
+                + self.projectiles.len() * 48
                 + self.events.len() * 48
                 + self.script_warnings.len() * 48,
         );
@@ -231,6 +269,7 @@ impl RenderSnapshot {
 
         encode_bodies(&mut out, &self.bodies);
         encode_prefabs(&mut out, &self.prefabs);
+        encode_projectiles(&mut out, &self.projectiles);
         encode_events(&mut out, &self.events);
         encode_diagnostics(&mut out, &self.script_warnings);
         encode_stats(&mut out, &self.stats);
@@ -287,6 +326,23 @@ fn encode_prefabs(out: &mut Vec<u8>, prefabs: &[PrefabSnapshot]) {
         push_f32(out, prefab.position[0]);
         push_f32(out, prefab.position[1]);
         push_f32(out, prefab.rotation_rad);
+    }
+}
+
+fn encode_projectiles(out: &mut Vec<u8>, projectiles: &[ProjectileState]) {
+    push_len(out, projectiles.len());
+    for p in projectiles {
+        out.extend_from_slice(&p.id.to_le_bytes());
+        push_str(out, &p.owner_id);
+        out.push(p.kind.canonical_tag());
+        push_f32(out, p.x);
+        push_f32(out, p.y);
+        push_f32(out, p.vx);
+        push_f32(out, p.vy);
+        push_f32(out, p.radius);
+        push_f32(out, p.damage);
+        out.extend_from_slice(&p.ttl_ticks.to_le_bytes());
+        out.push(p.remaining_bounces);
     }
 }
 
@@ -395,6 +451,43 @@ fn encode_events(out: &mut Vec<u8>, events: &[SimEvent]) {
                 out.push(7);
                 out.extend_from_slice(&tick.to_le_bytes());
                 push_str(out, runner_id);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
+            SimEvent::ProjectileSpawned {
+                tick,
+                projectile_id,
+                owner_id,
+                projectile_kind,
+                position,
+                velocity,
+            } => {
+                out.push(8);
+                out.extend_from_slice(&tick.to_le_bytes());
+                out.extend_from_slice(&projectile_id.to_le_bytes());
+                push_str(out, owner_id);
+                out.push(projectile_kind.canonical_tag());
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+                push_f32(out, velocity[0]);
+                push_f32(out, velocity[1]);
+            }
+            SimEvent::ProjectileHit {
+                tick,
+                projectile_id,
+                owner_id,
+                target_id,
+                projectile_kind,
+                damage,
+                position,
+            } => {
+                out.push(9);
+                out.extend_from_slice(&tick.to_le_bytes());
+                out.extend_from_slice(&projectile_id.to_le_bytes());
+                push_str(out, owner_id);
+                push_str(out, target_id);
+                out.push(projectile_kind.canonical_tag());
+                push_f32(out, *damage);
                 push_f32(out, position[0]);
                 push_f32(out, position[1]);
             }

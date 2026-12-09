@@ -125,16 +125,29 @@ pub struct ArenaConfig {
     pub connections: Vec<PortConnection>,
 }
 
-/// Combat archetype classifying a weapon's baseline physics behavior.
+/// Combat archetype classifying a weapon's baseline physics behavior and visual silhouette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WeaponArchetype {
-    /// Heavy, high-mass greatsword archetype.
+    /// Heavy, high-mass greatsword archetype (`Dragon Slayer`).
+    #[serde(alias = "greatsword")]
     HeavyCrush,
-    /// Balanced parry-charging blade archetype.
+    /// Balanced parry-charging gladius archetype (`Colosseum Gladius`).
+    #[serde(alias = "gladius")]
     ChargeParry,
-    /// Fast, lightweight snowballing katana archetype.
+    /// Fast, lightweight snowballing katana archetype (`Demon Katana`).
+    #[serde(alias = "katana")]
     RapidSlash,
+    /// Heavy executing battle-axe archetype (`Executioner Axe`).
+    BattleAxe,
+    /// Long-reach scaling spear archetype (`Primal Spear`).
+    Spear,
+    /// High-HP thorns bastion shield archetype (`Aegis Shield`).
+    Shield,
+    /// Ranged straight-arrow bow archetype (`Titan Bow`).
+    Bow,
+    /// Ranged wall-bouncing arcane orb wand archetype (`Arcane Wand`).
+    Wand,
 }
 
 /// Global rule toggles controlling optional match mechanics.
@@ -329,7 +342,7 @@ pub fn default_colosseum_match(seed: u64) -> MatchConfig {
     }
 }
 
-fn default_colosseum_arena() -> ArenaConfig {
+pub(crate) fn default_colosseum_arena() -> ArenaConfig {
     ArenaConfig {
         schema_version: SCHEMA_VERSION,
         id: "colosseum_basic".to_owned(),
