@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::SimError;
 use crate::schema::{ArenaConfig, MatchConfig, PortKind, PrefabKind, PrefabNode};
+use crate::script::WeaponScriptEngine;
 use crate::units::{MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED};
 
 /// Geometric tolerance in meters for overlap and boundary checks.
@@ -156,6 +157,7 @@ pub fn validate_match_config(config: &MatchConfig) -> Result<CompiledArena, SimE
     }
 
     let compiled = validate_and_compile_arena(&config.arena)?;
+    let script_engine = WeaponScriptEngine::new();
 
     let mut seen_contestants = BTreeSet::new();
     for contestant in &config.contestants {
@@ -191,6 +193,9 @@ pub fn validate_match_config(config: &MatchConfig) -> Result<CompiledArena, SimE
         };
 
         validate_weapon_for_contestant(&contestant.id, &contestant.weapon, radius)?;
+        if let Some(source) = &contestant.weapon.script_source {
+            let _ = script_engine.compile(&contestant.weapon.id, source)?;
+        }
     }
 
     Ok(compiled)

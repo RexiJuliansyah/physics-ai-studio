@@ -93,5 +93,27 @@ fn cli_validate_command_accepts_valid_match_and_rejects_invalid_match() {
         "invalid match must return non-zero exit code"
     );
 
+    // 3. Invalid Rhai script syntax -> non-zero exit code
+    let bad_script_path = work_dir.join("bad_script_match.json");
+    let mut bad_script_cfg = default_colosseum_match(48_209);
+    if let Some(first) = bad_script_cfg.contestants.first_mut() {
+        first.weapon.script_source = Some("fn on_weapon_impact(ctx) { let broken = ; }".to_owned());
+    }
+    fs::write(
+        &bad_script_path,
+        serde_json::to_string_pretty(&bad_script_cfg).expect("serialize bad script match"),
+    )
+    .expect("write bad script match");
+
+    let script_fail = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args(["validate", "--match"])
+        .arg(&bad_script_path)
+        .output()
+        .expect("run sim-cli validate on bad script file");
+    assert!(
+        !script_fail.status.success(),
+        "invalid Rhai script must return non-zero exit code"
+    );
+
     let _ = fs::remove_dir_all(&work_dir);
 }

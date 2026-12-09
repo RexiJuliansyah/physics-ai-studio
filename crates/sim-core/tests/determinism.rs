@@ -3,7 +3,7 @@
 use std::thread;
 
 use sim_core::{
-    BodySnapshot, PrefabSnapshot, RenderSnapshot, SimError, SimulationWorld,
+    BodySnapshot, MatchStats, PrefabSnapshot, RenderSnapshot, SimError, SimulationWorld,
     default_colosseum_match,
 };
 
@@ -70,9 +70,18 @@ fn determinism_hash_match() {
         assert_eq!(body_a.velocity[0].to_bits(), body_b.velocity[0].to_bits());
         assert_eq!(body_a.velocity[1].to_bits(), body_b.velocity[1].to_bits());
         assert_eq!(body_a.weapon_angle.to_bits(), body_b.weapon_angle.to_bits());
+        assert_eq!(body_a.weapon_scale.to_bits(), body_b.weapon_scale.to_bits());
+        assert_eq!(
+            body_a.current_damage.to_bits(),
+            body_b.current_damage.to_bits()
+        );
+        assert_eq!(body_a.stacks, body_b.stacks);
+        assert_eq!(body_a.damage_dealt.to_bits(), body_b.damage_dealt.to_bits());
+        assert_eq!(body_a.parry_count, body_b.parry_count);
         assert_eq!(body_a.hp.to_bits(), body_b.hp.to_bits());
         assert_eq!(body_a.eliminated, body_b.eliminated);
     }
+    assert_eq!(snap_a.stats, snap_b.stats);
 
     assert_eq!(snap_a.prefabs.len(), snap_b.prefabs.len());
     for (prefab_a, prefab_b) in snap_a.prefabs.iter().zip(&snap_b.prefabs) {
@@ -99,6 +108,7 @@ fn snapshot_hash_normalizes_negative_zero() {
     let pos_zero = RenderSnapshot {
         tick: 10,
         elapsed_secs: 0.0_f32,
+        hit_stop_ticks: 0,
         bodies: vec![BodySnapshot {
             id: "alpha".to_owned(),
             position: [0.0_f32, 1.0],
@@ -106,6 +116,11 @@ fn snapshot_hash_normalizes_negative_zero() {
             rotation_rad: 0.0_f32,
             weapon_angle: 0.0_f32,
             angular_velocity: 0.0_f32,
+            weapon_scale: 1.0,
+            current_damage: 10.0,
+            stacks: 0,
+            damage_dealt: 0.0_f32,
+            parry_count: 0,
             hp: 100.0,
             max_hp: 100.0,
             eliminated: false,
@@ -115,10 +130,14 @@ fn snapshot_hash_normalizes_negative_zero() {
             position: [0.0_f32, 0.0_f32],
             rotation_rad: 0.0_f32,
         }],
+        events: Vec::new(),
+        script_warnings: Vec::new(),
+        stats: MatchStats::default(),
     };
     let neg_zero = RenderSnapshot {
         tick: 10,
         elapsed_secs: -0.0_f32,
+        hit_stop_ticks: 0,
         bodies: vec![BodySnapshot {
             id: "alpha".to_owned(),
             position: [-0.0_f32, 1.0],
@@ -126,6 +145,11 @@ fn snapshot_hash_normalizes_negative_zero() {
             rotation_rad: -0.0_f32,
             weapon_angle: -0.0_f32,
             angular_velocity: -0.0_f32,
+            weapon_scale: 1.0,
+            current_damage: 10.0,
+            stacks: 0,
+            damage_dealt: -0.0_f32,
+            parry_count: 0,
             hp: 100.0,
             max_hp: 100.0,
             eliminated: false,
@@ -135,6 +159,9 @@ fn snapshot_hash_normalizes_negative_zero() {
             position: [-0.0_f32, -0.0_f32],
             rotation_rad: -0.0_f32,
         }],
+        events: Vec::new(),
+        script_warnings: Vec::new(),
+        stats: MatchStats::default(),
     };
 
     assert_eq!(pos_zero.state_hash_sha256(), neg_zero.state_hash_sha256());

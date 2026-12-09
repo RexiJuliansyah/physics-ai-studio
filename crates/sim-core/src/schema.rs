@@ -155,6 +155,9 @@ pub struct WeaponConfig {
     pub color_hex: String,
     /// Optional path to a sandboxed Rhai weapon script.
     pub script_path: Option<String>,
+    /// Optional inline Rhai weapon script source injected in memory (`sim-core` never reads disk).
+    #[serde(default)]
+    pub script_source: Option<String>,
 }
 
 /// Contestant assignment binding a weapon preset to a validated `StoneSpawnPit` node.
@@ -306,6 +309,7 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
                 initial_angular_velocity: 5.5,
                 color_hex: "#9E3B2E".to_owned(),
                 script_path: None,
+                script_source: Some(DRAGON_GREATSWORD_SCRIPT.to_owned()),
             },
         },
         ContestantConfig {
@@ -327,7 +331,36 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
                 initial_angular_velocity: -12.5,
                 color_hex: "#3D4F63".to_owned(),
                 script_path: None,
+                script_source: Some(DEMON_KATANA_SCRIPT.to_owned()),
             },
         },
     ]
 }
+
+/// Starter Rhai script for the Dragon Slayer greatsword (`HeavyCrush` archetype).
+pub const DRAGON_GREATSWORD_SCRIPT: &str = "\
+fn on_weapon_impact(ctx) {
+    ctx.add_damage(2.5);
+    ctx.add_weapon_scale(0.04);
+    ctx.add_stacks(1);
+    ctx.add_hitstop(2);
+}
+
+fn on_parry(ctx) {
+    ctx.add_hitstop(1);
+}
+";
+
+/// Starter Rhai script for the Demon Katana (`RapidSlash` archetype).
+pub const DEMON_KATANA_SCRIPT: &str = "\
+fn on_weapon_impact(ctx) {
+    ctx.add_damage(1.0);
+    ctx.add_spin_speed(1.2);
+    ctx.self_damage(1.5);
+    ctx.add_stacks(1);
+}
+
+fn on_parry(ctx) {
+    ctx.add_spin_speed(0.5);
+}
+";

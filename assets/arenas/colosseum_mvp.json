@@ -94,7 +94,8 @@
         "base_damage": 14.0,
         "initial_angular_velocity": 5.5,
         "color_hex": "#9E3B2E",
-        "script_path": null
+        "script_path": null,
+        "script_source": "fn on_weapon_impact(ctx) {\n    ctx.add_damage(2.5);\n    ctx.add_weapon_scale(0.04);\n    ctx.add_stacks(1);\n    ctx.add_hitstop(2);\n}\n\nfn on_parry(ctx) {\n    ctx.add_hitstop(1);\n}\n"
       }
     },
     {
@@ -115,7 +116,8 @@
         "base_damage": 9.0,
         "initial_angular_velocity": -12.5,
         "color_hex": "#3D4F63",
-        "script_path": null
+        "script_path": null,
+        "script_source": "fn on_weapon_impact(ctx) {\n    ctx.add_damage(1.0);\n    ctx.add_spin_speed(1.2);\n    ctx.self_damage(1.5);\n    ctx.add_stacks(1);\n}\n\nfn on_parry(ctx) {\n    ctx.add_spin_speed(0.5);\n}\n"
       }
     }
   ]

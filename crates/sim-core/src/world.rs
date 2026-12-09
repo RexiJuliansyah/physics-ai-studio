@@ -1,22 +1,36 @@
-//! Deterministic 2D physics simulation world backed by Rapier2D (`enhanced-determinism`).
+//! Deterministic 2D physics simulation world backed by Rapier2D (`enhanced-determinism`)
+//! with active weapon colliders, combat resolution, and sandboxed Rhai hooks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
 
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rapier2d::prelude::{
-    CCDSolver, ColliderBuilder, ColliderSet, DefaultBroadPhase, Group, ImpulseJointSet,
-    IntegrationParameters, InteractionGroups, InteractionTestMode, IslandManager,
-    MultibodyJointSet, NarrowPhase, PhysicsPipeline, RigidBodyBuilder, RigidBodyHandle,
-    RigidBodySet, SoftBodySet, Vector,
+    ActiveEvents, CCDSolver, ColliderBuilder, ColliderHandle, ColliderSet, DefaultBroadPhase,
+    Group, ImpulseJointSet, IntegrationParameters, InteractionGroups, InteractionTestMode,
+    IslandManager, MultibodyJointSet, NarrowPhase, PhysicsPipeline, RigidBodyBuilder,
+    RigidBodyHandle, RigidBodySet, SharedShape, SoftBodySet, Vector,
 };
 
+use crate::combat::{
+    ColliderEntity, CollisionCollector, DEFAULT_IMPACT_HITSTOP_TICKS, DEFAULT_PARRY_HITSTOP_TICKS,
+    HAZARD_COOLDOWN_SUBSTEPS, HAZARD_PUSH_IMPULSE, HIT_INVULN_SUBSTEPS, PARRY_COOLDOWN_SUBSTEPS,
+    PARRY_RECOIL_IMPULSE, WALL_BOUNCE_COOLDOWN_SUBSTEPS, canonical_pair, compute_knockback_impulse,
+    compute_parry_angular_velocity, normalize_or_fallback,
+};
 use crate::error::SimError;
 use crate::prefab::{CompiledArena, ResolvedPrefab, validate_match_config};
 use crate::schema::{MatchConfig, PrefabKind};
-use crate::snapshot::{BodySnapshot, PrefabSnapshot, RenderSnapshot};
+use crate::script::{
+    CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE,
+    MIN_WEAPON_SCALE, SanitizedScriptActions, ScriptHook, ScriptRunOutcome, ScriptStateSnapshot,
+    WeaponScriptEngine,
+};
+use crate::snapshot::{
+    BodySnapshot, MatchStats, PrefabSnapshot, RenderSnapshot, ScriptDiagnostic, SimEvent,
+};
 use crate::units::{
     FIXED_DT, MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, SUBSTEP_DT, SUBSTEPS_PER_TICK, sanitize_finite,
 };
@@ -30,28 +44,43 @@ pub const GROUP_ARENA_HAZARD: u32 = 0b0010;
 /// Collision bitmask for dynamic runner bodies.
 pub const GROUP_RUNNER_BODY: u32 = 0b0100;
 
-/// Collision bitmask for active weapon blades (reserved for Milestone 2 combat).
+/// Collision bitmask for active weapon blades.
 pub const GROUP_WEAPON_BLADE: u32 = 0b1000;
 
 struct RunnerState {
     body_handle: RigidBodyHandle,
+    body_collider: ColliderHandle,
+    weapon_collider: ColliderHandle,
+    body_radius: f32,
+    base_weapon_length: f32,
+    weapon_thickness: f32,
+    weapon_mass: f32,
+    weapon_scale: f32,
+    current_damage: f32,
+    stacks: u32,
+    damage_dealt: f32,
+    parry_count: u32,
     hp: f32,
     max_hp: f32,
     weapon_angle: f32,
     weapon_angular_velocity: f32,
     eliminated: bool,
+    script: Option<CompiledWeaponScript>,
+    script_disabled: bool,
 }
 
 struct DynamicPrefabState {
     body_handle: RigidBodyHandle,
 }
 
-/// Headless, deterministic 2D physics simulation world.
+/// Headless, deterministic 2D physics simulation world with weapon combat and sandboxed Rhai hooks.
 ///
 /// All entity registries use [`BTreeMap`] (zero `HashMap` iteration) and all randomness flows
 /// through a single [`ChaCha8Rng`] seeded from [`MatchConfig::seed`].
 pub struct SimulationWorld {
     gravity: Vector,
+    max_duration_secs: f32,
+    initial_contestants: usize,
     integration_parameters: IntegrationParameters,
     physics_pipeline: PhysicsPipeline,
     island_manager: IslandManager,
@@ -64,23 +93,37 @@ pub struct SimulationWorld {
     soft_body_set: SoftBodySet,
     ccd_solver: CCDSolver,
     rng: ChaCha8Rng,
+    script_engine: WeaponScriptEngine,
+    collider_entities: BTreeMap<u128, ColliderEntity>,
     runners: BTreeMap<String, RunnerState>,
     dynamic_prefabs: BTreeMap<String, DynamicPrefabState>,
     static_prefabs: BTreeMap<String, ResolvedPrefab>,
+    parry_cooldowns: BTreeMap<(String, String), u32>,
+    hit_cooldowns: BTreeMap<(String, String), u32>,
+    wall_cooldowns: BTreeMap<String, u32>,
+    hazard_cooldowns: BTreeMap<(String, String), u32>,
+    hit_stop_ticks: u32,
+    tick_events: Vec<SimEvent>,
+    tick_warnings: Vec<ScriptDiagnostic>,
+    stats: MatchStats,
     tick: u64,
 }
 
 impl SimulationWorld {
-    /// Validates `config` and constructs a deterministic simulation world ready at tick `0`.
+    /// Validates `config`, compiles weapon Rhai scripts once, and constructs a world at tick `0`.
     ///
     /// # Errors
-    /// Returns [`SimError`] if the arena prefab graph or any contestant configuration is invalid.
+    /// Returns [`SimError`] if the arena prefab graph, any contestant configuration, or any
+    /// weapon Rhai script fails validation.
     pub fn try_new(config: &MatchConfig) -> Result<Self, SimError> {
         let compiled = validate_match_config(config)?;
+        let script_engine = WeaponScriptEngine::new();
         let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
 
         let mut rigid_body_set = RigidBodySet::new();
         let mut collider_set = ColliderSet::new();
+        let mut collider_entities = BTreeMap::new();
+        let mut next_tag: u128 = 1;
         let mut dynamic_prefabs = BTreeMap::new();
         let mut static_prefabs = BTreeMap::new();
 
@@ -88,6 +131,8 @@ impl SimulationWorld {
             &compiled,
             &mut rigid_body_set,
             &mut collider_set,
+            &mut collider_entities,
+            &mut next_tag,
             &mut dynamic_prefabs,
             &mut static_prefabs,
         );
@@ -95,10 +140,19 @@ impl SimulationWorld {
         let runners = spawn_contestants(
             config,
             &compiled,
+            &script_engine,
             &mut rng,
             &mut rigid_body_set,
             &mut collider_set,
+            &mut collider_entities,
+            &mut next_tag,
         )?;
+
+        let mut stats = MatchStats::default();
+        for id in runners.keys() {
+            stats.damage_dealt_by_runner.insert(id.clone(), 0.0);
+            stats.parries_by_runner.insert(id.clone(), 0);
+        }
 
         let integration_parameters = IntegrationParameters {
             dt: SUBSTEP_DT,
@@ -107,6 +161,8 @@ impl SimulationWorld {
 
         Ok(Self {
             gravity: Vector::new(compiled.gravity[0], compiled.gravity[1]),
+            max_duration_secs: config.max_duration_secs,
+            initial_contestants: runners.len(),
             integration_parameters,
             physics_pipeline: PhysicsPipeline::new(),
             island_manager: IslandManager::new(),
@@ -119,9 +175,19 @@ impl SimulationWorld {
             soft_body_set: SoftBodySet::new(),
             ccd_solver: CCDSolver::new(),
             rng,
+            script_engine,
+            collider_entities,
             runners,
             dynamic_prefabs,
             static_prefabs,
+            parry_cooldowns: BTreeMap::new(),
+            hit_cooldowns: BTreeMap::new(),
+            wall_cooldowns: BTreeMap::new(),
+            hazard_cooldowns: BTreeMap::new(),
+            hit_stop_ticks: 0,
+            tick_events: Vec::new(),
+            tick_warnings: Vec::new(),
+            stats,
             tick: 0,
         })
     }
@@ -132,12 +198,43 @@ impl SimulationWorld {
         self.tick
     }
 
+    /// Returns cumulative match statistics.
+    #[must_use]
+    pub const fn stats(&self) -> &MatchStats {
+        &self.stats
+    }
+
     /// Advances the simulation by one fixed 60 Hz tick (`SUBSTEPS_PER_TICK` physics substeps).
+    ///
+    /// - When `hit_stop_ticks > 0`, physics integration is paused while `tick` advances and
+    ///   `hit_stop_ticks` decrements deterministically.
+    /// - When `stats.is_finished == true`, subsequent calls remain safe and deterministic.
     pub fn step_tick(&mut self) -> RenderSnapshot {
+        self.tick_events.clear();
+        self.tick_warnings.clear();
+        self.tick = self.tick.saturating_add(1);
+
+        if self.stats.is_finished {
+            return self.snapshot();
+        }
+
+        if self.hit_stop_ticks > 0 {
+            self.hit_stop_ticks -= 1;
+            self.update_match_completion();
+            return self.snapshot();
+        }
+
         let physics_hooks = ();
-        let event_handler = ();
 
         for _ in 0..SUBSTEPS_PER_TICK {
+            decrement_cooldowns(&mut self.parry_cooldowns);
+            decrement_cooldowns(&mut self.hit_cooldowns);
+            decrement_cooldowns(&mut self.wall_cooldowns);
+            decrement_cooldowns(&mut self.hazard_cooldowns);
+
+            self.sync_all_weapon_colliders();
+
+            let collector = CollisionCollector::new();
             self.physics_pipeline.step(
                 self.gravity,
                 &self.integration_parameters,
@@ -151,13 +248,16 @@ impl SimulationWorld {
                 &mut self.soft_body_set,
                 &mut self.ccd_solver,
                 &physics_hooks,
-                &event_handler,
+                &collector,
             );
 
+            let pairs = collector.drain_sorted_dedup();
+            self.process_collision_pairs(&pairs);
             self.clamp_runner_velocities_and_advance_weapons();
         }
 
-        self.tick = self.tick.saturating_add(1);
+        self.run_on_tick_hooks();
+        self.update_match_completion();
         self.snapshot()
     }
 
@@ -184,6 +284,11 @@ impl SimulationWorld {
                     rotation_rad: rb.rotation().angle(),
                     weapon_angle: runner.weapon_angle,
                     angular_velocity: rb.angvel(),
+                    weapon_scale: runner.weapon_scale,
+                    current_damage: runner.current_damage,
+                    stacks: runner.stacks,
+                    damage_dealt: runner.damage_dealt,
+                    parry_count: runner.parry_count,
                     hp: runner.hp,
                     max_hp: runner.max_hp,
                     eliminated: runner.eliminated,
@@ -191,7 +296,6 @@ impl SimulationWorld {
             }
         }
 
-        // Merge static and dynamic prefabs into a single BTreeMap-sorted Vec by node ID.
         let mut prefab_map = BTreeMap::new();
         for (id, prefab) in &self.static_prefabs {
             prefab_map.insert(
@@ -224,8 +328,12 @@ impl SimulationWorld {
         RenderSnapshot {
             tick: self.tick,
             elapsed_secs,
+            hit_stop_ticks: self.hit_stop_ticks,
             bodies,
             prefabs,
+            events: self.tick_events.clone(),
+            script_warnings: self.tick_warnings.clone(),
+            stats: self.stats.clone(),
         }
     }
 
@@ -235,14 +343,551 @@ impl SimulationWorld {
         self.snapshot().state_hash_sha256()
     }
 
-    /// Exposes the deterministic PRNG for future subsystems (combat micro-jitter, Rhai hooks).
+    /// Exposes the deterministic PRNG for future subsystems.
     #[must_use]
     pub const fn rng_mut(&mut self) -> &mut ChaCha8Rng {
         &mut self.rng
     }
 
+    fn process_collision_pairs(&mut self, pairs: &[(u128, u128)]) {
+        let mut parried_this_substep: BTreeSet<(String, String)> = BTreeSet::new();
+
+        for &(tag1, tag2) in pairs {
+            let Some(entity1) = self.collider_entities.get(&tag1).cloned() else {
+                continue;
+            };
+            let Some(entity2) = self.collider_entities.get(&tag2).cloned() else {
+                continue;
+            };
+
+            match (entity1, entity2) {
+                (
+                    ColliderEntity::RunnerWeapon { runner_id: a },
+                    ColliderEntity::RunnerWeapon { runner_id: b },
+                ) => {
+                    if a != b {
+                        let pair = canonical_pair(&a, &b);
+                        if parried_this_substep.insert(pair.clone()) {
+                            self.resolve_parry(&pair.0, &pair.1);
+                        }
+                    }
+                }
+                (
+                    ColliderEntity::RunnerWeapon {
+                        runner_id: attacker,
+                    },
+                    ColliderEntity::RunnerBody {
+                        runner_id: defender,
+                    },
+                )
+                | (
+                    ColliderEntity::RunnerBody {
+                        runner_id: defender,
+                    },
+                    ColliderEntity::RunnerWeapon {
+                        runner_id: attacker,
+                    },
+                ) => {
+                    if attacker != defender {
+                        self.resolve_weapon_impact(&attacker, &defender);
+                    }
+                }
+                (ColliderEntity::RunnerBody { runner_id }, ColliderEntity::Wall { .. })
+                | (ColliderEntity::Wall { .. }, ColliderEntity::RunnerBody { runner_id }) => {
+                    self.resolve_wall_bounce(&runner_id);
+                }
+                (
+                    ColliderEntity::RunnerBody { runner_id },
+                    ColliderEntity::Hazard {
+                        prefab_id,
+                        contact_damage,
+                    },
+                )
+                | (
+                    ColliderEntity::Hazard {
+                        prefab_id,
+                        contact_damage,
+                    },
+                    ColliderEntity::RunnerBody { runner_id },
+                ) => {
+                    self.resolve_hazard_hit(&runner_id, &prefab_id, contact_damage);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_parry(&mut self, first_id: &str, second_id: &str) {
+        let pair_key = canonical_pair(first_id, second_id);
+        if self.parry_cooldowns.contains_key(&pair_key) {
+            return;
+        }
+
+        let (Some(first_pos), Some(second_pos), Some(first_vel), Some(second_vel)) = (
+            self.runner_position(first_id),
+            self.runner_position(second_id),
+            self.runner_velocity(first_id),
+            self.runner_velocity(second_id),
+        ) else {
+            return;
+        };
+
+        if self.is_runner_eliminated(first_id) || self.is_runner_eliminated(second_id) {
+            return;
+        }
+
+        self.parry_cooldowns
+            .insert(pair_key, PARRY_COOLDOWN_SUBSTEPS);
+
+        let parry_factor_a: f32 = self.rng.random_range(0.95_f32..=1.05_f32);
+        let parry_factor_b: f32 = self.rng.random_range(0.95_f32..=1.05_f32);
+
+        if let Some(first) = self.runners.get_mut(first_id) {
+            first.weapon_angular_velocity =
+                compute_parry_angular_velocity(first.weapon_angular_velocity, parry_factor_a);
+            first.parry_count = first.parry_count.saturating_add(1);
+        }
+        if let Some(second) = self.runners.get_mut(second_id) {
+            second.weapon_angular_velocity =
+                compute_parry_angular_velocity(second.weapon_angular_velocity, parry_factor_b);
+            second.parry_count = second.parry_count.saturating_add(1);
+        }
+
+        let normal =
+            normalize_or_fallback(second_pos[0] - first_pos[0], second_pos[1] - first_pos[1]);
+        self.apply_runner_impulse(
+            first_id,
+            [
+                -normal[0] * PARRY_RECOIL_IMPULSE,
+                -normal[1] * PARRY_RECOIL_IMPULSE,
+            ],
+        );
+        self.apply_runner_impulse(
+            second_id,
+            [
+                normal[0] * PARRY_RECOIL_IMPULSE,
+                normal[1] * PARRY_RECOIL_IMPULSE,
+            ],
+        );
+
+        let midpoint = [
+            f32::midpoint(first_pos[0], second_pos[0]),
+            f32::midpoint(first_pos[1], second_pos[1]),
+        ];
+        let impact_speed = (first_vel[0] - second_vel[0]).hypot(first_vel[1] - second_vel[1]);
+
+        self.stats.total_parries = self.stats.total_parries.saturating_add(1);
+        if let Some(entry) = self.stats.parries_by_runner.get_mut(first_id) {
+            *entry = entry.saturating_add(1);
+        }
+        if let Some(entry) = self.stats.parries_by_runner.get_mut(second_id) {
+            *entry = entry.saturating_add(1);
+        }
+
+        self.hit_stop_ticks = self.hit_stop_ticks.max(DEFAULT_PARRY_HITSTOP_TICKS);
+        self.tick_events.push(SimEvent::Parry {
+            tick: self.tick,
+            first_id: first_id.to_owned(),
+            second_id: second_id.to_owned(),
+            position: midpoint,
+            impact_speed: sanitize_finite(impact_speed, 0.0, MAX_LINEAR_SPEED * 2.0).unwrap_or(0.0),
+        });
+
+        // Invoke Rhai on_parry in canonical ID order.
+        let _ = self.invoke_runner_hook(first_id, ScriptHook::OnParry, midpoint);
+        let _ = self.invoke_runner_hook(second_id, ScriptHook::OnParry, midpoint);
+    }
+
+    fn resolve_weapon_impact(&mut self, attacker_id: &str, defender_id: &str) {
+        if attacker_id == defender_id {
+            return;
+        }
+        if self.is_runner_eliminated(attacker_id) || self.is_runner_eliminated(defender_id) {
+            return;
+        }
+
+        let cooldown_key = (attacker_id.to_owned(), defender_id.to_owned());
+        if self.hit_cooldowns.contains_key(&cooldown_key) {
+            return;
+        }
+
+        let (Some(attacker_pos), Some(defender_pos)) = (
+            self.runner_position(attacker_id),
+            self.runner_position(defender_id),
+        ) else {
+            return;
+        };
+
+        let (damage, weapon_mass, weapon_omega) = match self.runners.get(attacker_id) {
+            Some(attacker) => (
+                attacker.current_damage,
+                attacker.weapon_mass,
+                attacker.weapon_angular_velocity,
+            ),
+            None => return,
+        };
+
+        self.hit_cooldowns.insert(cooldown_key, HIT_INVULN_SUBSTEPS);
+
+        let mut defender_eliminated_now = false;
+        if let Some(defender) = self.runners.get_mut(defender_id) {
+            defender.hp = (defender.hp - damage).max(0.0);
+            if defender.hp <= 0.0 && !defender.eliminated {
+                defender_eliminated_now = true;
+            }
+        }
+        if let Some(attacker) = self.runners.get_mut(attacker_id) {
+            attacker.damage_dealt += damage;
+        }
+
+        self.stats.total_impacts = self.stats.total_impacts.saturating_add(1);
+        if let Some(entry) = self.stats.damage_dealt_by_runner.get_mut(attacker_id) {
+            *entry += damage;
+        }
+
+        let midpoint = [
+            f32::midpoint(attacker_pos[0], defender_pos[0]),
+            f32::midpoint(attacker_pos[1], defender_pos[1]),
+        ];
+        self.hit_stop_ticks = self.hit_stop_ticks.max(DEFAULT_IMPACT_HITSTOP_TICKS);
+        self.tick_events.push(SimEvent::Impact {
+            tick: self.tick,
+            attacker_id: attacker_id.to_owned(),
+            defender_id: defender_id.to_owned(),
+            damage,
+            position: midpoint,
+        });
+
+        let bonus_knockback =
+            self.invoke_runner_hook(attacker_id, ScriptHook::OnWeaponImpact, midpoint);
+
+        let normal = normalize_or_fallback(
+            defender_pos[0] - attacker_pos[0],
+            defender_pos[1] - attacker_pos[1],
+        );
+        let impulse_mag = compute_knockback_impulse(weapon_mass, weapon_omega, bonus_knockback);
+        self.apply_runner_impulse(
+            defender_id,
+            [normal[0] * impulse_mag, normal[1] * impulse_mag],
+        );
+
+        if defender_eliminated_now {
+            self.eliminate_runner(defender_id, Some(attacker_id), defender_pos);
+        }
+    }
+
+    fn resolve_wall_bounce(&mut self, runner_id: &str) {
+        if self.is_runner_eliminated(runner_id) || self.wall_cooldowns.contains_key(runner_id) {
+            return;
+        }
+        let (Some(pos), Some(vel)) = (
+            self.runner_position(runner_id),
+            self.runner_velocity(runner_id),
+        ) else {
+            return;
+        };
+
+        self.wall_cooldowns
+            .insert(runner_id.to_owned(), WALL_BOUNCE_COOLDOWN_SUBSTEPS);
+        let speed = sanitize_finite(vel[0].hypot(vel[1]), 0.0, MAX_LINEAR_SPEED).unwrap_or(0.0);
+
+        self.tick_events.push(SimEvent::WallBounce {
+            tick: self.tick,
+            runner_id: runner_id.to_owned(),
+            position: pos,
+            speed,
+        });
+
+        let _ = self.invoke_runner_hook(runner_id, ScriptHook::OnWallBounce, pos);
+    }
+
+    fn resolve_hazard_hit(&mut self, runner_id: &str, prefab_id: &str, contact_damage: f32) {
+        if self.is_runner_eliminated(runner_id) {
+            return;
+        }
+        let key = (runner_id.to_owned(), prefab_id.to_owned());
+        if self.hazard_cooldowns.contains_key(&key) {
+            return;
+        }
+        let Some(runner_pos) = self.runner_position(runner_id) else {
+            return;
+        };
+
+        self.hazard_cooldowns.insert(key, HAZARD_COOLDOWN_SUBSTEPS);
+
+        let hazard_pos = self.prefab_position(prefab_id).unwrap_or([0.0, 0.0]);
+        let outward =
+            normalize_or_fallback(runner_pos[0] - hazard_pos[0], runner_pos[1] - hazard_pos[1]);
+        self.apply_runner_impulse(
+            runner_id,
+            [
+                outward[0] * HAZARD_PUSH_IMPULSE,
+                outward[1] * HAZARD_PUSH_IMPULSE,
+            ],
+        );
+
+        let safe_damage = sanitize_finite(contact_damage, 0.0, MAX_EFFECTIVE_DAMAGE).unwrap_or(0.0);
+        let mut eliminated_now = false;
+        if let Some(runner) = self.runners.get_mut(runner_id) {
+            runner.hp = (runner.hp - safe_damage).max(0.0);
+            if runner.hp <= 0.0 && !runner.eliminated {
+                eliminated_now = true;
+            }
+        }
+
+        self.stats.total_hazard_hits = self.stats.total_hazard_hits.saturating_add(1);
+        self.tick_events.push(SimEvent::HazardHit {
+            tick: self.tick,
+            runner_id: runner_id.to_owned(),
+            prefab_id: prefab_id.to_owned(),
+            damage: safe_damage,
+            position: runner_pos,
+        });
+
+        if eliminated_now {
+            self.eliminate_runner(runner_id, None, runner_pos);
+        }
+    }
+
+    fn run_on_tick_hooks(&mut self) {
+        let runner_ids: Vec<String> = self.runners.keys().cloned().collect();
+        for runner_id in runner_ids {
+            if self.is_runner_eliminated(&runner_id) {
+                continue;
+            }
+            if let Some(pos) = self.runner_position(&runner_id) {
+                let _ = self.invoke_runner_hook(&runner_id, ScriptHook::OnTick, pos);
+            }
+        }
+    }
+
+    /// Invokes a Rhai hook for `runner_id`, applies sanitized mutations, and returns bonus knockback.
+    fn invoke_runner_hook(
+        &mut self,
+        runner_id: &str,
+        hook: ScriptHook,
+        contact_pos: [f32; 2],
+    ) -> f32 {
+        let Some(runner) = self.runners.get(runner_id) else {
+            return 0.0;
+        };
+        if runner.eliminated || runner.script_disabled {
+            return 0.0;
+        }
+        let Some(script) = runner.script.as_ref() else {
+            return 0.0;
+        };
+        if !script.has_hook(hook) {
+            return 0.0;
+        }
+
+        let state = ScriptStateSnapshot {
+            hp: runner.hp,
+            max_hp: runner.max_hp,
+            damage: runner.current_damage,
+            weapon_scale: runner.weapon_scale,
+            weapon_length: runner.base_weapon_length * runner.weapon_scale,
+            spin_speed: runner.weapon_angular_velocity,
+            stacks: runner.stacks,
+            hit_x: contact_pos[0],
+            hit_y: contact_pos[1],
+            dt: FIXED_DT,
+            tick: self.tick,
+        };
+
+        let outcome = self.script_engine.run_hook(script, hook, state);
+        match outcome {
+            ScriptRunOutcome::Skipped => 0.0,
+            ScriptRunOutcome::Faulted { message } => {
+                if let Some(runner_mut) = self.runners.get_mut(runner_id) {
+                    runner_mut.script_disabled = true;
+                }
+                self.tick_warnings.push(ScriptDiagnostic {
+                    tick: self.tick,
+                    runner_id: runner_id.to_owned(),
+                    hook: hook.fn_name().to_owned(),
+                    message,
+                });
+                0.0
+            }
+            ScriptRunOutcome::Applied(actions) => {
+                self.apply_sanitized_actions(runner_id, hook, actions, contact_pos)
+            }
+        }
+    }
+
+    fn apply_sanitized_actions(
+        &mut self,
+        runner_id: &str,
+        hook: ScriptHook,
+        actions: SanitizedScriptActions,
+        contact_pos: [f32; 2],
+    ) -> f32 {
+        for warning in actions.warnings {
+            self.tick_warnings.push(ScriptDiagnostic {
+                tick: self.tick,
+                runner_id: runner_id.to_owned(),
+                hook: hook.fn_name().to_owned(),
+                message: warning,
+            });
+        }
+
+        let mut self_eliminated = false;
+        let mut scale_changed = false;
+
+        if let Some(runner) = self.runners.get_mut(runner_id) {
+            if actions.damage_delta != 0.0 {
+                runner.current_damage = (runner.current_damage + actions.damage_delta)
+                    .clamp(MIN_EFFECTIVE_DAMAGE, MAX_EFFECTIVE_DAMAGE);
+            }
+
+            if actions.spin_speed_delta != 0.0 {
+                let sign = if runner.weapon_angular_velocity < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let updated = runner.weapon_angular_velocity + (sign * actions.spin_speed_delta);
+                runner.weapon_angular_velocity =
+                    sanitize_finite(updated, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+                        .unwrap_or(runner.weapon_angular_velocity);
+            }
+
+            let prev_scale = runner.weapon_scale;
+            if let Some(override_scale) = actions.weapon_scale_override {
+                runner.weapon_scale = override_scale.clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
+            }
+            if actions.weapon_scale_delta != 0.0 {
+                runner.weapon_scale = (runner.weapon_scale + actions.weapon_scale_delta)
+                    .clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
+            }
+            scale_changed = (runner.weapon_scale - prev_scale).abs() > 1e-5;
+
+            if actions.stacks_delta > 0 {
+                let inc = u32::try_from(actions.stacks_delta).unwrap_or(0);
+                runner.stacks = runner.stacks.saturating_add(inc);
+            } else if actions.stacks_delta < 0 {
+                runner.stacks = runner
+                    .stacks
+                    .saturating_sub(actions.stacks_delta.unsigned_abs());
+            }
+
+            if actions.self_damage > 0.0 {
+                runner.hp = (runner.hp - actions.self_damage).max(0.0);
+                if runner.hp <= 0.0 && !runner.eliminated {
+                    self_eliminated = true;
+                }
+            }
+        }
+
+        if actions.hitstop_ticks > 0 {
+            self.hit_stop_ticks = self.hit_stop_ticks.max(actions.hitstop_ticks);
+        }
+
+        if scale_changed {
+            self.sync_single_weapon_shape(runner_id);
+        }
+
+        if self_eliminated {
+            let pos = self.runner_position(runner_id).unwrap_or(contact_pos);
+            self.eliminate_runner(runner_id, None, pos);
+        }
+
+        actions.bonus_knockback
+    }
+
+    fn eliminate_runner(&mut self, runner_id: &str, killer_id: Option<&str>, position: [f32; 2]) {
+        if let Some(runner) = self.runners.get_mut(runner_id) {
+            if runner.eliminated {
+                return;
+            }
+            runner.eliminated = true;
+            runner.hp = 0.0;
+            if let Some(body_col) = self.collider_set.get_mut(runner.body_collider) {
+                body_col.set_enabled(false);
+            }
+            if let Some(weapon_col) = self.collider_set.get_mut(runner.weapon_collider) {
+                weapon_col.set_enabled(false);
+            }
+            if let Some(rb) = self.rigid_body_set.get_mut(runner.body_handle) {
+                rb.set_linvel(Vector::new(0.0, 0.0), false);
+                rb.set_angvel(0.0, false);
+                rb.set_enabled(false);
+            }
+        }
+
+        self.tick_events.push(SimEvent::Eliminated {
+            tick: self.tick,
+            runner_id: runner_id.to_owned(),
+            killer_id: killer_id.map(str::to_owned),
+            position,
+        });
+    }
+
+    fn update_match_completion(&mut self) {
+        if self.stats.is_finished {
+            return;
+        }
+
+        let survivors: Vec<&String> = self
+            .runners
+            .iter()
+            .filter_map(|(id, r)| (!r.eliminated).then_some(id))
+            .collect();
+
+        #[allow(clippy::cast_precision_loss)]
+        let elapsed_secs = (self.tick as f32) * FIXED_DT;
+
+        if self.initial_contestants >= 2 && survivors.len() <= 1 {
+            self.stats.is_finished = true;
+            self.stats.winner_id = survivors.first().map(|id| (*id).clone());
+        } else if elapsed_secs >= self.max_duration_secs {
+            self.stats.is_finished = true;
+            self.stats.winner_id = if survivors.len() == 1 {
+                survivors.first().map(|id| (*id).clone())
+            } else {
+                None
+            };
+        }
+    }
+
+    fn sync_all_weapon_colliders(&mut self) {
+        for runner in self.runners.values() {
+            if runner.eliminated {
+                continue;
+            }
+            let body_rot = self
+                .rigid_body_set
+                .get(runner.body_handle)
+                .map_or(0.0, |rb| rb.rotation().angle());
+            let local_angle = runner.weapon_angle - body_rot;
+            let effective_len = runner.base_weapon_length * runner.weapon_scale;
+            let offset_r = runner.body_radius + (effective_len * 0.5);
+            let (sin_a, cos_a) = local_angle.sin_cos();
+
+            if let Some(col) = self.collider_set.get_mut(runner.weapon_collider) {
+                col.set_translation_wrt_parent(Vector::new(offset_r * cos_a, offset_r * sin_a));
+                col.set_rotation_wrt_parent(local_angle);
+            }
+        }
+    }
+
+    fn sync_single_weapon_shape(&mut self, runner_id: &str) {
+        let Some(runner) = self.runners.get(runner_id) else {
+            return;
+        };
+        let half_len = (runner.base_weapon_length * runner.weapon_scale * 0.5).max(0.05);
+        let half_thick = (runner.weapon_thickness * 0.5).max(0.02);
+        if let Some(col) = self.collider_set.get_mut(runner.weapon_collider) {
+            col.set_shape(SharedShape::cuboid(half_len, half_thick));
+        }
+    }
+
     fn clamp_runner_velocities_and_advance_weapons(&mut self) {
         for runner in self.runners.values_mut() {
+            if runner.eliminated {
+                continue;
+            }
             if let Some(rb) = self.rigid_body_set.get_mut(runner.body_handle) {
                 let vel = rb.linvel();
                 let speed = vel.x.hypot(vel.y);
@@ -265,12 +910,76 @@ impl SimulationWorld {
             }
         }
     }
+
+    fn apply_runner_impulse(&mut self, runner_id: &str, impulse: [f32; 2]) {
+        let Some(ix) = sanitize_finite(impulse[0], -50.0, 50.0) else {
+            return;
+        };
+        let Some(iy) = sanitize_finite(impulse[1], -50.0, 50.0) else {
+            return;
+        };
+        if let Some(runner) = self.runners.get(runner_id)
+            && !runner.eliminated
+            && let Some(rb) = self.rigid_body_set.get_mut(runner.body_handle)
+        {
+            rb.apply_impulse(Vector::new(ix, iy), true);
+        }
+    }
+
+    fn runner_position(&self, runner_id: &str) -> Option<[f32; 2]> {
+        let runner = self.runners.get(runner_id)?;
+        let rb = self.rigid_body_set.get(runner.body_handle)?;
+        let pos = rb.translation();
+        Some([pos.x, pos.y])
+    }
+
+    fn runner_velocity(&self, runner_id: &str) -> Option<[f32; 2]> {
+        let runner = self.runners.get(runner_id)?;
+        let rb = self.rigid_body_set.get(runner.body_handle)?;
+        let vel = rb.linvel();
+        Some([vel.x, vel.y])
+    }
+
+    fn prefab_position(&self, prefab_id: &str) -> Option<[f32; 2]> {
+        if let Some(dyn_prefab) = self.dynamic_prefabs.get(prefab_id)
+            && let Some(rb) = self.rigid_body_set.get(dyn_prefab.body_handle)
+        {
+            let pos = rb.translation();
+            return Some([pos.x, pos.y]);
+        }
+        self.static_prefabs.get(prefab_id).map(|p| p.position)
+    }
+
+    fn is_runner_eliminated(&self, runner_id: &str) -> bool {
+        self.runners
+            .get(runner_id)
+            .is_none_or(|runner| runner.eliminated)
+    }
+}
+
+fn decrement_cooldowns<K: Ord>(map: &mut BTreeMap<K, u32>) {
+    map.retain(|_, remaining| {
+        if *remaining > 1 {
+            *remaining -= 1;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn alloc_tag(next_tag: &mut u128) -> u128 {
+    let tag = *next_tag;
+    *next_tag = next_tag.saturating_add(1);
+    tag
 }
 
 fn spawn_arena_prefabs(
     compiled: &CompiledArena,
     rigid_body_set: &mut RigidBodySet,
     collider_set: &mut ColliderSet,
+    collider_entities: &mut BTreeMap<u128, ColliderEntity>,
+    next_tag: &mut u128,
     dynamic_prefabs: &mut BTreeMap<String, DynamicPrefabState>,
     static_prefabs: &mut BTreeMap<String, ResolvedPrefab>,
 ) {
@@ -293,12 +1002,15 @@ fn spawn_arena_prefabs(
                 segments,
             } => {
                 spawn_colosseum_ring(
+                    id,
                     resolved,
                     outer_radius,
                     wall_thickness,
                     segments,
                     wall_groups,
                     collider_set,
+                    collider_entities,
+                    next_tag,
                 );
                 static_prefabs.insert(id.clone(), resolved.clone());
             }
@@ -309,16 +1021,20 @@ fn spawn_arena_prefabs(
                 radius,
                 teeth,
                 angular_speed,
-                ..
+                contact_damage,
             } => {
                 let handle = spawn_rotating_cog(
+                    id,
                     resolved,
                     radius,
                     teeth,
                     angular_speed,
+                    contact_damage,
                     hazard_groups,
                     rigid_body_set,
                     collider_set,
+                    collider_entities,
+                    next_tag,
                 );
                 dynamic_prefabs.insert(
                     id.clone(),
@@ -331,18 +1047,21 @@ fn spawn_arena_prefabs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_colosseum_ring(
+    prefab_id: &str,
     resolved: &ResolvedPrefab,
     outer_radius: f32,
     wall_thickness: f32,
     segments: u16,
     groups: InteractionGroups,
     collider_set: &mut ColliderSet,
+    collider_entities: &mut BTreeMap<u128, ColliderEntity>,
+    next_tag: &mut u128,
 ) {
     let count = usize::from(segments);
     let mid_radius = outer_radius - (wall_thickness * 0.5);
     let step = TAU / f32::from(segments);
-    // Slight chord overlap prevents micro-gaps between adjacent wall segments.
     let half_chord = (mid_radius * (step * 0.5).sin()) + (wall_thickness * 0.15);
     let half_thick = wall_thickness * 0.5;
 
@@ -353,25 +1072,38 @@ fn spawn_colosseum_ring(
         let cx = resolved.position[0] + mid_radius * cos_t;
         let cy = resolved.position[1] + mid_radius * sin_t;
 
+        let tag = alloc_tag(next_tag);
         let collider = ColliderBuilder::cuboid(half_thick, half_chord)
             .translation(Vector::new(cx, cy))
             .rotation(theta)
             .restitution(0.85)
             .friction(0.15)
             .collision_groups(groups)
+            .user_data(tag)
             .build();
         collider_set.insert(collider);
+        collider_entities.insert(
+            tag,
+            ColliderEntity::Wall {
+                prefab_id: prefab_id.to_owned(),
+            },
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_rotating_cog(
+    prefab_id: &str,
     resolved: &ResolvedPrefab,
     radius: f32,
     teeth: u8,
     angular_speed: f32,
+    contact_damage: f32,
     groups: InteractionGroups,
     rigid_body_set: &mut RigidBodySet,
     collider_set: &mut ColliderSet,
+    collider_entities: &mut BTreeMap<u128, ColliderEntity>,
+    next_tag: &mut u128,
 ) -> RigidBodyHandle {
     let body = RigidBodyBuilder::kinematic_velocity_based()
         .translation(Vector::new(resolved.position[0], resolved.position[1]))
@@ -381,12 +1113,21 @@ fn spawn_rotating_cog(
     let handle = rigid_body_set.insert(body);
 
     let hub_radius = radius * 0.72;
+    let hub_tag = alloc_tag(next_tag);
     let hub = ColliderBuilder::ball(hub_radius)
         .restitution(0.95)
         .friction(0.1)
         .collision_groups(groups)
+        .user_data(hub_tag)
         .build();
     collider_set.insert_with_parent(hub, handle, rigid_body_set);
+    collider_entities.insert(
+        hub_tag,
+        ColliderEntity::Hazard {
+            prefab_id: prefab_id.to_owned(),
+            contact_damage,
+        },
+    );
 
     let tooth_half_len = (radius - hub_radius) * 0.55;
     let tooth_half_width = (radius * 0.14).max(0.08);
@@ -396,25 +1137,38 @@ fn spawn_rotating_cog(
     for idx in 0..teeth {
         let theta = f32::from(idx) * step;
         let (sin_t, cos_t) = theta.sin_cos();
+        let tooth_tag = alloc_tag(next_tag);
         let tooth = ColliderBuilder::cuboid(tooth_half_len, tooth_half_width)
             .translation(Vector::new(tooth_center_r * cos_t, tooth_center_r * sin_t))
             .rotation(theta)
             .restitution(0.95)
             .friction(0.1)
             .collision_groups(groups)
+            .user_data(tooth_tag)
             .build();
         collider_set.insert_with_parent(tooth, handle, rigid_body_set);
+        collider_entities.insert(
+            tooth_tag,
+            ColliderEntity::Hazard {
+                prefab_id: prefab_id.to_owned(),
+                contact_damage,
+            },
+        );
     }
 
     handle
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_contestants(
     config: &MatchConfig,
     compiled: &CompiledArena,
+    script_engine: &WeaponScriptEngine,
     rng: &mut ChaCha8Rng,
     rigid_body_set: &mut RigidBodySet,
     collider_set: &mut ColliderSet,
+    collider_entities: &mut BTreeMap<u128, ColliderEntity>,
+    next_tag: &mut u128,
 ) -> Result<BTreeMap<String, RunnerState>, SimError> {
     let body_groups = InteractionGroups::new(
         Group::from_bits_truncate(GROUP_RUNNER_BODY),
@@ -423,8 +1177,12 @@ fn spawn_contestants(
         ),
         InteractionTestMode::And,
     );
+    let weapon_groups = InteractionGroups::new(
+        Group::from_bits_truncate(GROUP_WEAPON_BLADE),
+        Group::from_bits_truncate(GROUP_RUNNER_BODY | GROUP_WEAPON_BLADE),
+        InteractionTestMode::And,
+    );
 
-    // Sort contestants deterministically by ID before consuming PRNG draws.
     let mut ordered_contestants = BTreeMap::new();
     for contestant in &config.contestants {
         ordered_contestants.insert(contestant.id.as_str(), contestant);
@@ -438,49 +1196,124 @@ fn spawn_contestants(
             .ok_or_else(|| SimError::UnknownNodeId {
                 id: contestant.spawn_node_id.clone(),
             })?;
-
-        let launch_speed = match spawn_node.prefab {
-            PrefabKind::StoneSpawnPit { launch_speed, .. } => launch_speed,
-            _ => 0.0,
-        };
-
-        // Perturb spawn launch direction deterministically via ChaCha8Rng.
-        let jitter_rad: f32 = rng.random_range(-0.35_f32..=0.35_f32);
-        let launch_angle = spawn_node.rotation_rad + jitter_rad;
-        let (sin_a, cos_a) = launch_angle.sin_cos();
-        let init_vel = Vector::new(launch_speed * cos_a, launch_speed * sin_a);
-
-        let rb = RigidBodyBuilder::dynamic()
-            .translation(Vector::new(spawn_node.position[0], spawn_node.position[1]))
-            .linvel(init_vel)
-            .ccd_enabled(true)
-            .linear_damping(0.05)
-            .angular_damping(0.05)
-            .build();
-        let handle = rigid_body_set.insert(rb);
-
-        let collider = ColliderBuilder::ball(contestant.weapon.body_radius)
-            .mass(contestant.weapon.body_mass)
-            .restitution(contestant.weapon.restitution)
-            .friction(0.1)
-            .collision_groups(body_groups)
-            .build();
-        collider_set.insert_with_parent(collider, handle, rigid_body_set);
-
-        let initial_weapon_angle: f32 = rng.random_range(0.0_f32..TAU);
-
-        runners.insert(
-            id.to_owned(),
-            RunnerState {
-                body_handle: handle,
-                hp: contestant.weapon.base_hp,
-                max_hp: contestant.weapon.base_hp,
-                weapon_angle: initial_weapon_angle,
-                weapon_angular_velocity: contestant.weapon.initial_angular_velocity,
-                eliminated: false,
-            },
-        );
+        let runner = spawn_single_contestant(
+            id,
+            contestant,
+            spawn_node,
+            body_groups,
+            weapon_groups,
+            script_engine,
+            rng,
+            rigid_body_set,
+            collider_set,
+            collider_entities,
+            next_tag,
+        )?;
+        runners.insert(id.to_owned(), runner);
     }
 
     Ok(runners)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_single_contestant(
+    id: &str,
+    contestant: &crate::schema::ContestantConfig,
+    spawn_node: &ResolvedPrefab,
+    body_groups: InteractionGroups,
+    weapon_groups: InteractionGroups,
+    script_engine: &WeaponScriptEngine,
+    rng: &mut ChaCha8Rng,
+    rigid_body_set: &mut RigidBodySet,
+    collider_set: &mut ColliderSet,
+    collider_entities: &mut BTreeMap<u128, ColliderEntity>,
+    next_tag: &mut u128,
+) -> Result<RunnerState, SimError> {
+    let launch_speed = match spawn_node.prefab {
+        PrefabKind::StoneSpawnPit { launch_speed, .. } => launch_speed,
+        _ => 0.0,
+    };
+
+    let jitter_rad: f32 = rng.random_range(-0.35_f32..=0.35_f32);
+    let launch_angle = spawn_node.rotation_rad + jitter_rad;
+    let (sin_a, cos_a) = launch_angle.sin_cos();
+    let init_vel = Vector::new(launch_speed * cos_a, launch_speed * sin_a);
+
+    let rb = RigidBodyBuilder::dynamic()
+        .translation(Vector::new(spawn_node.position[0], spawn_node.position[1]))
+        .linvel(init_vel)
+        .ccd_enabled(true)
+        .linear_damping(0.05)
+        .angular_damping(0.05)
+        .build();
+    let body_handle = rigid_body_set.insert(rb);
+
+    let body_tag = alloc_tag(next_tag);
+    let body_collider = ColliderBuilder::ball(contestant.weapon.body_radius)
+        .mass(contestant.weapon.body_mass)
+        .restitution(contestant.weapon.restitution)
+        .friction(0.1)
+        .collision_groups(body_groups)
+        .active_events(ActiveEvents::COLLISION_EVENTS)
+        .user_data(body_tag)
+        .build();
+    let body_collider_handle =
+        collider_set.insert_with_parent(body_collider, body_handle, rigid_body_set);
+    collider_entities.insert(
+        body_tag,
+        ColliderEntity::RunnerBody {
+            runner_id: id.to_owned(),
+        },
+    );
+
+    let initial_weapon_angle: f32 = rng.random_range(0.0_f32..TAU);
+    let half_len = (contestant.weapon.weapon_length * 0.5).max(0.05);
+    let half_thick = (contestant.weapon.weapon_thickness * 0.5).max(0.02);
+    let offset_r = contestant.weapon.body_radius + half_len;
+    let (sin_w, cos_w) = initial_weapon_angle.sin_cos();
+
+    let weapon_tag = alloc_tag(next_tag);
+    let weapon_collider = ColliderBuilder::cuboid(half_len, half_thick)
+        .translation(Vector::new(offset_r * cos_w, offset_r * sin_w))
+        .rotation(initial_weapon_angle)
+        .sensor(true)
+        .collision_groups(weapon_groups)
+        .active_events(ActiveEvents::COLLISION_EVENTS)
+        .user_data(weapon_tag)
+        .build();
+    let weapon_collider_handle =
+        collider_set.insert_with_parent(weapon_collider, body_handle, rigid_body_set);
+    collider_entities.insert(
+        weapon_tag,
+        ColliderEntity::RunnerWeapon {
+            runner_id: id.to_owned(),
+        },
+    );
+
+    let compiled_script = match &contestant.weapon.script_source {
+        Some(source) => Some(script_engine.compile(&contestant.weapon.id, source)?),
+        None => None,
+    };
+
+    Ok(RunnerState {
+        body_handle,
+        body_collider: body_collider_handle,
+        weapon_collider: weapon_collider_handle,
+        body_radius: contestant.weapon.body_radius,
+        base_weapon_length: contestant.weapon.weapon_length,
+        weapon_thickness: contestant.weapon.weapon_thickness,
+        weapon_mass: contestant.weapon.weapon_mass,
+        weapon_scale: 1.0,
+        current_damage: contestant.weapon.base_damage,
+        stacks: 0,
+        damage_dealt: 0.0,
+        parry_count: 0,
+        hp: contestant.weapon.base_hp,
+        max_hp: contestant.weapon.base_hp,
+        weapon_angle: initial_weapon_angle,
+        weapon_angular_velocity: contestant.weapon.initial_angular_velocity,
+        eliminated: false,
+        script: compiled_script,
+        script_disabled: false,
+    })
 }

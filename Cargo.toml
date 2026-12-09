@@ -17,6 +17,7 @@ license = "MIT OR Apache-2.0"
 sim-core = { path = "crates/sim-core" }
 sim-render = { path = "crates/sim-render" }
 rapier2d = { version = "0.36", features = ["enhanced-determinism", "serde-serialize"] }
+rhai = { version = "1.27", features = ["sync", "no_time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 schemars = "1.2"

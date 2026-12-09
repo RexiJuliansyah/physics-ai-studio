@@ -1,23 +1,41 @@
 //! Headless deterministic 2D physics simulation core for Rust 2D Physics AI Studio.
 
+pub mod combat;
 pub mod error;
 pub mod prefab;
 pub mod schema;
+pub mod script;
 pub mod snapshot;
 pub mod units;
 pub mod world;
 
+pub use combat::{
+    ColliderEntity, CollisionCollector, DEFAULT_IMPACT_HITSTOP_TICKS, DEFAULT_PARRY_HITSTOP_TICKS,
+    HAZARD_COOLDOWN_SUBSTEPS, HIT_INVULN_SUBSTEPS, PARRY_COOLDOWN_SUBSTEPS,
+    WALL_BOUNCE_COOLDOWN_SUBSTEPS, canonical_pair, compute_knockback_impulse,
+    compute_parry_angular_velocity, normalize_or_fallback,
+};
 pub use error::SimError;
 pub use prefab::{
     CompiledArena, PortSpec, ResolvedPrefab, prefab_ports, validate_and_compile_arena,
     validate_match_config,
 };
 pub use schema::{
-    ArenaConfig, ArenaTheme, ContestantConfig, MatchConfig, PortConnection, PortKind, PrefabKind,
-    PrefabNode, SCHEMA_VERSION, WeaponArchetype, WeaponConfig, arena_config_schema,
-    default_colosseum_match, match_config_schema, weapon_config_schema,
+    ArenaConfig, ArenaTheme, ContestantConfig, DEMON_KATANA_SCRIPT, DRAGON_GREATSWORD_SCRIPT,
+    MatchConfig, PortConnection, PortKind, PrefabKind, PrefabNode, SCHEMA_VERSION, WeaponArchetype,
+    WeaponConfig, arena_config_schema, default_colosseum_match, match_config_schema,
+    weapon_config_schema,
 };
-pub use snapshot::{BodySnapshot, PrefabSnapshot, RenderSnapshot};
+pub use script::{
+    CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS, MAX_SCRIPT_KNOCKBACK,
+    MAX_SCRIPT_SELF_DAMAGE, MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE, MIN_WEAPON_SCALE,
+    SCRIPT_MAX_ARRAY_SIZE, SCRIPT_MAX_CALL_LEVELS, SCRIPT_MAX_EXPR_DEPTH, SCRIPT_MAX_FN_EXPR_DEPTH,
+    SCRIPT_MAX_MAP_SIZE, SCRIPT_MAX_OPERATIONS, SCRIPT_MAX_STRING_SIZE, SanitizedScriptActions,
+    ScriptHook, ScriptRunOutcome, ScriptStateSnapshot, WeaponScriptEngine,
+};
+pub use snapshot::{
+    BodySnapshot, MatchStats, PrefabSnapshot, RenderSnapshot, ScriptDiagnostic, SimEvent,
+};
 pub use units::{
     DEFAULT_ARENA_HEIGHT_METERS, DEFAULT_ARENA_WIDTH_METERS, FIXED_DT, MAX_ANGULAR_SPEED,
     MAX_LINEAR_SPEED, PIXELS_PER_METER, SUBSTEP_DT, SUBSTEPS_PER_TICK, sanitize_finite,

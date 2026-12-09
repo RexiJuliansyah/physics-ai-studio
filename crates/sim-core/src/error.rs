@@ -109,6 +109,15 @@ pub enum SimError {
         /// Explanation of why the contestant failed validation.
         reason: String,
     },
+
+    /// A weapon's sandboxed Rhai script failed syntax or expression-depth compilation checks.
+    #[error("invalid Rhai script for weapon `{weapon_id}`: {message}")]
+    ScriptCompileError {
+        /// Weapon identifier whose script failed to compile.
+        weapon_id: String,
+        /// Compiler diagnostic message.
+        message: String,
+    },
 }
 
 const _: () = {

@@ -1,5 +1,6 @@
-//! Immutable per-tick simulation snapshots and canonical SHA-256 state hashing.
+//! Immutable per-tick simulation snapshots, combat events, match statistics, and SHA-256 hashing.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,16 @@ pub struct BodySnapshot {
     pub weapon_angle: f32,
     /// Body angular velocity in radians/second.
     pub angular_velocity: f32,
+    /// Dynamic weapon blade length scale factor.
+    pub weapon_scale: f32,
+    /// Current effective weapon damage (including Rhai scaling).
+    pub current_damage: f32,
+    /// Current weapon stack counter.
+    pub stacks: u32,
+    /// Cumulative damage dealt by this contestant during the match.
+    pub damage_dealt: f32,
+    /// Cumulative parry count for this contestant during the match.
+    pub parry_count: u32,
     /// Current health points.
     pub hp: f32,
     /// Maximum health points.
@@ -39,6 +50,105 @@ pub struct PrefabSnapshot {
     pub rotation_rad: f32,
 }
 
+/// Structured discrete combat or physics event emitted during a simulation tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SimEvent {
+    /// Weapon blade struck an opponent's body.
+    Impact {
+        /// Tick index when the impact occurred.
+        tick: u64,
+        /// Attacking contestant identifier.
+        attacker_id: String,
+        /// Defending contestant identifier.
+        defender_id: String,
+        /// Damage dealt to the defender.
+        damage: f32,
+        /// World contact midpoint `[x, y]` in meters.
+        position: [f32; 2],
+    },
+    /// Two weapon blades clashed (`first_id < second_id` canonically).
+    Parry {
+        /// Tick index when the parry occurred.
+        tick: u64,
+        /// Lexicographically smaller contestant identifier.
+        first_id: String,
+        /// Lexicographically larger contestant identifier.
+        second_id: String,
+        /// World contact midpoint `[x, y]` in meters.
+        position: [f32; 2],
+        /// Relative closing/clash speed in meters/second.
+        impact_speed: f32,
+    },
+    /// Runner body bounced off an arena wall.
+    WallBounce {
+        /// Tick index when the bounce occurred.
+        tick: u64,
+        /// Contestant identifier.
+        runner_id: String,
+        /// World position `[x, y]` in meters.
+        position: [f32; 2],
+        /// Impact speed magnitude in meters/second.
+        speed: f32,
+    },
+    /// Runner body struck an arena hazard (e.g., `RotatingIronCog`).
+    HazardHit {
+        /// Tick index when the hazard contact occurred.
+        tick: u64,
+        /// Contestant identifier.
+        runner_id: String,
+        /// Hazard prefab node identifier.
+        prefab_id: String,
+        /// Hazard contact damage dealt.
+        damage: f32,
+        /// World position `[x, y]` in meters.
+        position: [f32; 2],
+    },
+    /// Runner reached `hp <= 0.0` and was eliminated from active combat.
+    Eliminated {
+        /// Tick index when the elimination occurred.
+        tick: u64,
+        /// Eliminated contestant identifier.
+        runner_id: String,
+        /// Attacking contestant identifier if eliminated by a weapon impact.
+        killer_id: Option<String>,
+        /// World position `[x, y]` in meters at elimination.
+        position: [f32; 2],
+    },
+}
+
+/// Structured non-fatal warning or runtime fault emitted by the sandboxed Rhai engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDiagnostic {
+    /// Tick index when the diagnostic was recorded.
+    pub tick: u64,
+    /// Contestant identifier owning the weapon script.
+    pub runner_id: String,
+    /// Hook name where the diagnostic occurred.
+    pub hook: String,
+    /// Human-readable error or sanitization warning.
+    pub message: String,
+}
+
+/// Cumulative match statistics tracked deterministically for Seed Hunter and renderer HUDs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MatchStats {
+    /// Total weapon-vs-body impact events recorded.
+    pub total_impacts: u32,
+    /// Total weapon-vs-weapon parry events recorded.
+    pub total_parries: u32,
+    /// Total runner-vs-hazard hit events recorded.
+    pub total_hazard_hits: u32,
+    /// Cumulative damage dealt keyed by contestant ID (`BTreeMap` for determinism).
+    pub damage_dealt_by_runner: BTreeMap<String, f32>,
+    /// Cumulative parry count keyed by contestant ID (`BTreeMap` for determinism).
+    pub parries_by_runner: BTreeMap<String, u32>,
+    /// Winning contestant ID if the match ended with a single survivor.
+    pub winner_id: Option<String>,
+    /// Whether the match has reached its terminal condition (KO or max duration).
+    pub is_finished: bool,
+}
+
 /// Complete immutable state snapshot emitted by `sim-core` after each simulation tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderSnapshot {
@@ -46,10 +156,18 @@ pub struct RenderSnapshot {
     pub tick: u64,
     /// Elapsed simulation time in seconds (`tick * FIXED_DT`).
     pub elapsed_secs: f32,
+    /// Remaining hit-stop freeze ticks (`0` = active physics stepping).
+    pub hit_stop_ticks: u32,
     /// Runner body snapshots sorted deterministically by `id`.
     pub bodies: Vec<BodySnapshot>,
     /// Arena prefab snapshots sorted deterministically by `id`.
     pub prefabs: Vec<PrefabSnapshot>,
+    /// Discrete combat/physics events emitted during this tick in deterministic order.
+    pub events: Vec<SimEvent>,
+    /// Script warnings/faults recorded during this tick.
+    pub script_warnings: Vec<ScriptDiagnostic>,
+    /// Cumulative match telemetry and completion state.
+    pub stats: MatchStats,
 }
 
 impl RenderSnapshot {
@@ -58,32 +176,21 @@ impl RenderSnapshot {
     /// Negative zero (`-0.0_f32`) is normalized to `+0.0_f32` before encoding IEEE-754 bits.
     #[must_use]
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.bodies.len() * 64 + self.prefabs.len() * 32);
+        let mut out = Vec::with_capacity(
+            128 + self.bodies.len() * 88
+                + self.prefabs.len() * 32
+                + self.events.len() * 48
+                + self.script_warnings.len() * 48,
+        );
         out.extend_from_slice(&self.tick.to_le_bytes());
         push_f32(&mut out, self.elapsed_secs);
+        out.extend_from_slice(&self.hit_stop_ticks.to_le_bytes());
 
-        push_len(&mut out, self.bodies.len());
-        for body in &self.bodies {
-            push_str(&mut out, &body.id);
-            push_f32(&mut out, body.position[0]);
-            push_f32(&mut out, body.position[1]);
-            push_f32(&mut out, body.velocity[0]);
-            push_f32(&mut out, body.velocity[1]);
-            push_f32(&mut out, body.rotation_rad);
-            push_f32(&mut out, body.weapon_angle);
-            push_f32(&mut out, body.angular_velocity);
-            push_f32(&mut out, body.hp);
-            push_f32(&mut out, body.max_hp);
-            out.push(u8::from(body.eliminated));
-        }
-
-        push_len(&mut out, self.prefabs.len());
-        for prefab in &self.prefabs {
-            push_str(&mut out, &prefab.id);
-            push_f32(&mut out, prefab.position[0]);
-            push_f32(&mut out, prefab.position[1]);
-            push_f32(&mut out, prefab.rotation_rad);
-        }
+        encode_bodies(&mut out, &self.bodies);
+        encode_prefabs(&mut out, &self.prefabs);
+        encode_events(&mut out, &self.events);
+        encode_diagnostics(&mut out, &self.script_warnings);
+        encode_stats(&mut out, &self.stats);
 
         out
     }
@@ -101,6 +208,160 @@ impl RenderSnapshot {
         }
         hex
     }
+}
+
+fn encode_bodies(out: &mut Vec<u8>, bodies: &[BodySnapshot]) {
+    push_len(out, bodies.len());
+    for body in bodies {
+        push_str(out, &body.id);
+        push_f32(out, body.position[0]);
+        push_f32(out, body.position[1]);
+        push_f32(out, body.velocity[0]);
+        push_f32(out, body.velocity[1]);
+        push_f32(out, body.rotation_rad);
+        push_f32(out, body.weapon_angle);
+        push_f32(out, body.angular_velocity);
+        push_f32(out, body.weapon_scale);
+        push_f32(out, body.current_damage);
+        out.extend_from_slice(&body.stacks.to_le_bytes());
+        push_f32(out, body.damage_dealt);
+        out.extend_from_slice(&body.parry_count.to_le_bytes());
+        push_f32(out, body.hp);
+        push_f32(out, body.max_hp);
+        out.push(u8::from(body.eliminated));
+    }
+}
+
+fn encode_prefabs(out: &mut Vec<u8>, prefabs: &[PrefabSnapshot]) {
+    push_len(out, prefabs.len());
+    for prefab in prefabs {
+        push_str(out, &prefab.id);
+        push_f32(out, prefab.position[0]);
+        push_f32(out, prefab.position[1]);
+        push_f32(out, prefab.rotation_rad);
+    }
+}
+
+fn encode_events(out: &mut Vec<u8>, events: &[SimEvent]) {
+    push_len(out, events.len());
+    for event in events {
+        match event {
+            SimEvent::Impact {
+                tick,
+                attacker_id,
+                defender_id,
+                damage,
+                position,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, attacker_id);
+                push_str(out, defender_id);
+                push_f32(out, *damage);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
+            SimEvent::Parry {
+                tick,
+                first_id,
+                second_id,
+                position,
+                impact_speed,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, first_id);
+                push_str(out, second_id);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+                push_f32(out, *impact_speed);
+            }
+            SimEvent::WallBounce {
+                tick,
+                runner_id,
+                position,
+                speed,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, runner_id);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+                push_f32(out, *speed);
+            }
+            SimEvent::HazardHit {
+                tick,
+                runner_id,
+                prefab_id,
+                damage,
+                position,
+            } => {
+                out.push(4);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, runner_id);
+                push_str(out, prefab_id);
+                push_f32(out, *damage);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
+            SimEvent::Eliminated {
+                tick,
+                runner_id,
+                killer_id,
+                position,
+            } => {
+                out.push(5);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, runner_id);
+                match killer_id {
+                    Some(killer) => {
+                        out.push(1);
+                        push_str(out, killer);
+                    }
+                    None => out.push(0),
+                }
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
+        }
+    }
+}
+
+fn encode_diagnostics(out: &mut Vec<u8>, diagnostics: &[ScriptDiagnostic]) {
+    push_len(out, diagnostics.len());
+    for diag in diagnostics {
+        out.extend_from_slice(&diag.tick.to_le_bytes());
+        push_str(out, &diag.runner_id);
+        push_str(out, &diag.hook);
+        push_str(out, &diag.message);
+    }
+}
+
+fn encode_stats(out: &mut Vec<u8>, stats: &MatchStats) {
+    out.extend_from_slice(&stats.total_impacts.to_le_bytes());
+    out.extend_from_slice(&stats.total_parries.to_le_bytes());
+    out.extend_from_slice(&stats.total_hazard_hits.to_le_bytes());
+
+    push_len(out, stats.damage_dealt_by_runner.len());
+    for (id, dmg) in &stats.damage_dealt_by_runner {
+        push_str(out, id);
+        push_f32(out, *dmg);
+    }
+
+    push_len(out, stats.parries_by_runner.len());
+    for (id, count) in &stats.parries_by_runner {
+        push_str(out, id);
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+
+    match &stats.winner_id {
+        Some(winner) => {
+            out.push(1);
+            push_str(out, winner);
+        }
+        None => out.push(0),
+    }
+    out.push(u8::from(stats.is_finished));
 }
 
 fn push_f32(buf: &mut Vec<u8>, value: f32) {

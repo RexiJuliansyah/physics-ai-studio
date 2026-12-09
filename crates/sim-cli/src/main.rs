@@ -76,26 +76,58 @@ fn run_schema_export(out_dir: &Path) -> Result<()> {
 fn run_validate(match_path: &Path) -> Result<()> {
     let raw = fs::read_to_string(match_path)
         .with_context(|| format!("failed to read match file {}", match_path.display()))?;
-    let config: MatchConfig = serde_json::from_str(&raw).with_context(|| {
+    let mut config: MatchConfig = serde_json::from_str(&raw).with_context(|| {
         format!(
             "failed to parse MatchConfig JSON in {}",
             match_path.display()
         )
     })?;
+    hydrate_weapon_scripts(match_path, &mut config)?;
     let compiled = validate_match_config(&config)
         .with_context(|| format!("validation failed for {}", match_path.display()))?;
 
+    let script_count = config
+        .contestants
+        .iter()
+        .filter(|c| c.weapon.script_source.is_some())
+        .count();
     let default_render = RenderConfig::new(AspectRatio::Widescreen16x9);
     let (width, height) = default_render.dimensions();
     println!(
-        "VALID match `{}` (prefabs={}, contestants={}, seed={}, render_target={}x{}@{}fps)",
+        "VALID match `{}` (prefabs={}, contestants={}, scripts={}, seed={}, render_target={}x{}@{}fps)",
         compiled.arena_id,
         compiled.prefabs.len(),
         config.contestants.len(),
+        script_count,
         config.seed,
         width,
         height,
         default_render.fps
     );
+    Ok(())
+}
+
+fn hydrate_weapon_scripts(match_path: &Path, config: &mut MatchConfig) -> Result<()> {
+    let base_dir = match_path.parent().unwrap_or_else(|| Path::new("."));
+    for contestant in &mut config.contestants {
+        if contestant.weapon.script_source.is_none()
+            && let Some(script_path) = &contestant.weapon.script_path
+        {
+            let candidate = Path::new(script_path);
+            let resolved = if candidate.is_absolute() || candidate.exists() {
+                candidate.to_path_buf()
+            } else {
+                base_dir.join(candidate)
+            };
+            let source = fs::read_to_string(&resolved).with_context(|| {
+                format!(
+                    "failed to read Rhai script `{}` for weapon `{}`",
+                    resolved.display(),
+                    contestant.weapon.id
+                )
+            })?;
+            contestant.weapon.script_source = Some(source);
+        }
+    }
     Ok(())
 }
