@@ -46,6 +46,10 @@ pub const ARENA_STONE_SHADOW: LinearColor = srgb_hex(0x6E, 0x61, 0x50, 1.0);
 pub const ARENA_IRON_BASE: LinearColor = srgb_hex(0x4A, 0x4E, 0x54, 1.0);
 /// Forged iron cel highlight (`#7B818A`).
 pub const ARENA_IRON_HIGHLIGHT: LinearColor = srgb_hex(0x7B, 0x81, 0x8A, 1.0);
+/// Dark saddle leather weapon grip (`#593C2B`).
+pub const ARENA_LEATHER_GRIP: LinearColor = srgb_hex(0x59, 0x3C, 0x2B, 1.0);
+/// Forged bronze crossguard & pommel (`#C48A3E`).
+pub const ARENA_BRONZE_GUARD: LinearColor = srgb_hex(0xC4, 0x8A, 0x3E, 1.0);
 /// Parry & metallic clash spark (`#F2B84B`).
 pub const ARENA_IMPACT_SPARK: LinearColor = srgb_hex(0xF2, 0xB8, 0x4B, 1.0);
 /// Physical impact dust cloud (`#EFE9DC`).

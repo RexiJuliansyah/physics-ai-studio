@@ -1379,3 +1379,115 @@ fn hud_cards_follow_spawn_x_order_and_mirror_right_icon() -> Result<(), Box<dyn 
 
     Ok(())
 }
+
+#[test]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
+fn arena_weapon_hilt_and_crossguard_are_visible_outside_fighter_rim()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = default_colosseum_match(48_243);
+    let world = SimulationWorld::try_new(&config)?;
+    let mut snap = world.snapshot();
+    snap.tick = 12;
+
+    // Place both fighters cleanly on the open stone floor pointing straight right (`angle = 0.0`)
+    // so we can sample exact world-meter coordinates along the weapon axis.
+    for body in &mut snap.bodies {
+        if body.id == "dragon_slayer" {
+            body.position = [-3.0, 2.2];
+            body.velocity = [0.0, 0.0];
+            body.weapon_angle = 0.0;
+            body.weapon_scale = 1.35; // Exercise Colossus Cleave scaling as well.
+        } else if body.id == "demon_katana" {
+            body.position = [-3.0, -2.2];
+            body.velocity = [0.0, 0.0];
+            body.weapon_angle = 0.0;
+            body.weapon_scale = 1.0;
+        }
+    }
+
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &config.contestants);
+
+    let render_cfg = RenderConfig::new(AspectRatio::Vertical9x16);
+    let (width, height) = render_cfg.dimensions();
+    let stride = usize::try_from(width)?;
+    let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+    let rgba = renderer.render_frame(&config.arena, &config.contestants, &snap, &fx)?;
+    let cam = Camera2D::fit_arena(render_cfg, &config.arena);
+
+    let sample_rgb = |world_pt: [f32; 2]| -> (u8, u8, u8) {
+        let px = cam.world_to_screen_px(world_pt);
+        let x = (px[0].round() as usize).min(stride - 1);
+        let y = (px[1].round() as usize).min(usize::try_from(height).unwrap_or(1) - 1);
+        let idx = (y * stride + x) * 4;
+        (rgba[idx], rgba[idx + 1], rgba[idx + 2])
+    };
+    let is_gold_or_bronze = |r: u8, g: u8, b: u8| -> bool {
+        // Forged amber `#D99B4E` or bronze `#C48A3E` (warm high R, mid G, low B).
+        r >= 175 && g >= 115 && b <= 105 && r > g && g > b
+    };
+    let is_leather = |r: u8, g: u8, b: u8| -> bool {
+        // Dark saddle leather `#593C2B` (warm dark brown, distinctly darker than stone floor).
+        r <= 110 && g <= 80 && b <= 65 && r > g && g >= b
+    };
+
+    for body in &snap.bodies {
+        let cfg = config
+            .contestants
+            .iter()
+            .find(|c| c.id == body.id)
+            .ok_or("missing contestant config")?;
+        let body_r = cfg.weapon.body_radius;
+        let total_len = cfg.weapon.weapon_length * body.weapon_scale;
+        let x_rim = body.position[0] + body_r + 0.09;
+
+        // 1. Scan the exposed hilt zone (`x_rim .. x_rim + 0.55m`) for leather grip & forged gold/bronze guard.
+        let mut saw_leather = false;
+        let mut saw_guard_gold = false;
+        for step in 0..=40_u16 {
+            let dx = (f32::from(step) / 40.0) * 0.55;
+            for dy in [-0.22_f32, -0.14, 0.0, 0.14, 0.22] {
+                let (r, g, b) = sample_rgb([x_rim + dx, body.position[1] + dy]);
+                if is_leather(r, g, b) {
+                    saw_leather = true;
+                }
+                if is_gold_or_bronze(r, g, b) {
+                    saw_guard_gold = true;
+                }
+            }
+        }
+        assert!(
+            saw_leather,
+            "{}: expected dark leather grip visible outside fighter rim (x_rim={x_rim:.2})",
+            body.id
+        );
+        assert!(
+            saw_guard_gold,
+            "{}: expected forged gold/bronze crossguard/tsuba visible outside fighter rim",
+            body.id
+        );
+
+        // 2. Verify blade tip reaches physical reach `body_r + weapon_length * weapon_scale`
+        // (non-stone pixels just inside tip, warm stone floor past tip).
+        let x_tip = body.position[0] + body_r + total_len;
+        let tip_y = if body.id == "demon_katana" {
+            body.position[1] + 0.11
+        } else {
+            body.position[1]
+        };
+        let (tr, tg, tb) = sample_rgb([x_tip - 0.12, tip_y]);
+        let (pr, pg, pb) = sample_rgb([x_tip + 0.35, body.position[1]]);
+        assert_ne!(
+            (tr, tg, tb),
+            (pr, pg, pb),
+            "{}: expected blade geometry near physical tip (x={x_tip:.2}) distinct from stone floor past tip",
+            body.id
+        );
+    }
+
+    Ok(())
+}

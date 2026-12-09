@@ -408,7 +408,7 @@ fn draw_drop_shadows(
         mesh.push_world_blade(
             cam,
             shadow_pos,
-            cfg.weapon.body_radius * 0.85,
+            cfg.weapon.body_radius,
             blade_len,
             cfg.weapon.weapon_thickness * 0.55,
             body.weapon_angle,
@@ -557,7 +557,7 @@ fn draw_weapon_slash_trails(
 
         let accent = parse_hex_or(&cfg.weapon.color_hex, PRIMARY);
         let total_segs = (samples.len() - 1) as f32;
-        let inner_r = cfg.weapon.body_radius * 0.92;
+        let inner_r = cfg.weapon.body_radius + 0.34;
 
         for seg_idx in 0..(samples.len() - 1) {
             let Some(s0) = samples.get(seg_idx) else {
@@ -571,10 +571,8 @@ fn draw_weapon_slash_trails(
                 continue;
             }
 
-            let outer_r0 =
-                cfg.weapon.body_radius * 0.78 + cfg.weapon.weapon_length * s0.weapon_scale;
-            let outer_r1 =
-                cfg.weapon.body_radius * 0.78 + cfg.weapon.weapon_length * s1.weapon_scale;
+            let outer_r0 = cfg.weapon.body_radius + cfg.weapon.weapon_length * s0.weapon_scale;
+            let outer_r1 = cfg.weapon.body_radius + cfg.weapon.weapon_length * s1.weapon_scale;
             let substeps = ((delta.abs() / 0.14).ceil() as u32).clamp(1, 8);
 
             for sub in 0..substeps {
@@ -698,13 +696,14 @@ fn draw_runner_and_weapon(
         );
     }
 
-    // 1. Archetype-distinct weapon blade silhouette (with clean ChargeParry default fallback).
+    // 1. Archetype-distinct weapon silhouette with exposed hilt/crossguard outside `body_r`
+    // and blade tip synchronized to exact physical reach `body_r + weapon_length * weapon_scale`.
     match cfg.weapon.archetype {
         WeaponArchetype::RapidSlash => {
             mesh.push_world_katana_blade(
                 cam,
                 body.position,
-                body_r * 0.78,
+                body_r,
                 blade_len,
                 blade_half_t,
                 body.weapon_angle,
@@ -715,7 +714,7 @@ fn draw_runner_and_weapon(
             mesh.push_world_greatsword_blade(
                 cam,
                 body.position,
-                body_r * 0.78,
+                body_r,
                 blade_len,
                 blade_half_t,
                 body.weapon_angle,
@@ -723,30 +722,12 @@ fn draw_runner_and_weapon(
             );
         }
         WeaponArchetype::ChargeParry => {
-            mesh.push_world_blade(
+            mesh.push_world_gladius_blade(
                 cam,
                 body.position,
-                body_r * 0.72,
-                blade_len + outline_m,
-                blade_half_t + outline_m,
-                body.weapon_angle,
-                ARENA_INK_OUTLINE,
-            );
-            mesh.push_world_blade(
-                cam,
-                body.position,
-                body_r * 0.78,
+                body_r,
                 blade_len,
                 blade_half_t,
-                body.weapon_angle,
-                ARENA_IRON_HIGHLIGHT,
-            );
-            mesh.push_world_blade(
-                cam,
-                body.position,
-                body_r * 0.84,
-                blade_len * 0.86,
-                blade_half_t * 0.45,
                 body.weapon_angle,
                 accent,
             );

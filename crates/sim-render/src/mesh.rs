@@ -6,7 +6,8 @@ use sim_core::WeaponArchetype;
 
 use crate::camera::Camera2D;
 use crate::palette::{
-    ARENA_INK_OUTLINE, ARENA_IRON_BASE, ARENA_IRON_HIGHLIGHT, LinearColor, ON_SURFACE, PRIMARY,
+    ARENA_BRONZE_GUARD, ARENA_INK_OUTLINE, ARENA_IRON_BASE, ARENA_IRON_HIGHLIGHT,
+    ARENA_LEATHER_GRIP, LinearColor, ON_SURFACE, PRIMARY,
 };
 
 /// Byte stride of a single vertex (`position: [f32; 2]` + `color: [f32; 4]`).
@@ -554,8 +555,10 @@ impl MeshBuilder {
         self.push_triangle(idx[0], idx[2], idx[3]);
     }
 
-    /// Draws a slender curved Demon Katana blade with tsuba handguard and wrapped handle.
-    #[allow(clippy::too_many_arguments)]
+    /// Draws a slender curved Demon Katana blade with exposed kashira pommel, wrapped tsuka grip,
+    /// and forged gold tsuba handguard outside the fighter ball rim (`start_offset_m = body_radius`),
+    /// extending its blade tip to `start_offset_m + length_m` to match the physics hitbox.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn push_world_katana_blade(
         &mut self,
         cam: Camera2D,
@@ -573,67 +576,114 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.08_f32;
-        let slim_ht = (half_thick_m * 0.78).max(0.055);
-        let x0 = start_offset_m;
-        let x_mid = x0 + length_m * 0.56;
-        let x_tip = x0 + length_m;
-        let curve_mid = slim_ht * 0.65;
-        let curve_tip = slim_ht * 2.1;
+        let outline = 0.075_f32;
+        let slim_ht = (half_thick_m * 0.80).max(0.058);
 
-        // 1. Dark ink outline for curved katana blade + tsuba + handle.
-        let handle_cx = x0 - 0.16;
+        // Anchor hilt cleanly at the outer ink rim of the runner ball (`body_r + 0.09`).
+        let x_rim = start_offset_m + 0.09;
+        let x_tip = start_offset_m + length_m;
+        let grip_len = (length_m * 0.17).clamp(0.24, 0.34);
+        let x_kashira = x_rim + 0.035;
+        let x_tsuba = (x_kashira + grip_len).min(x_tip - 0.30);
+        let grip_cx = f32::midpoint(x_kashira, x_tsuba);
+        let grip_half_len = ((x_tsuba - x_kashira) * 0.5).max(0.08);
+        let grip_ht = (slim_ht * 1.12).max(0.068);
+        let tsuba_half_len = 0.052_f32;
+        let tsuba_half_span = (slim_ht * 2.85).clamp(0.18, 0.25);
+
+        let x_blade_start = x_tsuba + 0.03;
+        let blade_span = (x_tip - x_blade_start).max(0.20);
+        let x_mid = x_blade_start + blade_span * 0.56;
+        let curve_mid = slim_ht * 0.65;
+        let curve_tip = slim_ht * 2.05;
+
+        // 1. Dark ink silhouette for kashira, wrapped tsuka grip, tsuba, and curved blade.
         self.push_world_oriented_rect(
             cam,
-            to_world(handle_cx, 0.0),
-            0.22 + outline,
-            slim_ht * 0.9 + outline,
+            to_world(x_kashira, 0.0),
+            0.05 + outline,
+            grip_ht * 1.18 + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
         self.push_world_oriented_rect(
             cam,
-            to_world(x0 + 0.04, 0.0),
-            0.055 + outline,
-            slim_ht * 2.4 + outline,
+            to_world(grip_cx, 0.0),
+            grip_half_len + outline,
+            grip_ht + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_tsuba, 0.0),
+            tsuba_half_len + outline,
+            tsuba_half_span + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
         self.push_world_curved_blade_poly(
             cam,
             to_world,
-            x0,
+            x_blade_start - 0.02,
             x_mid,
-            x_tip + outline * 1.1,
+            x_tip + outline * 1.05,
             slim_ht + outline,
             curve_mid,
             curve_tip,
             ARENA_INK_OUTLINE,
         );
 
-        // 2. Wrapped dark iron handle + forged gold tsuba.
+        // 2. Dark leather tsuka grip with subtle wrap bands, bronze kashira, and forged gold tsuba.
         self.push_world_oriented_rect(
             cam,
-            to_world(handle_cx, 0.0),
-            0.21,
-            slim_ht * 0.85,
+            to_world(grip_cx, 0.0),
+            grip_half_len,
+            grip_ht,
             angle_rad,
-            ARENA_IRON_BASE,
+            ARENA_LEATHER_GRIP,
+        );
+        for frac in [0.30_f32, 0.68_f32] {
+            let wrap_x = x_kashira + (x_tsuba - x_kashira) * frac;
+            self.push_world_oriented_rect(
+                cam,
+                to_world(wrap_x, 0.0),
+                0.024,
+                grip_ht * 0.96,
+                angle_rad,
+                accent,
+            );
+        }
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_kashira, 0.0),
+            0.045,
+            grip_ht * 1.12,
+            angle_rad,
+            ARENA_BRONZE_GUARD,
         );
         self.push_world_oriented_rect(
             cam,
-            to_world(x0 + 0.04, 0.0),
-            0.05,
-            slim_ht * 2.3,
+            to_world(x_tsuba, 0.0),
+            tsuba_half_len,
+            tsuba_half_span,
             angle_rad,
             PRIMARY,
         );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_tsuba, 0.0),
+            tsuba_half_len * 0.55,
+            tsuba_half_span * 0.52,
+            angle_rad,
+            accent,
+        );
 
-        // 3. Curved silver-white katana blade + accent spine ridge.
+        // 3. Curved silver-white katana blade + accent spine ridge reaching exact physical `x_tip`.
         self.push_world_curved_blade_poly(
             cam,
             to_world,
-            x0 + 0.04,
+            x_blade_start,
             x_mid,
             x_tip,
             slim_ht,
@@ -644,12 +694,12 @@ impl MeshBuilder {
         self.push_world_curved_blade_poly(
             cam,
             to_world,
-            x0 + 0.06,
+            x_blade_start + 0.02,
             x_mid,
-            x_tip - 0.10,
-            slim_ht * 0.45,
-            curve_mid - slim_ht * 0.45,
-            curve_tip - slim_ht * 0.45,
+            (x_tip - 0.10).max(x_blade_start + 0.10),
+            slim_ht * 0.44,
+            curve_mid - slim_ht * 0.44,
+            curve_tip - slim_ht * 0.44,
             accent,
         );
     }
@@ -683,8 +733,10 @@ impl MeshBuilder {
         self.push_triangle(idx[1], idx[2], idx[3]);
     }
 
-    /// Draws a broad, heavy Dragon Slayer greatsword with prominent crossguard, fuller, and pommel.
-    #[allow(clippy::too_many_arguments)]
+    /// Draws a broad, heavy Dragon Slayer greatsword with exposed pommel, leather grip, prominent
+    /// forged crossguard, and beveled fuller outside the fighter ball rim (`start_offset_m = body_radius`),
+    /// extending its blade tip to `start_offset_m + length_m` to match the physics hitbox.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn push_world_greatsword_blade(
         &mut self,
         cam: Camera2D,
@@ -702,45 +754,107 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.095_f32;
+        let outline = 0.085_f32;
         let broad_ht = (half_thick_m * 1.25).max(0.14);
-        let x0 = start_offset_m;
 
-        // 1. Dark ink silhouette for crossguard + broad tapered blade.
+        // Anchor pommel/grip cleanly outside the runner ball's `#1B1917` rim (`body_r + 0.09`).
+        let x_rim = start_offset_m + 0.09;
+        let x_tip = start_offset_m + length_m;
+        let grip_len = (length_m * 0.18).clamp(0.26, 0.38);
+        let x_pommel = x_rim + 0.05;
+        let x_guard = (x_pommel + grip_len).min(x_tip - 0.35);
+        let grip_cx = f32::midpoint(x_pommel, x_guard);
+        let grip_half_len = ((x_guard - x_pommel) * 0.5).max(0.09);
+        let grip_ht = 0.076_f32;
+        let pommel_r = 0.105_f32;
+        let guard_half_len = 0.082_f32;
+        let guard_half_span = (broad_ht * 2.25).clamp(0.34, 0.50);
+
+        let x_blade_start = x_guard + 0.04;
+        let blade_len = (x_tip - x_blade_start).max(0.24);
+
+        // 1. Dark ink silhouette for pommel, grip, wide crossguard, and broad tapered blade.
+        self.push_world_circle(
+            cam,
+            to_world(x_pommel, 0.0),
+            pommel_r + outline * 0.85,
+            14,
+            ARENA_INK_OUTLINE,
+        );
         self.push_world_oriented_rect(
             cam,
-            to_world(x0 + 0.04, 0.0),
-            0.09 + outline,
-            broad_ht * 2.15 + outline,
+            to_world(grip_cx, 0.0),
+            grip_half_len + outline,
+            grip_ht + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_guard, 0.0),
+            guard_half_len + outline,
+            guard_half_span + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
         self.push_world_blade(
             cam,
             origin_m,
-            x0,
-            length_m + outline * 1.15,
+            x_blade_start - 0.02,
+            blade_len + outline * 1.15,
             broad_ht + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
 
-        // 2. Prominent forged crossguard in fighter accent.
+        // 2. Dark saddle-leather grip, forged bronze pommel, and gold + accent crossguard.
         self.push_world_oriented_rect(
             cam,
-            to_world(x0 + 0.04, 0.0),
-            0.085,
-            broad_ht * 2.05,
+            to_world(grip_cx, 0.0),
+            grip_half_len,
+            grip_ht,
+            angle_rad,
+            ARENA_LEATHER_GRIP,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(grip_cx, 0.0),
+            0.026,
+            grip_ht * 0.96,
+            angle_rad,
+            ARENA_BRONZE_GUARD,
+        );
+        self.push_world_circle(
+            cam,
+            to_world(x_pommel, 0.0),
+            pommel_r,
+            14,
+            ARENA_BRONZE_GUARD,
+        );
+        self.push_world_circle(cam, to_world(x_pommel, 0.0), pommel_r * 0.48, 10, accent);
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_guard, 0.0),
+            guard_half_len,
+            guard_half_span,
+            angle_rad,
+            PRIMARY,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_guard, 0.0),
+            guard_half_len * 0.56,
+            guard_half_span * 0.72,
             angle_rad,
             accent,
         );
 
-        // 3. Broad steel blade + bright beveled center fuller.
+        // 3. Broad steel blade + bright beveled center fuller reaching exact physical `x_tip`.
         self.push_world_blade(
             cam,
             origin_m,
-            x0 + 0.05,
-            length_m,
+            x_blade_start,
+            blade_len,
             broad_ht,
             angle_rad,
             ARENA_IRON_HIGHLIGHT,
@@ -748,17 +862,128 @@ impl MeshBuilder {
         self.push_world_blade(
             cam,
             origin_m,
-            x0 + 0.10,
-            length_m * 0.84,
+            x_blade_start + 0.05,
+            (blade_len * 0.84).max(0.12),
             broad_ht * 0.42,
             angle_rad,
             ON_SURFACE,
         );
         self.push_world_oriented_rect(
             cam,
-            to_world(x0 + length_m * 0.40, 0.0),
-            length_m * 0.30,
+            to_world(x_blade_start + blade_len * 0.36, 0.0),
+            blade_len * 0.28,
             broad_ht * 0.16,
+            angle_rad,
+            accent,
+        );
+    }
+
+    /// Draws a balanced Colosseum gladius / default sword with exposed pommel, leather grip,
+    /// bronze crossguard, and tapered steel blade reaching exact physical `start_offset_m + length_m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_gladius_blade(
+        &mut self,
+        cam: Camera2D,
+        origin_m: [f32; 2],
+        start_offset_m: f32,
+        length_m: f32,
+        half_thick_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                origin_m[0] + lx * cos_a - ly * sin_a,
+                origin_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let outline = 0.08_f32;
+        let blade_ht = half_thick_m.max(0.09);
+
+        let x_rim = start_offset_m + 0.09;
+        let x_tip = start_offset_m + length_m;
+        let grip_len = (length_m * 0.17).clamp(0.24, 0.34);
+        let x_pommel = x_rim + 0.04;
+        let x_guard = (x_pommel + grip_len).min(x_tip - 0.30);
+        let grip_cx = f32::midpoint(x_pommel, x_guard);
+        let grip_half_len = ((x_guard - x_pommel) * 0.5).max(0.08);
+        let grip_ht = 0.068_f32;
+        let guard_half_len = 0.065_f32;
+        let guard_half_span = (blade_ht * 2.15).clamp(0.24, 0.38);
+
+        let x_blade_start = x_guard + 0.03;
+        let blade_len = (x_tip - x_blade_start).max(0.22);
+
+        // 1. Dark ink silhouette.
+        self.push_world_circle(
+            cam,
+            to_world(x_pommel, 0.0),
+            0.085 + outline * 0.85,
+            12,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(grip_cx, 0.0),
+            grip_half_len + outline,
+            grip_ht + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_guard, 0.0),
+            guard_half_len + outline,
+            guard_half_span + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_blade(
+            cam,
+            origin_m,
+            x_blade_start - 0.02,
+            blade_len + outline,
+            blade_ht + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+
+        // 2. Leather grip + bronze pommel & crossguard.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(grip_cx, 0.0),
+            grip_half_len,
+            grip_ht,
+            angle_rad,
+            ARENA_LEATHER_GRIP,
+        );
+        self.push_world_circle(cam, to_world(x_pommel, 0.0), 0.085, 12, ARENA_BRONZE_GUARD);
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_guard, 0.0),
+            guard_half_len,
+            guard_half_span,
+            angle_rad,
+            PRIMARY,
+        );
+
+        // 3. Tapered steel blade + accent center ridge.
+        self.push_world_blade(
+            cam,
+            origin_m,
+            x_blade_start,
+            blade_len,
+            blade_ht,
+            angle_rad,
+            ARENA_IRON_HIGHLIGHT,
+        );
+        self.push_world_blade(
+            cam,
+            origin_m,
+            x_blade_start + 0.05,
+            (blade_len * 0.84).max(0.10),
+            blade_ht * 0.44,
             angle_rad,
             accent,
         );
