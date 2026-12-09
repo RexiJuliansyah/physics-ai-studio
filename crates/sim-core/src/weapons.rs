@@ -5,7 +5,8 @@ use crate::schema::{
     ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN, DEFAULT_GAUGE_PER_IMPACT,
     DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS, DEMON_KATANA_SCRIPT,
     DRAGON_GREATSWORD_SCRIPT, MatchConfig, MatchRules, PassiveSkillSpec, SCHEMA_VERSION,
-    UltimateSkillSpec, WeaponArchetype, WeaponConfig, default_colosseum_arena,
+    UltimateSkillSpec, WeaponArchetype, WeaponConfig, default_colosseum_arena_open,
+    default_colosseum_arena_with_cog,
 };
 
 /// Starter Rhai script for the Colosseum Gladius (`ChargeParry` archetype).
@@ -513,11 +514,17 @@ pub fn build_duel_match(
         (left_weapon.id.clone(), right_weapon.id.clone())
     };
 
+    let arena = if !left_weapon.archetype.is_ranged() && !right_weapon.archetype.is_ranged() {
+        default_colosseum_arena_with_cog()
+    } else {
+        default_colosseum_arena_open()
+    };
+
     Ok(MatchConfig {
         schema_version: SCHEMA_VERSION,
         seed,
         max_duration_secs: 90.0,
-        arena: default_colosseum_arena(),
+        arena,
         contestants: vec![
             ContestantConfig {
                 id: left_id,

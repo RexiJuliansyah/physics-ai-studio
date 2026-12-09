@@ -345,14 +345,40 @@ fn arcane_orb_bounces_off_walls_and_projectile_can_be_parried_and_ignores_owner(
 }
 
 #[test]
-fn decagon_arena_has_zero_obstacles_scaled_hp_and_deterministic_wall_bounces()
+fn decagon_arena_applies_matchup_obstacle_rules_scaled_hp_and_determinism()
 -> Result<(), Box<dyn std::error::Error>> {
-    use sim_core::{PrefabKind, ScoreInput, default_colosseum_match, score_and_classify};
+    use sim_core::{
+        PrefabKind, ScoreInput, WeaponArchetype, default_colosseum_match, score_and_classify,
+    };
 
-    // 1. Default colosseum & build_duel_match use a 10-sided decagon with 0 RotatingIronCog obstacles.
+    // 0. WeaponArchetype::is_ranged() classifies Bow & Wand as ranged and all 6 others as melee.
+    assert!(WeaponArchetype::Bow.is_ranged());
+    assert!(WeaponArchetype::Wand.is_ranged());
+    for melee in [
+        WeaponArchetype::RapidSlash,
+        WeaponArchetype::HeavyCrush,
+        WeaponArchetype::ChargeParry,
+        WeaponArchetype::BattleAxe,
+        WeaponArchetype::Spear,
+        WeaponArchetype::Shield,
+    ] {
+        assert!(!melee.is_ranged(), "{melee:?} must be classified as melee");
+    }
+
+    // 1. Automatic obstacle rules on the 10-sided decagon arena:
+    //    - Melee vs Melee (default_colosseum_match & executioner_axe vs aegis_shield): 1 RotatingIronCog.
+    //    - Melee vs Ranged (demon_katana vs titan_bow) & Ranged vs Ranged (titan_bow vs arcane_wand): 0 obstacles.
     let default_cfg = default_colosseum_match(48_209);
-    let duel_cfg = build_duel_match(48_243, "titan_bow", "arcane_wand")?;
-    for cfg in [&default_cfg, &duel_cfg] {
+    let melee_vs_melee = build_duel_match(48_243, "executioner_axe", "aegis_shield")?;
+    let melee_vs_ranged = build_duel_match(48_243, "demon_katana", "titan_bow")?;
+    let ranged_vs_ranged = build_duel_match(48_243, "titan_bow", "arcane_wand")?;
+
+    for (label, cfg, expected_obstacles) in [
+        ("default_colosseum_match", &default_cfg, 1_usize),
+        ("melee_vs_melee", &melee_vs_melee, 1_usize),
+        ("melee_vs_ranged", &melee_vs_ranged, 0_usize),
+        ("ranged_vs_ranged", &ranged_vs_ranged, 0_usize),
+    ] {
         let has_decagon = cfg
             .arena
             .nodes
@@ -360,7 +386,7 @@ fn decagon_arena_has_zero_obstacles_scaled_hp_and_deterministic_wall_bounces()
             .any(|n| matches!(n.prefab, PrefabKind::ColosseumRing { segments: 10, .. }));
         assert!(
             has_decagon,
-            "arena must use a 10-sided decagon ColosseumRing"
+            "{label} must use a 10-sided decagon ColosseumRing"
         );
         let obstacle_count = cfg
             .arena
@@ -368,10 +394,13 @@ fn decagon_arena_has_zero_obstacles_scaled_hp_and_deterministic_wall_bounces()
             .iter()
             .filter(|n| matches!(n.prefab, PrefabKind::RotatingIronCog { .. }))
             .count();
-        assert_eq!(obstacle_count, 0, "default colosseum must have 0 obstacles");
+        assert_eq!(
+            obstacle_count, expected_obstacles,
+            "{label}: expected {expected_obstacles} RotatingIronCog obstacle(s), got {obstacle_count}"
+        );
         assert!(
             cfg.max_duration_secs >= 65.0,
-            "max_duration_secs must allow 45s+ duels without premature timeout"
+            "{label}: max_duration_secs must allow 45s+ duels without premature timeout"
         );
     }
 
@@ -420,29 +449,40 @@ fn decagon_arena_has_zero_obstacles_scaled_hp_and_deterministic_wall_bounces()
         "40s Shorts pacing ({ideal_score}) must score higher than 15s ({short_score})"
     );
 
-    // 4. Dual-thread determinism of decagon wall reflections for ArcaneOrb + Arrow despawn.
-    let mut cfg = build_duel_match(52_002, "titan_bow", "arcane_wand")?;
-    cfg.rules.ultimates_enabled = true;
-    let cfg_a = cfg.clone();
-    let cfg_b = cfg;
-    let run = |c: MatchConfig| -> Result<String, SimError> {
-        let mut w = SimulationWorld::try_new(&c)?;
-        for _ in 0..1_200 {
-            let s = w.step_tick();
-            if s.stats.is_finished {
-                break;
+    Ok(())
+}
+
+#[test]
+fn decagon_dual_thread_determinism_with_and_without_cog() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Dual-thread SHA-256 determinism for BOTH arena types (Melee vs Melee with cog & Ranged open).
+    for (left, right) in [
+        ("executioner_axe", "aegis_shield"),
+        ("titan_bow", "arcane_wand"),
+    ] {
+        let mut cfg = build_duel_match(52_002, left, right)?;
+        cfg.rules.ultimates_enabled = true;
+        let cfg_a = cfg.clone();
+        let cfg_b = cfg;
+        let run = |c: MatchConfig| -> Result<String, SimError> {
+            let mut w = SimulationWorld::try_new(&c)?;
+            for _ in 0..1_200 {
+                let s = w.step_tick();
+                if s.stats.is_finished {
+                    break;
+                }
             }
-        }
-        Ok(w.state_hash_sha256())
-    };
-    let ha = thread::spawn(move || run(cfg_a));
-    let hb = thread::spawn(move || run(cfg_b));
-    let hash_a = ha.join().map_err(|_| "thread A panicked")??;
-    let hash_b = hb.join().map_err(|_| "thread B panicked")??;
-    assert_eq!(
-        hash_a, hash_b,
-        "decagon projectile simulation must be bit-identical"
-    );
+            Ok(w.state_hash_sha256())
+        };
+        let ha = thread::spawn(move || run(cfg_a));
+        let hb = thread::spawn(move || run(cfg_b));
+        let hash_a = ha.join().map_err(|_| "thread A panicked")??;
+        let hash_b = hb.join().map_err(|_| "thread B panicked")??;
+        assert_eq!(
+            hash_a, hash_b,
+            "decagon simulation ({left} vs {right}) must be bit-identical across threads"
+        );
+    }
 
     Ok(())
 }

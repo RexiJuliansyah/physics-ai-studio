@@ -150,6 +150,14 @@ pub enum WeaponArchetype {
     Wand,
 }
 
+impl WeaponArchetype {
+    /// Returns `true` for ranged projectile archetypes (`Bow`, `Wand`) and `false` for melee.
+    #[must_use]
+    pub const fn is_ranged(self) -> bool {
+        matches!(self, Self::Bow | Self::Wand)
+    }
+}
+
 /// Global rule toggles controlling optional match mechanics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MatchRules {
@@ -336,13 +344,43 @@ pub fn default_colosseum_match(seed: u64) -> MatchConfig {
         schema_version: SCHEMA_VERSION,
         seed,
         max_duration_secs: 90.0,
-        arena: default_colosseum_arena(),
+        arena: default_colosseum_arena_with_cog(),
         contestants: default_colosseum_contestants(),
         rules: MatchRules::default(),
     }
 }
 
-pub(crate) fn default_colosseum_arena() -> ArenaConfig {
+/// Decagon Colosseum arena with the central `RotatingIronCog` hazard (for Melee vs Melee duels).
+pub(crate) fn default_colosseum_arena_with_cog() -> ArenaConfig {
+    let mut arena = default_colosseum_arena_open();
+    arena.nodes.insert(
+        1,
+        PrefabNode {
+            id: "center_cog".to_owned(),
+            anchor_position: None,
+            rotation_deg: 0.0,
+            prefab: PrefabKind::RotatingIronCog {
+                radius: 1.4,
+                teeth: 8,
+                angular_speed: 2.2,
+                contact_damage: 6.0,
+            },
+        },
+    );
+    arena.connections.insert(
+        0,
+        PortConnection {
+            from_node: "ring_main".to_owned(),
+            from_port: "center".to_owned(),
+            to_node: "center_cog".to_owned(),
+            to_port: "entry_port".to_owned(),
+        },
+    );
+    arena
+}
+
+/// Open decagon Colosseum arena with zero center obstacles (for Melee vs Ranged & Ranged vs Ranged).
+pub(crate) fn default_colosseum_arena_open() -> ArenaConfig {
     ArenaConfig {
         schema_version: SCHEMA_VERSION,
         id: "colosseum_basic".to_owned(),

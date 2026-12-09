@@ -11,7 +11,10 @@ fn prefab_port_snapping_resolves_deterministic_coordinates() {
     let compiled = validate_and_compile_arena(&config.arena).expect("default arena must be valid");
 
     let keys: Vec<&str> = compiled.prefabs.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["ring_main", "spawn_east", "spawn_west"]);
+    assert_eq!(
+        keys,
+        vec!["center_cog", "ring_main", "spawn_east", "spawn_west"]
+    );
 
     let ring = compiled
         .prefabs
@@ -22,6 +25,12 @@ fn prefab_port_snapping_resolves_deterministic_coordinates() {
         "default colosseum must be a 10-sided decagon, got {:?}",
         ring.prefab
     );
+    let cog = compiled
+        .prefabs
+        .get("center_cog")
+        .expect("center_cog resolved");
+    assert!((cog.position[0] - 0.0).abs() <= 1e-5);
+    assert!((cog.position[1] - 0.0).abs() <= 1e-5);
 
     let west = compiled
         .prefabs
@@ -186,7 +195,10 @@ fn prefab_validator_rejects_cycles_and_invalid_ports() {
         .arena
         .nodes
         .retain(|n| !matches!(n.prefab, PrefabKind::StoneSpawnPit { .. }));
-    no_spawn.arena.connections.clear();
+    no_spawn
+        .arena
+        .connections
+        .retain(|c| c.to_node == "center_cog");
     assert!(matches!(
         validate_and_compile_arena(&no_spawn.arena),
         Err(SimError::MissingSpawnPit)
