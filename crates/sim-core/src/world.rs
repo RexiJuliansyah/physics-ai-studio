@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -21,7 +22,8 @@ use crate::combat::{
     compute_parry_angular_velocity, normalize_or_fallback,
 };
 use crate::error::SimError;
-use crate::prefab::{CompiledArena, ResolvedPrefab, validate_match_config};
+use crate::hunter::CompiledMatch;
+use crate::prefab::{CompiledArena, ResolvedPrefab};
 use crate::schema::{MatchConfig, PrefabKind};
 use crate::script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE,
@@ -65,7 +67,7 @@ struct RunnerState {
     weapon_angle: f32,
     weapon_angular_velocity: f32,
     eliminated: bool,
-    script: Option<CompiledWeaponScript>,
+    script: Option<Arc<CompiledWeaponScript>>,
     script_disabled: bool,
 }
 
@@ -93,7 +95,7 @@ pub struct SimulationWorld {
     soft_body_set: SoftBodySet,
     ccd_solver: CCDSolver,
     rng: ChaCha8Rng,
-    script_engine: WeaponScriptEngine,
+    script_engine: Arc<WeaponScriptEngine>,
     collider_entities: BTreeMap<u128, ColliderEntity>,
     runners: BTreeMap<String, RunnerState>,
     dynamic_prefabs: BTreeMap<String, DynamicPrefabState>,
@@ -116,9 +118,22 @@ impl SimulationWorld {
     /// Returns [`SimError`] if the arena prefab graph, any contestant configuration, or any
     /// weapon Rhai script fails validation.
     pub fn try_new(config: &MatchConfig) -> Result<Self, SimError> {
-        let compiled = validate_match_config(config)?;
-        let script_engine = WeaponScriptEngine::new();
-        let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+        let compiled = CompiledMatch::try_new(config)?;
+        Self::from_compiled(&compiled, config.seed)
+    }
+
+    /// Constructs a world at tick `0` from a pre-validated [`CompiledMatch`] and explicit `seed`.
+    ///
+    /// Reuses the pre-compiled arena geometry and Rhai `AST`s without re-validating or
+    /// re-parsing scripts, ensuring bit-identical initialization with [`Self::try_new`].
+    ///
+    /// # Errors
+    /// Returns [`SimError`] if a contestant references an unknown spawn node.
+    pub fn from_compiled(compiled_match: &CompiledMatch, seed: u64) -> Result<Self, SimError> {
+        let config = compiled_match.config();
+        let compiled = compiled_match.arena();
+        let script_engine = Arc::clone(compiled_match.script_engine());
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
         let mut rigid_body_set = RigidBodySet::new();
         let mut collider_set = ColliderSet::new();
@@ -128,7 +143,7 @@ impl SimulationWorld {
         let mut static_prefabs = BTreeMap::new();
 
         spawn_arena_prefabs(
-            &compiled,
+            compiled,
             &mut rigid_body_set,
             &mut collider_set,
             &mut collider_entities,
@@ -139,8 +154,8 @@ impl SimulationWorld {
 
         let runners = spawn_contestants(
             config,
-            &compiled,
-            &script_engine,
+            compiled,
+            compiled_match,
             &mut rng,
             &mut rigid_body_set,
             &mut collider_set,
@@ -1163,7 +1178,7 @@ fn spawn_rotating_cog(
 fn spawn_contestants(
     config: &MatchConfig,
     compiled: &CompiledArena,
-    script_engine: &WeaponScriptEngine,
+    compiled_match: &CompiledMatch,
     rng: &mut ChaCha8Rng,
     rigid_body_set: &mut RigidBodySet,
     collider_set: &mut ColliderSet,
@@ -1202,13 +1217,13 @@ fn spawn_contestants(
             spawn_node,
             body_groups,
             weapon_groups,
-            script_engine,
+            compiled_match.script_for_contestant(id),
             rng,
             rigid_body_set,
             collider_set,
             collider_entities,
             next_tag,
-        )?;
+        );
         runners.insert(id.to_owned(), runner);
     }
 
@@ -1222,13 +1237,13 @@ fn spawn_single_contestant(
     spawn_node: &ResolvedPrefab,
     body_groups: InteractionGroups,
     weapon_groups: InteractionGroups,
-    script_engine: &WeaponScriptEngine,
+    compiled_script: Option<Arc<CompiledWeaponScript>>,
     rng: &mut ChaCha8Rng,
     rigid_body_set: &mut RigidBodySet,
     collider_set: &mut ColliderSet,
     collider_entities: &mut BTreeMap<u128, ColliderEntity>,
     next_tag: &mut u128,
-) -> Result<RunnerState, SimError> {
+) -> RunnerState {
     let launch_speed = match spawn_node.prefab {
         PrefabKind::StoneSpawnPit { launch_speed, .. } => launch_speed,
         _ => 0.0,
@@ -1290,12 +1305,7 @@ fn spawn_single_contestant(
         },
     );
 
-    let compiled_script = match &contestant.weapon.script_source {
-        Some(source) => Some(script_engine.compile(&contestant.weapon.id, source)?),
-        None => None,
-    };
-
-    Ok(RunnerState {
+    RunnerState {
         body_handle,
         body_collider: body_collider_handle,
         weapon_collider: weapon_collider_handle,
@@ -1315,5 +1325,5 @@ fn spawn_single_contestant(
         eliminated: false,
         script: compiled_script,
         script_disabled: false,
-    })
+    }
 }

@@ -1,13 +1,14 @@
-//! Phase 1 CLI entry point for schema export and match blueprint validation.
+//! Phase 1 CLI entry point for schema export, match validation, and headless Seed Hunter.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use sim_core::{
-    MatchConfig, arena_config_schema, match_config_schema, validate_match_config,
-    weapon_config_schema,
+    FIXED_DT, HuntConfig, MatchConfig, arena_config_schema, hunt_seeds, match_config_schema,
+    validate_match_config, weapon_config_schema,
 };
 use sim_render::{AspectRatio, RenderConfig};
 
@@ -31,11 +32,32 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Validate a JSON match blueprint (`ArenaConfig` prefabs, ports, overlaps, and contestants).
+    /// Validate a JSON match blueprint (`ArenaConfig` prefabs, ports, overlaps, and Rhai scripts).
     Validate {
         /// Path to the JSON `MatchConfig` file to validate.
         #[arg(long = "match")]
         match_path: PathBuf,
+    },
+    /// Run the parallel headless Seed Hunter to rank the most dramatic seeds.
+    Hunt {
+        /// Path to the JSON `MatchConfig` file to simulate.
+        #[arg(long = "match")]
+        match_path: PathBuf,
+        /// Number of consecutive seeds to evaluate (`>= 1`).
+        #[arg(long = "seeds")]
+        seed_count: u32,
+        /// Starting seed (defaults to `seed` in the match JSON).
+        #[arg(long = "start-seed")]
+        start_seed: Option<u64>,
+        /// Maximum 60 Hz simulation ticks per seed (defaults to `max_duration_secs * 60`).
+        #[arg(long = "max-ticks")]
+        max_ticks: Option<u64>,
+        /// Number of top-ranked seeds to display (`>= 1`).
+        #[arg(long = "top", default_value_t = 5)]
+        top_k: usize,
+        /// Optional path to write the complete sorted `HuntReport` JSON.
+        #[arg(long = "out")]
+        out: Option<PathBuf>,
     },
 }
 
@@ -44,6 +66,21 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Schema { out } => run_schema_export(&out),
         Commands::Validate { match_path } => run_validate(&match_path),
+        Commands::Hunt {
+            match_path,
+            seed_count,
+            start_seed,
+            max_ticks,
+            top_k,
+            out,
+        } => run_hunt(
+            &match_path,
+            seed_count,
+            start_seed,
+            max_ticks,
+            top_k,
+            out.as_deref(),
+        ),
     }
 }
 
@@ -74,15 +111,7 @@ fn run_schema_export(out_dir: &Path) -> Result<()> {
 }
 
 fn run_validate(match_path: &Path) -> Result<()> {
-    let raw = fs::read_to_string(match_path)
-        .with_context(|| format!("failed to read match file {}", match_path.display()))?;
-    let mut config: MatchConfig = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "failed to parse MatchConfig JSON in {}",
-            match_path.display()
-        )
-    })?;
-    hydrate_weapon_scripts(match_path, &mut config)?;
+    let config = load_match_config(match_path)?;
     let compiled = validate_match_config(&config)
         .with_context(|| format!("validation failed for {}", match_path.display()))?;
 
@@ -105,6 +134,116 @@ fn run_validate(match_path: &Path) -> Result<()> {
         default_render.fps
     );
     Ok(())
+}
+
+fn run_hunt(
+    match_path: &Path,
+    seed_count: u32,
+    start_seed: Option<u64>,
+    max_ticks: Option<u64>,
+    top_k: usize,
+    out_path: Option<&Path>,
+) -> Result<()> {
+    if top_k == 0 {
+        bail!("--top must be at least 1");
+    }
+
+    let config = load_match_config(match_path)?;
+    let resolved_start = start_seed.unwrap_or(config.seed);
+    let resolved_max_ticks =
+        max_ticks.unwrap_or_else(|| default_max_ticks(config.max_duration_secs));
+
+    let hunt_cfg = HuntConfig {
+        start_seed: resolved_start,
+        seed_count,
+        max_ticks: resolved_max_ticks,
+        top_k,
+    };
+
+    let started = Instant::now();
+    let report = hunt_seeds(&config, &hunt_cfg)
+        .with_context(|| format!("seed hunt failed for {}", match_path.display()))?;
+    let elapsed = started.elapsed();
+
+    let end_seed = resolved_start.saturating_add(u64::from(seed_count.saturating_sub(1)));
+    println!(
+        "HUNT arena=`{}` seeds={} range={}..={} max_ticks={} elapsed={:.2}s",
+        report.arena_id,
+        report.seed_count,
+        report.start_seed,
+        end_seed,
+        report.max_ticks,
+        elapsed.as_secs_f64()
+    );
+    println!(
+        "{:<4} | {:<10} | {:>6} | {:<20} | {:<16} | {:>6} | {:>5} | {:>5} | {:>4} | {:<12}",
+        "RANK", "SEED", "SCORE", "CLASS", "WINNER", "TIME", "HP%", "PARRY", "HIT", "HASH"
+    );
+    println!("{}", "-".repeat(108));
+
+    for (idx, seed_report) in report.top_reports(top_k).iter().enumerate() {
+        let winner = seed_report.winner_id.as_deref().unwrap_or("-");
+        let hash_prefix = seed_report
+            .final_state_hash
+            .get(..12)
+            .unwrap_or(&seed_report.final_state_hash);
+        println!(
+            "{:<4} | {:<10} | {:>6.2} | {:<20} | {:<16} | {:>5.1}s | {:>4.0}% | {:>5} | {:>4} | {:<12}",
+            idx + 1,
+            seed_report.seed,
+            seed_report.clutch_score,
+            seed_report.classification.label(),
+            winner,
+            seed_report.duration_secs,
+            seed_report.winner_hp_ratio * 100.0,
+            seed_report.total_parries,
+            seed_report.total_impacts,
+            hash_prefix
+        );
+    }
+
+    if let Some(dest) = out_path {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create output directory for {}", dest.display())
+            })?;
+        }
+        let serialized = serde_json::to_string_pretty(&report)
+            .context("failed to serialize HuntReport to JSON")?;
+        fs::write(dest, serialized)
+            .with_context(|| format!("failed to write hunt report to {}", dest.display()))?;
+        println!("wrote {}", dest.display());
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn default_max_ticks(max_duration_secs: f32) -> u64 {
+    if !max_duration_secs.is_finite() || max_duration_secs <= 0.0 {
+        return 3_600;
+    }
+    let ticks = (max_duration_secs / FIXED_DT).round();
+    if !ticks.is_finite() || ticks < 1.0 {
+        1
+    } else {
+        ticks as u64
+    }
+}
+
+fn load_match_config(match_path: &Path) -> Result<MatchConfig> {
+    let raw = fs::read_to_string(match_path)
+        .with_context(|| format!("failed to read match file {}", match_path.display()))?;
+    let mut config: MatchConfig = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "failed to parse MatchConfig JSON in {}",
+            match_path.display()
+        )
+    })?;
+    hydrate_weapon_scripts(match_path, &mut config)?;
+    Ok(config)
 }
 
 fn hydrate_weapon_scripts(match_path: &Path, config: &mut MatchConfig) -> Result<()> {

@@ -118,6 +118,15 @@ pub enum SimError {
         /// Compiler diagnostic message.
         message: String,
     },
+
+    /// A Seed Hunter configuration contained an invalid or overflowing parameter.
+    #[error("invalid hunt configuration `{field}`: {reason}")]
+    InvalidHuntConfig {
+        /// Name of the invalid hunt parameter.
+        field: &'static str,
+        /// Explanation of why the parameter is invalid.
+        reason: String,
+    },
 }
 
 const _: () = {

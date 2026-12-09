@@ -2,6 +2,7 @@
 
 pub mod combat;
 pub mod error;
+pub mod hunter;
 pub mod prefab;
 pub mod schema;
 pub mod script;
@@ -16,6 +17,10 @@ pub use combat::{
     compute_parry_angular_velocity, normalize_or_fallback,
 };
 pub use error::SimError;
+pub use hunter::{
+    CompiledMatch, HuntConfig, HuntReport, ScoreInput, SeedClassification, SeedReport, hunt_seeds,
+    hunt_seeds_with_progress, score_and_classify,
+};
 pub use prefab::{
     CompiledArena, PortSpec, ResolvedPrefab, prefab_ports, validate_and_compile_arena,
     validate_match_config,

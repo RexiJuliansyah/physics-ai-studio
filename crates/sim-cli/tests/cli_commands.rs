@@ -1,11 +1,11 @@
-//! Integration tests for `sim-cli` (`schema` and `validate` subcommands).
+//! Integration tests for `sim-cli` (`schema`, `validate`, and `hunt` subcommands).
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use sim_core::{PrefabKind, PrefabNode, default_colosseum_match};
+use sim_core::{HuntReport, PrefabKind, PrefabNode, default_colosseum_match};
 
 fn unique_temp_dir(label: &str) -> std::io::Result<PathBuf> {
     let dir = env::temp_dir().join(format!("physics_ai_studio_{label}_{}", std::process::id()));
@@ -113,6 +113,84 @@ fn cli_validate_command_accepts_valid_match_and_rejects_invalid_match() {
     assert!(
         !script_fail.status.success(),
         "invalid Rhai script must return non-zero exit code"
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn cli_hunt_generates_top_k_table_and_json_report_and_rejects_invalid_args() {
+    let work_dir = unique_temp_dir("hunt").expect("create temp dir");
+    let out_json = work_dir.join("reports").join("hunt_out.json");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("arenas")
+        .join("colosseum_mvp.json");
+
+    // 1. Valid hunt run -> exit 0, stdout contains Top-K table, JSON file parses as HuntReport.
+    let ok_output = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args(["hunt", "--match"])
+        .arg(&fixture_path)
+        .args([
+            "--seeds",
+            "8",
+            "--start-seed",
+            "48200",
+            "--max-ticks",
+            "1800",
+            "--top",
+            "3",
+            "--out",
+        ])
+        .arg(&out_json)
+        .output()
+        .expect("run sim-cli hunt");
+
+    assert!(
+        ok_output.status.success(),
+        "sim-cli hunt must exit 0, stderr: {}",
+        String::from_utf8_lossy(&ok_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_output.stdout);
+    assert!(stdout.contains("HUNT arena=`colosseum_basic`"));
+    assert!(stdout.contains("RANK"));
+    assert!(stdout.contains("SCORE"));
+
+    let raw_report = fs::read_to_string(&out_json).expect("hunt report JSON must exist");
+    let parsed: HuntReport =
+        serde_json::from_str(&raw_report).expect("hunt report JSON must parse into HuntReport");
+    assert_eq!(parsed.arena_id, "colosseum_basic");
+    assert_eq!(parsed.start_seed, 48_200);
+    assert_eq!(parsed.seed_count, 8);
+    assert_eq!(parsed.max_ticks, 1_800);
+    assert_eq!(parsed.reports.len(), 8);
+    assert_eq!(parsed.top_reports(3).len(), 3);
+
+    // 2. Invalid --seeds 0 -> non-zero exit code.
+    let zero_seeds = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args(["hunt", "--match"])
+        .arg(&fixture_path)
+        .args(["--seeds", "0"])
+        .output()
+        .expect("run sim-cli hunt with --seeds 0");
+    assert!(
+        !zero_seeds.status.success(),
+        "sim-cli hunt --seeds 0 must return non-zero exit code"
+    );
+
+    // 3. Invalid --top 0 -> non-zero exit code.
+    let zero_top = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args(["hunt", "--match"])
+        .arg(&fixture_path)
+        .args(["--seeds", "4", "--top", "0"])
+        .output()
+        .expect("run sim-cli hunt with --top 0");
+    assert!(
+        !zero_top.status.success(),
+        "sim-cli hunt --top 0 must return non-zero exit code"
     );
 
     let _ = fs::remove_dir_all(&work_dir);
