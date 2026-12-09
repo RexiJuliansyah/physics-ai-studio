@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "seed": 48209,
+  "max_duration_secs": 90.0,
+  "arena": {
+    "schema_version": 1,
+    "id": "colosseum_basic",
+    "theme": "ancient_colosseum",
+    "width_meters": 24.0,
+    "height_meters": 13.5,
+    "gravity": [0.0, -4.5],
+    "nodes": [
+      {
+        "id": "ring_main",
+        "anchor_position": [0.0, 0.0],
+        "rotation_deg": 0.0,
+        "prefab": {
+          "kind": "colosseum_ring",
+          "outer_radius": 6.5,
+          "wall_thickness": 0.5,
+          "segments": 24
+        }
+      },
+      {
+        "id": "center_cog",
+        "anchor_position": null,
+        "rotation_deg": 0.0,
+        "prefab": {
+          "kind": "rotating_iron_cog",
+          "radius": 1.4,
+          "teeth": 8,
+          "angular_speed": 2.2,
+          "contact_damage": 6.0
+        }
+      },
+      {
+        "id": "spawn_west",
+        "anchor_position": null,
+        "rotation_deg": 0.0,
+        "prefab": {
+          "kind": "stone_spawn_pit",
+          "radius": 1.1,
+          "launch_speed": 8.5
+        }
+      },
+      {
+        "id": "spawn_east",
+        "anchor_position": null,
+        "rotation_deg": 180.0,
+        "prefab": {
+          "kind": "stone_spawn_pit",
+          "radius": 1.1,
+          "launch_speed": 8.5
+        }
+      }
+    ],
+    "connections": [
+      {
+        "from_node": "ring_main",
+        "from_port": "center",
+        "to_node": "center_cog",
+        "to_port": "entry_port"
+      },
+      {
+        "from_node": "ring_main",
+        "from_port": "west_bay",
+        "to_node": "spawn_west",
+        "to_port": "entry_port"
+      },
+      {
+        "from_node": "ring_main",
+        "from_port": "east_bay",
+        "to_node": "spawn_east",
+        "to_port": "entry_port"
+      }
+    ]
+  },
+  "contestants": [
+    {
+      "id": "dragon_slayer",
+      "spawn_node_id": "spawn_west",
+      "weapon": {
+        "schema_version": 1,
+        "id": "dragon_greatsword",
+        "display_name": "Dragon Slayer",
+        "archetype": "heavy_crush",
+        "base_hp": 120.0,
+        "body_radius": 0.65,
+        "body_mass": 4.8,
+        "restitution": 0.65,
+        "weapon_length": 1.8,
+        "weapon_thickness": 0.28,
+        "weapon_mass": 3.2,
+        "base_damage": 14.0,
+        "initial_angular_velocity": 5.5,
+        "color_hex": "#9E3B2E",
+        "script_path": null
+      }
+    },
+    {
+      "id": "demon_katana",
+      "spawn_node_id": "spawn_east",
+      "weapon": {
+        "schema_version": 1,
+        "id": "demon_katana",
+        "display_name": "Demon Katana",
+        "archetype": "rapid_slash",
+        "base_hp": 100.0,
+        "body_radius": 0.55,
+        "body_mass": 2.1,
+        "restitution": 0.85,
+        "weapon_length": 1.6,
+        "weapon_thickness": 0.16,
+        "weapon_mass": 1.3,
+        "base_damage": 9.0,
+        "initial_angular_velocity": -12.5,
+        "color_hex": "#3D4F63",
+        "script_path": null
+      }
+    }
+  ]
+}

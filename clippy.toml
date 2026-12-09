@@ -9,15 +9,15 @@
 #   indexing_slicing = "warn"
 #   pedantic = { level = "warn", priority = -1 }
 
-# Minimum Supported Rust Version (Rust Edition 2024 requires 1.85+)
-msrv = "1.85"
+# Minimum Supported Rust Version (aligned with workspace Cargo.toml rust-version)
+msrv = "1.88"
 
 # Keep production simulation & scripting panic-free while allowing ergonomic test assertions
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-dbg-in-tests = true
-allow-indexing-in-tests = true
+allow-indexing-slicing-in-tests = true
 
 # Healthy function complexity & readability limits
 cognitive-complexity-threshold = 20

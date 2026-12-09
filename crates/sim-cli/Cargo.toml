@@ -1,0 +1,17 @@
+[package]
+name = "sim-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Phase 1 CLI entry point for schema export, validation, Seed Hunter, and rendering."
+
+[dependencies]
+sim-core.workspace = true
+sim-render.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

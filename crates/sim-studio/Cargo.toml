@@ -1,0 +1,14 @@
+[package]
+name = "sim-studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dioxus desktop studio workbench (Phase 2 placeholder)."
+
+[dependencies]
+sim-core.workspace = true
+sim-render.workspace = true
+
+[lints]
+workspace = true

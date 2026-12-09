@@ -1,0 +1,13 @@
+[package]
+name = "sim-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Offscreen 2D cel-shaded renderer and FFmpeg export pipeline (Milestone 1 stub)."
+
+[dependencies]
+sim-core.workspace = true
+
+[lints]
+workspace = true
