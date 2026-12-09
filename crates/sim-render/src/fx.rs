@@ -175,6 +175,31 @@ pub fn resolve_ultimate_hud_label(cfg: Option<&ContestantConfig>) -> String {
     String::from("ULTIMATE")
 }
 
+/// Resolves the two-line Ultimate banner copy: `(skill headline, effect sub-line)`.
+///
+/// Row 1 is always the uppercase Ultimate name with exactly one trailing `!`; Row 2 is the
+/// concise mechanical `hud_label`, falling back to `"SIGNATURE SKILL"` when a legacy preset
+/// has no distinct effect label.
+#[must_use]
+pub fn format_ultimate_banner_lines(cfg: Option<&ContestantConfig>) -> (String, String) {
+    let effect = resolve_ultimate_hud_label(cfg);
+    let mut headline = cfg
+        .and_then(|c| c.weapon.ultimate.as_ref())
+        .map(|ult| ult.name.trim().to_ascii_uppercase())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| String::from("ULTIMATE"));
+    if !headline.ends_with('!') {
+        headline.push('!');
+    }
+    let headline_stem = headline.trim_end_matches('!');
+    let effect = if effect == headline || effect == headline_stem {
+        String::from("SIGNATURE SKILL")
+    } else {
+        effect
+    };
+    (headline, effect)
+}
+
 /// Formats the Ultimate strip text shown beneath a fighter's HUD card:
 /// - Active: `"<ULTIMATE NAME>! - <EFFECT LABEL>"` (e.g., `"PHANTOM FLURRY! - DASH + TURBO SPIN"`).
 /// - Charging / Ready: concise `<EFFECT LABEL>` (e.g., `"DASH + TURBO SPIN"`).

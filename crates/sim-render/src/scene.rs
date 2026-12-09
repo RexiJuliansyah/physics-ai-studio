@@ -8,7 +8,7 @@ use sim_core::{
 };
 
 use crate::camera::Camera2D;
-use crate::fx::{CalloutKind, FxState, ParticleKind, format_ultimate_strip_text};
+use crate::fx::{CalloutKind, FxState, ParticleKind, format_ultimate_banner_lines};
 use crate::mesh::MeshBuilder;
 use crate::palette::{
     ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
@@ -18,6 +18,175 @@ use crate::palette::{
 };
 
 const DROP_SHADOW_OFFSET_M: [f32; 2] = [0.22, -0.22];
+
+/// Two-line Ultimate banner `[width, height]` in the 9:16 Shorts layout.
+pub const ULTIMATE_BANNER_9X16_SIZE: [f32; 2] = [285.0, 60.0];
+/// Two-line Ultimate banner `[width, height]` in the 16:9 widescreen layout.
+pub const ULTIMATE_BANNER_16X9_SIZE: [f32; 2] = [360.0, 42.0];
+/// Top edge of the 9:16 banner directly beneath the 172 px HUD cards.
+pub const ULTIMATE_BANNER_Y_9X16: f32 = 452.0;
+/// Top edge of the 16:9 banner directly beneath the 114 px top header.
+pub const ULTIMATE_BANNER_Y_16X9: f32 = 120.0;
+/// Outer horizontal HUD margin for the 9:16 Shorts layout.
+pub const SHORTS_HUD_MARGIN_X: f32 = 36.0;
+/// Gap between the two 9:16 HUD cards.
+pub const SHORTS_HUD_CARD_GAP: f32 = 24.0;
+/// Outer horizontal HUD padding for the 16:9 layout.
+pub const WIDESCREEN_HUD_PAD: f32 = 28.0;
+/// Gap between the two 16:9 HUD cards.
+pub const WIDESCREEN_HUD_CARD_GAP: f32 = 20.0;
+
+/// Screen-space rectangle of a two-line Ultimate banner beneath one HUD card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UltimateBannerRect {
+    /// Left edge in screen pixels.
+    pub x: f32,
+    /// Top edge in screen pixels.
+    pub y: f32,
+    /// Banner width in pixels.
+    pub w: f32,
+    /// Banner height in pixels.
+    pub h: f32,
+    /// `true` when the banner hugs the right screen edge (right-hand fighter).
+    pub align_right: bool,
+}
+
+/// Computes the deterministic two-line Ultimate banner rectangle for one fighter.
+///
+/// Left-hand banners align flush with the card's outer edge, right-hand banners align flush
+/// with the card's inner screen edge, and middle banners (3+ fighters) center under their card.
+#[must_use]
+pub fn ultimate_banner_rect(
+    cam: Camera2D,
+    card_x: f32,
+    card_w: f32,
+    idx: usize,
+    count: usize,
+) -> UltimateBannerRect {
+    let (banner_w, banner_h, y) = match cam.aspect {
+        crate::AspectRatio::Vertical9x16 => (
+            ULTIMATE_BANNER_9X16_SIZE[0],
+            ULTIMATE_BANNER_9X16_SIZE[1],
+            ULTIMATE_BANNER_Y_9X16,
+        ),
+        crate::AspectRatio::Widescreen16x9 => (
+            ULTIMATE_BANNER_16X9_SIZE[0],
+            ULTIMATE_BANNER_16X9_SIZE[1],
+            ULTIMATE_BANNER_Y_16X9,
+        ),
+    };
+    let w = banner_w.min(card_w);
+    let align_right = count > 1 && idx + 1 == count;
+    let x = if align_right {
+        card_x + card_w - w
+    } else if idx == 0 {
+        card_x
+    } else {
+        card_x + (card_w - w) * 0.5
+    };
+    UltimateBannerRect {
+        x,
+        y,
+        w,
+        h: banner_h,
+        align_right,
+    }
+}
+
+/// Symmetric screen-space layout of one contestant HUD card.
+///
+/// The right-hand fighter's card is mirrored: its weapon icon box hugs the outer (right)
+/// accent strip while the text/bar block stays on the left, with identical block width and
+/// margins as the left-hand card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudCardLayout {
+    /// Card left edge in screen pixels.
+    pub card_x: f32,
+    /// Card top edge in screen pixels.
+    pub card_y: f32,
+    /// Card width in pixels.
+    pub card_w: f32,
+    /// Card height in pixels.
+    pub card_h: f32,
+    /// Contestant accent strip left edge in screen pixels (outer screen edge).
+    pub accent_x: f32,
+    /// Contestant accent strip width in pixels.
+    pub accent_w: f32,
+    /// Weapon icon box left edge in screen pixels.
+    pub badge_x: f32,
+    /// Weapon icon box top edge in screen pixels.
+    pub badge_y: f32,
+    /// Weapon icon box edge length in pixels.
+    pub badge_size: f32,
+    /// Text/bar block left edge in screen pixels.
+    pub content_left: f32,
+    /// Text/bar block right edge in screen pixels.
+    pub content_right: f32,
+    /// `true` when this is the right-hand card (accent + icon hug the right screen edge).
+    pub align_right: bool,
+}
+
+impl HudCardLayout {
+    /// Width of the text/bar block in pixels (identical for the mirrored left/right cards).
+    #[must_use]
+    pub fn content_w(&self) -> f32 {
+        self.content_right - self.content_left
+    }
+}
+
+/// Computes the deterministic mirrored layout of the HUD card at `idx`.
+///
+/// The left card draws `accent → icon → text/bar`; the right card mirrors that order to
+/// `text/bar → icon → accent`, with the same block width, inner padding, and Row 1 `DMG`
+/// breathing room so long fighter names can never collide with the icon box.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn hud_card_layout(
+    cam: Camera2D,
+    card_x: f32,
+    card_w: f32,
+    card_y: f32,
+    card_h: f32,
+    idx: usize,
+    count: usize,
+) -> HudCardLayout {
+    let (accent_w, badge_size, badge_inset, badge_gap, text_edge) = match cam.aspect {
+        crate::AspectRatio::Vertical9x16 => (10.0_f32, 64.0_f32, 22.0_f32, 16.0_f32, 18.0_f32),
+        crate::AspectRatio::Widescreen16x9 => (6.0_f32, 52.0_f32, 14.0_f32, 14.0_f32, 16.0_f32),
+    };
+    let align_right = count > 1 && idx + 1 == count;
+    let badge_x = if align_right {
+        card_x + card_w - badge_inset - badge_size
+    } else {
+        card_x + badge_inset
+    };
+    let (content_left, content_right) = if align_right {
+        (card_x + text_edge, badge_x - badge_gap)
+    } else {
+        (
+            badge_x + badge_size + badge_gap,
+            card_x + card_w - text_edge,
+        )
+    };
+    HudCardLayout {
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        accent_x: if align_right {
+            card_x + card_w - accent_w
+        } else {
+            card_x
+        },
+        accent_w,
+        badge_x,
+        badge_y: card_y + (card_h - badge_size) * 0.5,
+        badge_size,
+        content_left,
+        content_right,
+        align_right,
+    }
+}
 
 /// Populates `mesh` with all layered colosseum geometry, cel-shaded entities, FX, and HUD.
 pub fn build_scene_mesh(
@@ -765,6 +934,52 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
     }
 }
 
+/// Resolves one body's static spawn-pit `x` coordinate from the snapshot prefab poses.
+fn hud_spawn_x(
+    snapshot: &RenderSnapshot,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    body: &BodySnapshot,
+) -> f32 {
+    contestant_map
+        .get(body.id.as_str())
+        .and_then(|cfg| snapshot.prefabs.iter().find(|p| p.id == cfg.spawn_node_id))
+        .map_or(0.0, |p| p.position[0])
+}
+
+/// Returns the HUD card bodies ordered by arena spawn `x` (west/left first), with a
+/// `runner_id` tie-break so the layout stays 100% deterministic.
+fn ordered_hud_bodies<'a>(
+    snapshot: &'a RenderSnapshot,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+) -> Vec<&'a BodySnapshot> {
+    let mut ordered: Vec<&BodySnapshot> = snapshot.bodies.iter().collect();
+    ordered.sort_by(|a, b| {
+        hud_spawn_x(snapshot, contestant_map, a)
+            .total_cmp(&hud_spawn_x(snapshot, contestant_map, b))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    ordered
+}
+
+/// Returns HUD contestant IDs ordered by arena spawn `x` (left → right), tie-breaking by
+/// `runner_id`.
+///
+/// Cards, the `LEFT VS RIGHT` title, and Ultimate banners share this order, so the fighter
+/// spawning on the west side always owns the left card (icon on the left, facing `/`) even
+/// when its `runner_id` sorts later alphabetically.
+#[must_use]
+pub fn hud_contestant_order(
+    snapshot: &RenderSnapshot,
+    contestants: &[ContestantConfig],
+) -> Vec<String> {
+    let contestant_map: BTreeMap<&str, &ContestantConfig> =
+        contestants.iter().map(|c| (c.id.as_str(), c)).collect();
+    ordered_hud_bodies(snapshot, &contestant_map)
+        .into_iter()
+        .map(|body| body.id.clone())
+        .collect()
+}
+
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn draw_hud(
     mesh: &mut MeshBuilder,
@@ -821,9 +1036,10 @@ fn draw_hud_shorts_9x16(
     // - Any ON (including Boss Mode): symmetric outer height (`y = 274..=446`, `h = 172`),
     //   with Row 4 `ULT` bar drawn ONLY on contestants whose `ultimate_enabled == true`.
     let any_ultimate_enabled = snapshot.bodies.iter().any(|b| b.ultimate_enabled);
-    let count = snapshot.bodies.len().max(1);
-    let margin_x = 36.0_f32;
-    let gap = 24.0_f32;
+    let bodies = ordered_hud_bodies(snapshot, contestant_map);
+    let count = bodies.len().max(1);
+    let margin_x = SHORTS_HUD_MARGIN_X;
+    let gap = SHORTS_HUD_CARD_GAP;
     let card_w = (w - margin_x * 2.0 - gap * ((count.saturating_sub(1)) as f32)) / (count as f32);
     let (card_y, card_h) = if any_ultimate_enabled {
         (274.0_f32, 172.0_f32)
@@ -831,14 +1047,17 @@ fn draw_hud_shorts_9x16(
         (286.0_f32, 150.0_f32)
     };
 
-    for (idx, body) in snapshot.bodies.iter().enumerate() {
+    for (idx, body) in bodies.iter().enumerate() {
+        let body = *body;
         let cx = margin_x + (idx as f32) * (card_w + gap);
         let cfg = contestant_map.get(body.id.as_str()).copied();
         let accent = cfg.map_or(PRIMARY, |c| parse_hex_or(&c.weapon.color_hex, PRIMARY));
         let label = cfg.map_or(body.id.as_str(), |c| c.weapon.display_name.as_str());
         let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
 
-        // Card outer border + flat dark-slate surface + vertical left color accent strip.
+        // Card outer border + flat dark-slate surface + mirrored accent strip and weapon icon
+        // hugging each card's outer screen edge (text/bar block always faces the center gap).
+        let layout = hud_card_layout(cam, cx, card_w, card_y, card_h, idx, count);
         mesh.push_screen_rect(
             cam,
             cx - 2.0,
@@ -848,29 +1067,35 @@ fn draw_hud_shorts_9x16(
             BORDER_SUBTLE,
         );
         mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, SURFACE_ELEVATED);
-        mesh.push_screen_rect(cam, cx, card_y, 10.0, card_h, accent);
+        mesh.push_screen_rect(
+            cam,
+            layout.accent_x,
+            card_y,
+            layout.accent_w,
+            card_h,
+            accent,
+        );
 
-        // Procedural weapon icon badge on left side of card with flat 2D contestant-colored aura.
-        let badge_size = 64.0_f32;
-        let badge_x = cx + 22.0;
-        let badge_y = card_y + (card_h - badge_size) * 0.5;
+        // Procedural weapon icon badge with flat 2D contestant-colored aura; the right-hand
+        // fighter's silhouette is horizontally mirrored so the blades face each other.
         let is_ult_ready_or_active = body.ultimate_enabled
             && (body.ultimate_active_ticks > 0 || body.ultimate_gauge >= 99.5);
         draw_weapon_icon_badge_framed(
             mesh,
             cam,
-            badge_x,
-            badge_y,
-            badge_size,
+            layout.badge_x,
+            layout.badge_y,
+            layout.badge_size,
             archetype,
             accent,
             is_ult_ready_or_active,
+            layout.align_right,
         );
 
-        // Text & bar region to the right of the icon badge.
-        let content_x = badge_x + badge_size + 16.0;
-        let content_right = cx + card_w - 18.0;
-        let content_w = (content_right - content_x).max(80.0);
+        // Symmetric text & bar region between the outer card margin and the icon box.
+        let content_x = layout.content_left;
+        let content_right = layout.content_right;
+        let content_w = layout.content_w().max(80.0);
         let readout = format_passive_hud_readout(body, cfg, fx);
 
         // Row 1: Fighter name (left) + right-aligned `DMG <n>` with >= 22px breathing room.
@@ -997,27 +1222,18 @@ fn draw_hud_shorts_9x16(
                 2.0,
             );
 
-            let strip_text = format_ultimate_strip_text(cfg, body.ultimate_active_ticks > 0);
-            let strip_w = 340.0_f32.min(card_w);
-            let strip_h = 28.0_f32;
-            let strip_y = card_y + card_h + 6.0;
-            let align_right = idx > 0 && idx + 1 == count;
-            let strip_x = if align_right {
-                cx + card_w - strip_w
-            } else {
-                cx
-            };
-            draw_ultimate_effect_strip(
+            let (headline, effect_label) = format_ultimate_banner_lines(cfg);
+            let banner = ultimate_banner_rect(cam, cx, card_w, idx, count);
+            draw_ultimate_banner(
                 mesh,
                 cam,
-                strip_x,
-                strip_y,
-                strip_w,
-                strip_h,
-                &strip_text,
+                banner,
+                &headline,
+                &effect_label,
                 accent,
                 is_ult_ready_or_active,
-                align_right,
+                3.2,
+                2.3,
             );
         }
     }
@@ -1111,39 +1327,47 @@ fn draw_hud_widescreen_16x9(
     mesh.push_screen_rect(cam, 0.0, header_h - 2.0, w, 2.0, BORDER_SUBTLE);
 
     // Contestant HUD cards in top header (symmetric height in Boss Mode; Row 4 `ULT` hidden when OFF).
-    let count = snapshot.bodies.len().max(1);
-    let pad = 28.0_f32;
-    let gap = 20.0_f32;
+    let bodies = ordered_hud_bodies(snapshot, contestant_map);
+    let count = bodies.len().max(1);
+    let pad = WIDESCREEN_HUD_PAD;
+    let gap = WIDESCREEN_HUD_CARD_GAP;
     let card_w = (w - pad * 2.0 - gap * ((count.saturating_sub(1)) as f32)) / (count as f32);
 
-    for (idx, body) in snapshot.bodies.iter().enumerate() {
+    for (idx, body) in bodies.iter().enumerate() {
+        let body = *body;
         let cx = pad + (idx as f32) * (card_w + gap);
         let cfg = contestant_map.get(body.id.as_str()).copied();
         let accent = cfg.map_or(PRIMARY, |c| parse_hex_or(&c.weapon.color_hex, PRIMARY));
         let label = cfg.map_or(body.id.as_str(), |c| c.weapon.display_name.as_str());
         let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
 
+        let layout = hud_card_layout(cam, cx, card_w, card_y, card_h, idx, count);
         mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, SURFACE_PANEL);
-        mesh.push_screen_rect(cam, cx, card_y, 6.0, card_h, accent);
+        mesh.push_screen_rect(
+            cam,
+            layout.accent_x,
+            card_y,
+            layout.accent_w,
+            card_h,
+            accent,
+        );
 
-        let badge_size = 52.0_f32;
-        let badge_x = cx + 14.0;
-        let badge_y = card_y + (card_h - badge_size) * 0.5;
         let is_ult_ready_or_active = body.ultimate_enabled
             && (body.ultimate_active_ticks > 0 || body.ultimate_gauge >= 99.5);
         draw_weapon_icon_badge_framed(
             mesh,
             cam,
-            badge_x,
-            badge_y,
-            badge_size,
+            layout.badge_x,
+            layout.badge_y,
+            layout.badge_size,
             archetype,
             accent,
             is_ult_ready_or_active,
+            layout.align_right,
         );
 
-        let content_x = badge_x + badge_size + 14.0;
-        let content_right = cx + card_w - 16.0;
+        let content_x = layout.content_left;
+        let content_right = layout.content_right;
         let readout = format_passive_hud_readout(body, cfg, fx);
 
         // Row 1: Weapon name (left) + right-aligned `DMG <n>` with >= 18px breathing room.
@@ -1261,27 +1485,18 @@ fn draw_hud_widescreen_16x9(
                 1.5,
             );
 
-            let strip_text = format_ultimate_strip_text(cfg, body.ultimate_active_ticks > 0);
-            let strip_w = 320.0_f32.min(card_w);
-            let strip_h = 24.0_f32;
-            let strip_y = header_h + 6.0;
-            let align_right = idx > 0 && idx + 1 == count;
-            let strip_x = if align_right {
-                cx + card_w - strip_w
-            } else {
-                cx
-            };
-            draw_ultimate_effect_strip(
+            let (headline, effect_label) = format_ultimate_banner_lines(cfg);
+            let banner = ultimate_banner_rect(cam, cx, card_w, idx, count);
+            draw_ultimate_banner(
                 mesh,
                 cam,
-                strip_x,
-                strip_y,
-                strip_w,
-                strip_h,
-                &strip_text,
+                banner,
+                &headline,
+                &effect_label,
                 accent,
                 is_ult_ready_or_active,
-                align_right,
+                2.6,
+                2.0,
             );
         }
     }
@@ -1343,6 +1558,7 @@ fn draw_hud_widescreen_16x9(
 
 /// Draws a weapon icon badge with a flat 2D contestant-colored backing aura and subtle frame.
 /// When `is_ult_highlighted` is true (`ACTIVE` or `READY`), reinforces the frame with `#F2B84B` + accent.
+/// `mirror_x` horizontally reflects the weapon silhouette for mirrored right-hand cards.
 #[allow(clippy::too_many_arguments)]
 fn draw_weapon_icon_badge_framed(
     mesh: &mut MeshBuilder,
@@ -1353,6 +1569,7 @@ fn draw_weapon_icon_badge_framed(
     archetype: WeaponArchetype,
     accent: LinearColor,
     is_ult_highlighted: bool,
+    mirror_x: bool,
 ) {
     if is_ult_highlighted {
         mesh.push_screen_rect(
@@ -1416,58 +1633,139 @@ fn draw_weapon_icon_badge_framed(
             if is_ult_highlighted { 0.26 } else { 0.16 },
         ),
     );
-    mesh.push_weapon_icon_badge(cam, badge_x, badge_y, badge_size, archetype, accent);
+    mesh.push_weapon_icon_badge(
+        cam, badge_x, badge_y, badge_size, archetype, accent, mirror_x,
+    );
 }
 
-/// Draws a clean flat dark-slate Ultimate effect strip directly beneath a fighter's HUD card
-/// with an outer-edge contestant accent bar and auto-fitted `hud_label` text.
-#[allow(clippy::too_many_arguments)]
-fn draw_ultimate_effect_strip(
+/// Draws a flat, grounded two-line Ultimate banner beneath a fighter's HUD card.
+///
+/// Row 1 is the large cream skill name (`#EFE9DC`), Row 2 the smaller forged-amber effect label
+/// (`#D99B4E`, brightening to `#F2B84B` when READY/ACTIVE). A thick contestant-accent strip hugs
+/// the outer screen edge, while a warm gold frame surrounds the dark-slate box. Both rows are
+/// fitted independently so long 8-weapon names never escape the banner.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn draw_ultimate_banner(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    ult_label: &str,
+    rect: UltimateBannerRect,
+    headline: &str,
+    effect: &str,
     accent: LinearColor,
     is_highlighted: bool,
-    accent_on_right: bool,
+    headline_max_px: f32,
+    effect_max_px: f32,
 ) {
-    if is_highlighted {
-        mesh.push_screen_rect(cam, x - 2.5, y - 2.5, w + 5.0, h + 5.0, ARENA_IMPACT_SPARK);
-        mesh.push_screen_rect(cam, x - 1.0, y - 1.0, w + 2.0, h + 2.0, accent);
-    } else {
-        mesh.push_screen_rect(cam, x - 1.5, y - 1.5, w + 3.0, h + 3.0, BORDER_SUBTLE);
+    let UltimateBannerRect {
+        x,
+        y,
+        w,
+        h,
+        align_right,
+    } = rect;
+    if w <= 0.0 || h <= 0.0 {
+        return;
     }
-    mesh.push_screen_rect(cam, x, y, w, h, SURFACE_ELEVATED);
 
-    let accent_bar_w = 6.0_f32;
-    let accent_x = if accent_on_right {
-        x + w - accent_bar_w
-    } else {
-        x
-    };
-    mesh.push_screen_rect(cam, accent_x, y, accent_bar_w, h, accent);
-
-    let text_area_x = if accent_on_right {
-        x + 8.0
-    } else {
-        x + accent_bar_w + 8.0
-    };
-    let text_area_w = (w - accent_bar_w - 16.0).max(40.0);
-    let unit_w = MeshBuilder::screen_text_width(ult_label, 1.0).max(6.0);
-    let max_px = (h * 0.08).clamp(1.5, 2.2);
-    let fitted_px = (text_area_w / unit_w).clamp(0.85, max_px);
-    let center_x = text_area_x + text_area_w * 0.5;
-    let text_y = y + (h - fitted_px * 7.0) * 0.5;
-    let text_color = if is_highlighted {
+    // Warm forged-gold frame; charging stays a step dimmer than READY/ACTIVE.
+    let border_w = if is_highlighted { 3.0_f32 } else { 2.0_f32 };
+    let border_color = if is_highlighted {
         ARENA_IMPACT_SPARK
     } else {
-        ON_SURFACE
+        with_alpha(PRIMARY, 0.62)
     };
-    mesh.push_screen_text_centered(
-        cam, ult_label, center_x, text_y, fitted_px, text_color, None,
+    mesh.push_screen_rect(
+        cam,
+        x - border_w,
+        y - border_w,
+        w + border_w * 2.0,
+        h + border_w * 2.0,
+        border_color,
+    );
+    mesh.push_screen_rect(cam, x, y, w, h, SURFACE_ELEVATED);
+
+    // Thick contestant accent strip on the outer screen edge.
+    let accent_w = 8.0_f32;
+    let accent_x = if align_right { x + w - accent_w } else { x };
+    mesh.push_screen_rect(
+        cam,
+        accent_x,
+        y,
+        accent_w,
+        h,
+        if is_highlighted {
+            accent
+        } else {
+            with_alpha(accent, 0.78)
+        },
+    );
+
+    // Inner text box inset from the accent strip and gold frame.
+    let pad_inner = 10.0_f32;
+    let text_left = if align_right {
+        x + pad_inner
+    } else {
+        x + accent_w + pad_inner
+    };
+    let text_right = if align_right {
+        x + w - accent_w - pad_inner
+    } else {
+        x + w - pad_inner
+    };
+    let text_area_w = (text_right - text_left).max(20.0);
+
+    let headline_px = MeshBuilder::fit_screen_text_size(headline, text_area_w, headline_max_px);
+    let effect_px = MeshBuilder::fit_screen_text_size(effect, text_area_w, effect_max_px)
+        .min(headline_px * 0.82);
+    if headline_px <= 0.0 || effect_px <= 0.0 {
+        return;
+    }
+
+    let gap_y = 4.0_f32;
+    let block_h = headline_px * 7.0 + gap_y + effect_px * 7.0;
+    let top_y = y + (h - block_h) * 0.5;
+
+    let headline_w = MeshBuilder::screen_text_width(headline, headline_px);
+    let effect_w = MeshBuilder::screen_text_width(effect, effect_px);
+    let name_start_x = if align_right {
+        text_right - headline_w
+    } else {
+        text_left
+    };
+    let effect_start_x = if align_right {
+        text_right - effect_w
+    } else {
+        text_left
+    };
+
+    let headline_color = if is_highlighted {
+        ARENA_IMPACT_DUST
+    } else {
+        with_alpha(ARENA_IMPACT_DUST, 0.82)
+    };
+    let effect_color = if is_highlighted {
+        ARENA_IMPACT_SPARK
+    } else {
+        with_alpha(PRIMARY, 0.82)
+    };
+
+    mesh.push_screen_text(
+        cam,
+        headline,
+        name_start_x,
+        top_y,
+        headline_px,
+        headline_color,
+        None,
+    );
+    mesh.push_screen_text(
+        cam,
+        effect,
+        effect_start_x,
+        top_y + headline_px * 7.0 + gap_y,
+        effect_px,
+        effect_color,
+        None,
     );
 }
 
@@ -1587,9 +1885,8 @@ fn build_matchup_title(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
 ) -> String {
-    let names: Vec<String> = snapshot
-        .bodies
-        .iter()
+    let names: Vec<String> = ordered_hud_bodies(snapshot, contestant_map)
+        .into_iter()
         .map(|b| {
             contestant_map
                 .get(b.id.as_str())
@@ -1602,6 +1899,17 @@ fn build_matchup_title(
         [first] => first.clone(),
         [] => String::from("COLOSSEUM DUEL"),
     }
+}
+
+/// Returns the uppercase `LEFT VS RIGHT` matchup title in arena spawn order.
+///
+/// The left side always names the contestant whose spawn pit sits furthest west, matching
+/// the left HUD card and banner; the right side names the eastern contestant.
+#[must_use]
+pub fn hud_matchup_title(snapshot: &RenderSnapshot, contestants: &[ContestantConfig]) -> String {
+    let contestant_map: BTreeMap<&str, &ContestantConfig> =
+        contestants.iter().map(|c| (c.id.as_str(), c)).collect();
+    build_matchup_title(&contestant_map, snapshot)
 }
 
 /// Formatted fighter HUD strings for Row 1 (`DMG <n>`) and Row 2 (`[PASSIVE]` live value).

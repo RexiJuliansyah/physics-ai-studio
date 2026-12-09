@@ -1,6 +1,6 @@
 //! Zero-`unsafe` 2D vector mesh builder for cel-shaded geometry, particles, and crisp HUD glyphs.
 
-use std::f32::consts::{FRAC_PI_4, TAU};
+use std::f32::consts::{FRAC_PI_4, PI, TAU};
 
 use sim_core::WeaponArchetype;
 
@@ -135,7 +135,9 @@ impl MeshBuilder {
     /// Draws a procedural 2D vector weapon icon badge inside `(x, y, size, size)` matching `archetype`.
     ///
     /// Every [`WeaponArchetype`] has a distinct silhouette, with `ChargeParry` also serving as a
-    /// clean balanced default fallback for custom weapon names.
+    /// clean balanced default fallback for custom weapon names. When `mirror_x` is `true` the
+    /// silhouette is reflected horizontally about the badge center, so mirror-faced HUD cards
+    /// can point their blades inward at each other (`/` on the left, `\` on the right).
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn push_weapon_icon_badge(
         &mut self,
@@ -145,6 +147,7 @@ impl MeshBuilder {
         size: f32,
         archetype: WeaponArchetype,
         accent: LinearColor,
+        mirror_x: bool,
     ) {
         if size <= 4.0 {
             return;
@@ -155,11 +158,15 @@ impl MeshBuilder {
         let angle = -FRAC_PI_4;
         let (sin_a, cos_a) = angle.sin_cos();
         let to_screen = |lx: f32, ly: f32| -> [f32; 2] {
+            let dx = (lx * cos_a - ly * sin_a) * size;
             [
-                cx + (lx * cos_a - ly * sin_a) * size,
+                if mirror_x { cx - dx } else { cx + dx },
                 cy + (lx * sin_a + ly * cos_a) * size,
             ]
         };
+        // Horizontal screen reflection also mirrors each oriented rect's direction
+        // (`θ → π - θ`); otherwise the blade/tsuba/handle components detach.
+        let oriented_angle = |a: f32| if mirror_x { PI - a } else { a };
 
         match archetype {
             WeaponArchetype::RapidSlash => {
@@ -171,7 +178,7 @@ impl MeshBuilder {
                     to_screen(-0.26, 0.01),
                     size * 0.14 + outline,
                     size * 0.045 + outline,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_INK_OUTLINE,
                 );
                 self.push_screen_oriented_rect(
@@ -179,7 +186,7 @@ impl MeshBuilder {
                     to_screen(-0.26, 0.01),
                     size * 0.14,
                     size * 0.042,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_IRON_BASE,
                 );
                 // Tsuba guard
@@ -188,7 +195,7 @@ impl MeshBuilder {
                     to_screen(-0.11, 0.0),
                     size * 0.032 + outline,
                     size * 0.105 + outline,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_INK_OUTLINE,
                 );
                 self.push_screen_oriented_rect(
@@ -196,7 +203,7 @@ impl MeshBuilder {
                     to_screen(-0.11, 0.0),
                     size * 0.028,
                     size * 0.095,
-                    angle,
+                    oriented_angle(angle),
                     PRIMARY,
                 );
                 // Curved blade (two angled segments for subtle katana curve)
@@ -205,7 +212,7 @@ impl MeshBuilder {
                     to_screen(0.08, -0.01),
                     size * 0.19 + outline,
                     size * 0.042 + outline,
-                    angle - 0.05,
+                    oriented_angle(angle - 0.05),
                     ARENA_INK_OUTLINE,
                 );
                 self.push_screen_oriented_rect(
@@ -213,7 +220,7 @@ impl MeshBuilder {
                     to_screen(0.27, -0.045),
                     size * 0.14 + outline,
                     size * 0.032 + outline,
-                    angle - 0.14,
+                    oriented_angle(angle - 0.14),
                     ARENA_INK_OUTLINE,
                 );
                 self.push_screen_oriented_rect(
@@ -221,7 +228,7 @@ impl MeshBuilder {
                     to_screen(0.08, -0.01),
                     size * 0.19,
                     size * 0.038,
-                    angle - 0.05,
+                    oriented_angle(angle - 0.05),
                     ON_SURFACE,
                 );
                 self.push_screen_oriented_rect(
@@ -229,7 +236,7 @@ impl MeshBuilder {
                     to_screen(0.27, -0.045),
                     size * 0.135,
                     size * 0.028,
-                    angle - 0.14,
+                    oriented_angle(angle - 0.14),
                     ON_SURFACE,
                 );
                 // Spine accent along blade back
@@ -238,7 +245,7 @@ impl MeshBuilder {
                     to_screen(0.10, 0.015),
                     size * 0.18,
                     size * 0.016,
-                    angle - 0.06,
+                    oriented_angle(angle - 0.06),
                     accent,
                 );
             }
@@ -258,7 +265,7 @@ impl MeshBuilder {
                     to_screen(-0.26, 0.0),
                     size * 0.12 + outline,
                     size * 0.045 + outline,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_INK_OUTLINE,
                 );
                 self.push_screen_oriented_rect(
@@ -266,7 +273,7 @@ impl MeshBuilder {
                     to_screen(-0.26, 0.0),
                     size * 0.12,
                     size * 0.04,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_IRON_BASE,
                 );
                 self.push_screen_circle(cam, to_screen(-0.37, 0.0), size * 0.055, 12, accent);
@@ -276,7 +283,7 @@ impl MeshBuilder {
                     to_screen(-0.12, 0.0),
                     size * 0.045 + outline,
                     size * 0.18 + outline,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_INK_OUTLINE,
                 );
                 self.push_screen_oriented_rect(
@@ -284,7 +291,7 @@ impl MeshBuilder {
                     to_screen(-0.12, 0.0),
                     size * 0.04,
                     size * 0.165,
-                    angle,
+                    oriented_angle(angle),
                     accent,
                 );
                 // Broad blade body + tapered point
@@ -310,7 +317,7 @@ impl MeshBuilder {
                     to_screen(0.11, 0.0),
                     size * 0.17,
                     size * 0.022,
-                    angle,
+                    oriented_angle(angle),
                     ON_SURFACE,
                 );
             }
@@ -322,7 +329,7 @@ impl MeshBuilder {
                     to_screen(-0.27, 0.0),
                     size * 0.12 + outline,
                     size * 0.042 + outline,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_INK_OUTLINE,
                 );
                 self.push_screen_oriented_rect(
@@ -330,7 +337,7 @@ impl MeshBuilder {
                     to_screen(-0.27, 0.0),
                     size * 0.12,
                     size * 0.038,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_IRON_BASE,
                 );
                 self.push_screen_oriented_rect(
@@ -338,7 +345,7 @@ impl MeshBuilder {
                     to_screen(-0.13, 0.0),
                     size * 0.038 + outline,
                     size * 0.13 + outline,
-                    angle,
+                    oriented_angle(angle),
                     ARENA_INK_OUTLINE,
                 );
                 self.push_screen_oriented_rect(
@@ -346,7 +353,7 @@ impl MeshBuilder {
                     to_screen(-0.13, 0.0),
                     size * 0.034,
                     size * 0.12,
-                    angle,
+                    oriented_angle(angle),
                     PRIMARY,
                 );
                 let outline_pts = [
@@ -370,7 +377,7 @@ impl MeshBuilder {
                     to_screen(0.10, 0.0),
                     size * 0.16,
                     size * 0.02,
-                    angle,
+                    oriented_angle(angle),
                     accent,
                 );
             }
@@ -843,6 +850,17 @@ impl MeshBuilder {
             return 0.0;
         }
         (char_count as f32) * (pixel_size * 6.0) - pixel_size
+    }
+
+    /// Returns the largest font pixel size no greater than `max_px` whose rendered width
+    /// still fits inside `max_width_px`, guaranteeing text never escapes its HUD box.
+    #[must_use]
+    pub fn fit_screen_text_size(text: &str, max_width_px: f32, max_px: f32) -> f32 {
+        let unit_w = Self::screen_text_width(text, 1.0);
+        if unit_w <= 0.0 || max_width_px <= 0.0 || max_px <= 0.0 {
+            return 0.0;
+        }
+        (max_width_px / unit_w).min(max_px)
     }
 
     /// Draws crisp blocky comic/HUD ASCII text centered horizontally at `center_x_px`, top at `top_y_px`.

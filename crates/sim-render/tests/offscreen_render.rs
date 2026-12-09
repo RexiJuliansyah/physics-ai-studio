@@ -3,9 +3,14 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use sim_core::{SimulationWorld, default_colosseum_match};
+use sim_core::{PrefabKind, SimulationWorld, default_colosseum_match};
+use sim_render::scene::{
+    SHORTS_HUD_CARD_GAP, SHORTS_HUD_MARGIN_X, ULTIMATE_BANNER_Y_9X16, ULTIMATE_BANNER_Y_16X9,
+    WIDESCREEN_HUD_CARD_GAP, WIDESCREEN_HUD_PAD, hud_card_layout, hud_contestant_order,
+    hud_matchup_title, ultimate_banner_rect,
+};
 use sim_render::{
-    AspectRatio, AudioTrack, FxState, OffscreenRenderer, RenderConfig, SAMPLES_PER_TICK,
+    AspectRatio, AudioTrack, Camera2D, FxState, OffscreenRenderer, RenderConfig, SAMPLES_PER_TICK,
     align_to_copy_row,
 };
 
@@ -537,7 +542,8 @@ fn ultimate_hud_bar_hidden_when_off_visible_when_on_and_safe_zone_stays_clean()
         count
     };
 
-    // Bodies are sorted alphabetically: index 0 = demon_katana (left, OFF), index 1 = dragon_slayer (right, ON).
+    // HUD cards follow spawn order: left = dragon_slayer (west, Boss Mode ON),
+    // right = demon_katana (east, challenger OFF).
     let off_right_gold = count_gold_pixels(&rgba_off, 550, 1030);
     let boss_left_gold = count_gold_pixels(&rgba_boss, 46, 520);
     let boss_right_gold = count_gold_pixels(&rgba_boss, 550, 1030);
@@ -545,17 +551,18 @@ fn ultimate_hud_bar_hidden_when_off_visible_when_on_and_safe_zone_stays_clean()
         off_right_gold, 0,
         "ULT bar must be completely hidden when ultimates_enabled == false"
     );
-    assert_eq!(
-        boss_left_gold, 0,
-        "Boss Mode challenger card (ultimate_enabled == false) must hide Row 4 ULT bar"
-    );
     assert!(
-        boss_right_gold > 400,
-        "Boss Mode active ultimate card must render amber ULT drain bar, found {boss_right_gold} gold pixels"
+        boss_left_gold > 400,
+        "Boss Mode active ultimate card must render amber ULT drain bar on the left card, found {boss_left_gold} gold pixels"
+    );
+    assert_eq!(
+        boss_right_gold, 0,
+        "Boss Mode challenger card (ultimate_enabled == false) on the right must hide Row 4 ULT bar"
     );
 
-    // Verify thin ultimate effect strip (`y = 452..480`) is hidden when OFF & on Boss Mode challenger,
-    // visible on the active Boss card, and strictly outside the circular arena rim.
+    // Verify the two-line Ultimate banners (`y = 452..512`) are hidden completely when OFF and
+    // on the Boss Mode challenger, visible on the active Boss card, and strictly outside the
+    // circular arena rim (banner right edge x = 1044, arena halo edge < 750 at y = 536).
     let count_non_backdrop = |rgba: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
         let (bg_r, bg_g, bg_b) = (rgba[0], rgba[1], rgba[2]);
         let mut count = 0_usize;
@@ -569,28 +576,30 @@ fn ultimate_hud_bar_hidden_when_off_visible_when_on_and_safe_zone_stays_clean()
         }
         count
     };
-    let off_left_strip = count_non_backdrop(&rgba_off, 36, 376, 452, 480);
-    let off_right_strip = count_non_backdrop(&rgba_off, 704, 1044, 452, 480);
-    let boss_left_strip = count_non_backdrop(&rgba_boss, 36, 376, 452, 480);
-    let boss_right_strip = count_non_backdrop(&rgba_boss, 704, 1044, 452, 480);
+    let off_left_strip = count_non_backdrop(&rgba_off, 36, 321, 452, 512);
+    let off_right_strip = count_non_backdrop(&rgba_off, 759, 1044, 452, 512);
+    let boss_left_strip = count_non_backdrop(&rgba_boss, 36, 321, 452, 512);
+    let boss_right_strip = count_non_backdrop(&rgba_boss, 759, 1044, 452, 512);
     assert_eq!(
         off_left_strip + off_right_strip,
         0,
-        "ultimate effect strips must be completely hidden when ultimates_enabled == false"
-    );
-    assert_eq!(
-        boss_left_strip, 0,
-        "Boss Mode challenger card (OFF) must hide its bottom ultimate effect strip"
+        "two-line ultimate banners must be completely hidden when ultimates_enabled == false"
     );
     assert!(
-        boss_right_strip > 4_000,
-        "Boss Mode active ultimate card must render bottom effect strip in y=452..480, found {boss_right_strip} px"
+        boss_left_strip > 8_000,
+        "Boss Mode active ultimate card must render its two-line banner in y=452..512, found {boss_left_strip} px"
     );
-    // Verify clean dark-slate clearance gap between strip bottom (`y = 482`) and arena rim at inner strip corner (`x = 704`).
-    let gap_under_right_strip = count_non_backdrop(&rgba_boss, 704, 1044, 484, 494);
     assert_eq!(
-        gap_under_right_strip, 0,
-        "expected clean dark gap between bottom ultimate effect strip and circular arena rim"
+        boss_right_strip, 0,
+        "Boss Mode challenger card (OFF) on the right must hide its two-line ultimate banner"
+    );
+    // Verify clean dark-slate clearance band directly under the banner's outer gold frame
+    // (`y = 515`) and above the circular arena rim's top-left arc (first reaches x < 321 at
+    // `y = 533` under max camera shake).
+    let gap_under_left_strip = count_non_backdrop(&rgba_boss, 36, 321, 516, 528);
+    assert_eq!(
+        gap_under_left_strip, 0,
+        "expected clean dark gap between two-line ultimate banner and circular arena rim"
     );
 
     // Bottom 22% Shorts safe zone (`y >= 1498`) must remain 100% unobstructed backdrop in both frames.
@@ -793,6 +802,580 @@ fn double_ultimate_emits_accented_shock_rings_without_arena_text_and_keeps_safe_
     let mut renderer16 = OffscreenRenderer::try_new(render_16x9)?;
     let rgba_16 = renderer16.render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?;
     assert_eq!(rgba_16.len(), (w16 as usize) * (h16 as usize) * 4);
+
+    Ok(())
+}
+
+/// Verifies the two-line Ultimate banner layout in both aspect ratios:
+/// - Row 1 renders the cream skill headline, Row 2 the forged-amber effect label.
+/// - Banners sit in the dark gap below the HUD cards/header without touching the arena ring.
+/// - Long 8-weapon names are fit inside the box and never overflow into neighbouring margins.
+/// - The full banner footprint stays 100% hidden when `ultimate_enabled == false`.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn ultimate_two_line_banners_show_two_rows_clear_arena_and_hide_when_off()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn count_pixels(
+        frame: &[u8],
+        stride_px: usize,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        predicate: impl Fn(u8, u8, u8) -> bool,
+    ) -> usize {
+        let mut count = 0_usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = (y * stride_px + x) * 4;
+                if predicate(frame[idx], frame[idx + 1], frame[idx + 2]) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    let mut cfg = default_colosseum_match(48_243);
+    cfg.rules.ultimates_enabled = true;
+    // Long AI-authored ultimate copy exercises per-row fit-to-width without overflowing.
+    if let Some(ult) = cfg
+        .contestants
+        .iter_mut()
+        .find(|c| c.id == "dragon_slayer")
+        .and_then(|c| c.weapon.ultimate.as_mut())
+    {
+        ult.name = "Heaven Piercing Phantom Tempest".to_owned();
+        ult.hud_label = Some("DASH + TURBO SPIN + SHOCKWAVE".to_owned());
+    }
+
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    snap.tick = 120;
+    for body in &mut snap.bodies {
+        body.ultimate_enabled = true;
+        body.ultimate_duration_ticks = 180;
+        if body.id == "demon_katana" {
+            body.ultimate_gauge = 45.0;
+            body.ultimate_active_ticks = 0;
+        } else {
+            body.ultimate_gauge = 0.0;
+            body.ultimate_active_ticks = 90;
+        }
+    }
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &cfg.contestants);
+    // Maximum shake stresses safe zones but must never move the screen-space HUD banner.
+    fx.shake_intensity = 1.0;
+
+    let mut cfg_off = cfg.clone();
+    cfg_off.rules.ultimates_enabled = false;
+    let world_off = SimulationWorld::try_new(&cfg_off)?;
+    let snap_off = world_off.snapshot();
+    let mut fx_off = FxState::default();
+    fx_off.update(&snap_off);
+
+    for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
+        let render_cfg = RenderConfig::new(aspect);
+        let (width, height) = render_cfg.dimensions();
+        let stride = usize::try_from(width)?;
+        let height_usize = usize::try_from(height)?;
+        let width_f = f32::from(u16::try_from(width)?);
+        let cam = Camera2D::fit_arena(render_cfg, &cfg.arena);
+        let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+        let rgba = renderer
+            .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+            .to_vec();
+        let rgba_off = renderer
+            .render_frame(&cfg_off.arena, &cfg_off.contestants, &snap_off, &fx_off)?
+            .to_vec();
+
+        // Sample the clean `#16191E` studio matte from the unobstructed right margin
+        // (the 16:9 top-left pixel belongs to the full-width header strip).
+        let bg_probe = ((height_usize / 2) * stride + (stride - 1)) * 4;
+        let (bg_r, bg_g, bg_b) = (rgba[bg_probe], rgba[bg_probe + 1], rgba[bg_probe + 2]);
+        let is_backdrop = |r: u8, g: u8, b: u8| -> bool { r == bg_r && g == bg_g && b == bg_b };
+        let (margin, gap, banner_y) = match aspect {
+            AspectRatio::Vertical9x16 => (
+                SHORTS_HUD_MARGIN_X,
+                SHORTS_HUD_CARD_GAP,
+                ULTIMATE_BANNER_Y_9X16,
+            ),
+            AspectRatio::Widescreen16x9 => (
+                WIDESCREEN_HUD_PAD,
+                WIDESCREEN_HUD_CARD_GAP,
+                ULTIMATE_BANNER_Y_16X9,
+            ),
+        };
+        let card_w = (width_f - margin * 2.0 - gap) / 2.0;
+
+        // Ring geometry (world ring centre -> screen px + outer ink halo radius).
+        let (ring_id, ring_outer_r) = cfg
+            .arena
+            .nodes
+            .iter()
+            .find_map(|node| match node.prefab {
+                PrefabKind::ColosseumRing { outer_radius, .. } => {
+                    Some((node.id.as_str(), outer_radius))
+                }
+                _ => None,
+            })
+            .ok_or("arena must contain a ColosseumRing")?;
+        let ring_center_world = snap
+            .prefabs
+            .iter()
+            .find(|p| p.id == ring_id)
+            .map_or([0.0, 0.0], |p| p.position);
+        let ring_center_px = cam.world_to_screen_px(ring_center_world);
+        let ring_halo_px = (ring_outer_r + 0.18) * cam.effective_ppm();
+
+        for idx in 0_usize..2 {
+            let card_x = margin + (idx as f32) * (card_w + gap);
+            let banner = ultimate_banner_rect(cam, card_x, card_w, idx, 2);
+            assert!(
+                (banner.y - banner_y).abs() < 0.01,
+                "banner y must match the exported {aspect:?} layout constant"
+            );
+
+            let x0 = banner.x as usize;
+            let x1 = (banner.x + banner.w) as usize;
+            let y0 = banner.y as usize;
+            let y1 = (banner.y + banner.h) as usize;
+
+            // 1. One clean backdrop row between the HUD card/header and the banner top.
+            let gap_row = (banner.y - 4.0) as usize;
+            let gap_leaks = count_pixels(&rgba, stride, x0, x1, gap_row, gap_row + 1, |r, g, b| {
+                !is_backdrop(r, g, b)
+            });
+            assert_eq!(
+                gap_leaks, 0,
+                "banner {idx} must sit cleanly below the HUD card in {aspect:?}"
+            );
+
+            // 2. Opaque, fully visible banner box.
+            let visible = count_pixels(&rgba, stride, x0, x1, y0, y1, |r, g, b| {
+                !is_backdrop(r, g, b)
+            });
+            let banner_area = (x1 - x0) * (y1 - y0);
+            assert!(
+                visible > banner_area * 9 / 10,
+                "banner {idx} should be an opaque visible box in {aspect:?} ({visible}/{banner_area})"
+            );
+
+            // 3. Row 1 = cream headline, Row 2 = forged-gold effect label.
+            let text_x0 = (banner.x + 12.0) as usize;
+            let text_x1 = (banner.x + banner.w - 12.0) as usize;
+            let name_y0 = (banner.y + 3.0) as usize;
+            let name_y1 = (banner.y + banner.h * 0.55) as usize;
+            let effect_y0 = (banner.y + banner.h * 0.56) as usize;
+            let effect_y1 = (banner.y + banner.h - 3.0) as usize;
+            let cream_px = count_pixels(
+                &rgba,
+                stride,
+                text_x0,
+                text_x1,
+                name_y0,
+                name_y1,
+                |r, g, b| r >= 180 && g >= 175 && b >= 150,
+            );
+            let gold_px = count_pixels(
+                &rgba,
+                stride,
+                text_x0,
+                text_x1,
+                effect_y0,
+                effect_y1,
+                |r, g, b| r >= 165 && g >= 110 && b <= 135,
+            );
+            assert!(
+                cream_px > 60,
+                "banner {idx} row 1 must render a cream Ultimate headline in {aspect:?}, found {cream_px} px"
+            );
+            assert!(
+                gold_px > 40,
+                "banner {idx} row 2 must render a forged-gold effect label in {aspect:?}, found {gold_px} px"
+            );
+
+            // 4. Fit-to-width: zero text/border pixels just outside the banner's left/right edges.
+            let side_y0 = (banner.y + 4.0) as usize;
+            let side_y1 = (banner.y + banner.h - 4.0) as usize;
+            let left_side_x1 = (banner.x - 4.0) as usize;
+            let left_side_x0 = left_side_x1.saturating_sub(4);
+            let right_side_x0 = (banner.x + banner.w + 5.0) as usize;
+            let right_side_x1 = right_side_x0 + 4;
+            let left_overflow = count_pixels(
+                &rgba,
+                stride,
+                left_side_x0,
+                left_side_x1,
+                side_y0,
+                side_y1,
+                |r, g, b| !is_backdrop(r, g, b),
+            );
+            let right_overflow = count_pixels(
+                &rgba,
+                stride,
+                right_side_x0,
+                right_side_x1,
+                side_y0,
+                side_y1,
+                |r, g, b| !is_backdrop(r, g, b),
+            );
+            assert_eq!(
+                left_overflow + right_overflow,
+                0,
+                "banner {idx} text must never overflow its box in {aspect:?}"
+            );
+
+            // 5. The banner rectangle never intersects the circular arena ring (plus halo).
+            let nearest_x = ring_center_px[0].clamp(banner.x, banner.x + banner.w);
+            let nearest_y = ring_center_px[1].clamp(banner.y, banner.y + banner.h);
+            let ring_dist = (nearest_x - ring_center_px[0]).hypot(nearest_y - ring_center_px[1]);
+            assert!(
+                ring_dist > ring_halo_px + 2.0,
+                "banner {idx} overlaps the arena ring in {aspect:?} (dist={ring_dist:.1}px, radius={ring_halo_px:.1}px)"
+            );
+        }
+
+        // 6. 9:16 bottom 22% Shorts safe zone stays 100% clean #16191E under max shake.
+        if aspect == AspectRatio::Vertical9x16 {
+            let safe_zone_leaks =
+                count_pixels(&rgba, stride, 0, stride, 1498, height_usize, |r, g, b| {
+                    !is_backdrop(r, g, b)
+                });
+            assert_eq!(
+                safe_zone_leaks, 0,
+                "bottom safe zone y >= 1498 must stay 100% clean backdrop"
+            );
+        }
+
+        // 7. When ultimates are OFF, the entire banner footprint (including its border) is hidden.
+        let (bg_off_r, bg_off_g, bg_off_b) = (
+            rgba_off[bg_probe],
+            rgba_off[bg_probe + 1],
+            rgba_off[bg_probe + 2],
+        );
+        let is_off_backdrop =
+            |r: u8, g: u8, b: u8| -> bool { r == bg_off_r && g == bg_off_g && b == bg_off_b };
+        for idx in 0_usize..2 {
+            let card_x = margin + (idx as f32) * (card_w + gap);
+            let banner = ultimate_banner_rect(cam, card_x, card_w, idx, 2);
+            let x0 = (banner.x - 3.0) as usize;
+            let x1 = (banner.x + banner.w + 3.0) as usize;
+            let y0 = (banner.y - 3.0) as usize;
+            let y1 = (banner.y + banner.h + 3.0) as usize;
+            let hidden_leaks = count_pixels(&rgba_off, stride, x0, x1, y0, y1, |r, g, b| {
+                !is_off_backdrop(r, g, b)
+            });
+            assert_eq!(
+                hidden_leaks, 0,
+                "banner {idx} must be completely hidden when ultimate_enabled == false in {aspect:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies each HUD card's contestant accent strip hugs that card's **outer screen edge**:
+/// the left fighter (Dragon Slayer, spawn west) keeps its red strip on the left and the right
+/// fighter (Demon Katana, spawn east) mirrors its blue strip to the right. This keeps the
+/// center gap between cards clean and matches the Ultimate banner accent side.
+#[test]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn hud_card_accents_hug_outer_screen_edges_in_both_aspects()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cfg = default_colosseum_match(48_243);
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    snap.tick = 120;
+    for body in &mut snap.bodies {
+        body.ultimate_enabled = true;
+        body.ultimate_gauge = 0.0;
+        body.ultimate_active_ticks = 0;
+    }
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &cfg.contestants);
+
+    for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
+        let render_cfg = RenderConfig::new(aspect);
+        let (width, height) = render_cfg.dimensions();
+        let stride = usize::try_from(width)?;
+        let height_usize = usize::try_from(height)?;
+        let width_f = f32::from(u16::try_from(width)?);
+        let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+        let rgba = renderer
+            .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+            .to_vec();
+
+        let (pad, gap, card_y, card_h, accent_w) = match aspect {
+            AspectRatio::Vertical9x16 => (
+                SHORTS_HUD_MARGIN_X,
+                SHORTS_HUD_CARD_GAP,
+                274.0_f32,
+                172.0_f32,
+                10.0_f32,
+            ),
+            AspectRatio::Widescreen16x9 => (
+                WIDESCREEN_HUD_PAD,
+                WIDESCREEN_HUD_CARD_GAP,
+                8.0_f32,
+                98.0_f32,
+                6.0_f32,
+            ),
+        };
+        let card_w = (width_f - pad * 2.0 - gap) / 2.0;
+        let probe_y = (card_y + card_h * 0.5) as usize;
+        assert!(probe_y < height_usize);
+
+        let px = |x: f32, y: usize| -> (u8, u8, u8) {
+            let i = (y * stride + x as usize) * 4;
+            (rgba[i], rgba[i + 1], rgba[i + 2])
+        };
+        let is_slate = |c: (u8, u8, u8)| -> bool {
+            let (r, g, b) = c;
+            r < 60 && g < 65 && b < 80 && b.saturating_sub(r) < 25
+        };
+
+        for idx in 0_usize..2 {
+            let cx = pad + (idx as f32) * (card_w + gap);
+            let align_right = idx == 1;
+            let inner_probe = if align_right {
+                px(cx + accent_w + 4.0, probe_y)
+            } else {
+                px(cx + card_w - accent_w - 4.0, probe_y)
+            };
+            let outer_probe = if align_right {
+                px(cx + card_w - accent_w * 0.5, probe_y)
+            } else {
+                px(cx + accent_w * 0.5, probe_y)
+            };
+            assert!(
+                is_slate(inner_probe),
+                "card {idx} inner edge must be plain slate in {aspect:?}, got {inner_probe:?}"
+            );
+            if align_right {
+                // Demon Katana (#3D4F63) spawns east, so its blue strip hugs the right edge.
+                let (r, _g, b) = outer_probe;
+                assert!(
+                    b > 80 && b > r.saturating_add(25) && r < 90,
+                    "right card accent must hug the right screen edge in {aspect:?}, got {outer_probe:?}"
+                );
+            } else {
+                // Dragon Slayer (#9E3B2E) spawns west, so its red strip hugs the left edge.
+                let (r, g, b) = outer_probe;
+                assert!(
+                    r > 110 && r > g.saturating_add(40) && b < 90,
+                    "left card accent must hug the left screen edge in {aspect:?}, got {outer_probe:?}"
+                );
+            }
+        }
+
+        // The 24 px gap between the two cards must contain no accent strip.
+        let gap_x0 = (pad + card_w + 4.0) as usize;
+        let gap_x1 = (pad + card_w + gap - 4.0) as usize;
+        for x in gap_x0..gap_x1 {
+            let c = px(x as f32, probe_y);
+            let is_red_accent = c.0 > 110 && c.0 > c.1.saturating_add(40);
+            let is_blue_accent = c.2 > c.0.saturating_add(25);
+            assert!(
+                !(is_red_accent || is_blue_accent),
+                "inner gap at x={x} must stay clear of accent strips in {aspect:?}, got {c:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies HUD cards, the `LEFT VS RIGHT` title, and Ultimate banners follow arena spawn
+/// order rather than `runner_id` alphabetical order, and that the right card mirrors its
+/// weapon icon box to the right with the silhouette facing inward (`\`).
+///
+/// In the default colosseum match `demon_katana` sorts before `dragon_slayer`, yet it spawns
+/// east — so `dragon_slayer` must own the left card, title, and banner.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn hud_cards_follow_spawn_x_order_and_mirror_right_icon() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut cfg = default_colosseum_match(48_243);
+    cfg.rules.ultimates_enabled = true;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    snap.tick = 120;
+    for body in &mut snap.bodies {
+        body.ultimate_enabled = true;
+        body.ultimate_gauge = 100.0;
+        body.ultimate_active_ticks = 0;
+    }
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &cfg.contestants);
+
+    // Spawn order: dragon_slayer (west) → left, demon_katana (east) → right.
+    assert_eq!(
+        hud_contestant_order(&snap, &cfg.contestants),
+        vec!["dragon_slayer".to_owned(), "demon_katana".to_owned()],
+        "HUD order must follow spawn x, not alphabetically sorted runner_id"
+    );
+    assert_eq!(
+        hud_matchup_title(&snap, &cfg.contestants),
+        "DRAGON SLAYER VS DEMON KATANA",
+        "matchup title must mirror spawn order too"
+    );
+
+    for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
+        let render_cfg = RenderConfig::new(aspect);
+        let (width, height) = render_cfg.dimensions();
+        let stride = usize::try_from(width)?;
+        let height_usize = usize::try_from(height)?;
+        let width_f = f32::from(u16::try_from(width)?);
+        let cam = Camera2D::fit_arena(render_cfg, &cfg.arena);
+        let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+        let rgba = renderer
+            .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+            .to_vec();
+
+        let (margin, gap, card_y, card_h) = match aspect {
+            AspectRatio::Vertical9x16 => (
+                SHORTS_HUD_MARGIN_X,
+                SHORTS_HUD_CARD_GAP,
+                274.0_f32,
+                172.0_f32,
+            ),
+            AspectRatio::Widescreen16x9 => (
+                WIDESCREEN_HUD_PAD,
+                WIDESCREEN_HUD_CARD_GAP,
+                8.0_f32,
+                98.0_f32,
+            ),
+        };
+        let card_w = (width_f - margin * 2.0 - gap) / 2.0;
+        let left = hud_card_layout(cam, margin, card_w, card_y, card_h, 0, 2);
+        let right = hud_card_layout(cam, margin + card_w + gap, card_w, card_y, card_h, 1, 2);
+
+        // 1. Mirrored geometry: equal block widths, icon on each card's outer edge.
+        assert!(!left.align_right && right.align_right);
+        assert!(
+            (left.content_w() - right.content_w()).abs() < 0.01,
+            "left/right text blocks must have identical widths in {aspect:?}"
+        );
+        assert!(
+            left.badge_x + left.badge_size < left.content_left,
+            "left card icon must sit outside its text block in {aspect:?}"
+        );
+        assert!(
+            right.content_right < right.badge_x,
+            "right card icon must sit to the right of its text block in {aspect:?}"
+        );
+        assert!(
+            left.accent_x <= left.card_x + 0.01,
+            "left card accent must hug the left edge in {aspect:?}"
+        );
+        assert!(
+            right.accent_x + right.accent_w >= right.card_x + right.card_w - 0.01,
+            "right card accent must hug the right edge in {aspect:?}"
+        );
+
+        // 2. Weapon silhouettes render inside their mirrored icon boxes, and each faces inward.
+        // `#1B1917` ink outline only (excludes the `#242932` icon-box fill).
+        let ink = |r: u8, g: u8, b: u8| -> bool { r < 32 && g < 32 && b < 32 };
+        for (layout, faces_right) in [(&left, true), (&right, false)] {
+            let bx0 = layout.badge_x as usize;
+            let bx1 = (layout.badge_x + layout.badge_size) as usize;
+            let by0 = layout.badge_y as usize;
+            let by1 = (layout.badge_y + layout.badge_size) as usize;
+            let mut total = 0_usize;
+            let mut tip_y = by1;
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    let i = (y * stride + x) * 4;
+                    if ink(rgba[i], rgba[i + 1], rgba[i + 2]) {
+                        total += 1;
+                        tip_y = tip_y.min(y);
+                    }
+                }
+            }
+            assert!(
+                total > 40,
+                "weapon silhouette missing from the {} card icon box in {aspect:?} ({total} ink px)",
+                if layout.align_right { "right" } else { "left" }
+            );
+            // The blade tip is the uppermost ink cluster; its horizontal side reveals the
+            // silhouette facing (`/` on the left card, `\` on the mirrored right card).
+            let mut top = 0_usize;
+            let mut top_sum = 0.0_f32;
+            for y in tip_y..(tip_y + 4).min(by1) {
+                for x in bx0..bx1 {
+                    let i = (y * stride + x) * 4;
+                    if ink(rgba[i], rgba[i + 1], rgba[i + 2]) {
+                        top += 1;
+                        top_sum += x as f32;
+                    }
+                }
+            }
+            assert!(top > 0, "weapon silhouette tip missing in {aspect:?}");
+            let center = layout.badge_x + layout.badge_size * 0.5;
+            let mean = top_sum / top as f32;
+            let bias = layout.badge_size * 0.05;
+            if faces_right {
+                assert!(
+                    mean > center + bias,
+                    "left card icon must face up-right (`/`) in {aspect:?} (mean={mean:.1}, center={center:.1})"
+                );
+            } else {
+                assert!(
+                    mean < center - bias,
+                    "right card icon must face up-left (`\\`) in {aspect:?} (mean={mean:.1}, center={center:.1})"
+                );
+            }
+        }
+
+        // 3. The right card's inner gap (`content → icon`) stays plain card fill: no text,
+        // bars, or silhouette touches it.
+        let gap_bg = {
+            let i = ((card_y + 4.0) as usize * stride + (right.content_right + 4.0) as usize) * 4;
+            (rgba[i], rgba[i + 1], rgba[i + 2])
+        };
+        for y in (card_y + 2.0) as usize..(card_y + card_h - 2.0) as usize {
+            for x in (right.content_right + 4.0) as usize..(right.badge_x - 4.0) as usize {
+                let i = (y * stride + x) * 4;
+                assert!(
+                    (rgba[i], rgba[i + 1], rgba[i + 2]) == gap_bg,
+                    "right card text/bar must not overlap the icon box in {aspect:?} at ({x}, {y})"
+                );
+            }
+        }
+
+        // 4. The 9:16 bottom 22% safe zone stays 100% clean `#16191E`.
+        if aspect == AspectRatio::Vertical9x16 {
+            let bg = (height_usize / 2 * stride + stride - 1) * 4;
+            let (bg_r, bg_g, bg_b) = (rgba[bg], rgba[bg + 1], rgba[bg + 2]);
+            for y in 1498..height_usize {
+                for x in 0..stride {
+                    let i = (y * stride + x) * 4;
+                    assert_eq!(
+                        (rgba[i], rgba[i + 1], rgba[i + 2]),
+                        (bg_r, bg_g, bg_b),
+                        "bottom safe zone leaked at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
 
     Ok(())
 }
