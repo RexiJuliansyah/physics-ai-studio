@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::SimError;
-use crate::schema::{ArenaConfig, MatchConfig, PortKind, PrefabKind, PrefabNode};
+use crate::schema::{
+    ArenaConfig, MAX_ULTIMATE_DURATION_TICKS, MatchConfig, PortKind, PrefabKind, PrefabNode,
+};
 use crate::script::WeaponScriptEngine;
 use crate::units::{MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED};
 
@@ -609,6 +611,31 @@ fn validate_weapon_for_contestant(
                 weapon.body_radius
             ),
         });
+    }
+    if let Some(ult) = &weapon.ultimate {
+        if ult.duration_ticks == 0 || ult.duration_ticks > MAX_ULTIMATE_DURATION_TICKS {
+            return Err(SimError::InvalidContestant {
+                id: contestant_id.to_owned(),
+                reason: format!(
+                    "weapon.ultimate.duration_ticks must be in 1..={MAX_ULTIMATE_DURATION_TICKS} (got {})",
+                    ult.duration_ticks
+                ),
+            });
+        }
+        let check_rate = |val: f32, field: &str| -> Result<(), SimError> {
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(SimError::InvalidContestant {
+                    id: contestant_id.to_owned(),
+                    reason: format!(
+                        "weapon.ultimate.{field} must be finite and in [0.0, 100.0] (got {val})"
+                    ),
+                });
+            }
+            Ok(())
+        };
+        check_rate(ult.gauge_per_parry, "gauge_per_parry")?;
+        check_rate(ult.gauge_per_impact, "gauge_per_impact")?;
+        check_rate(ult.gauge_per_damage_taken, "gauge_per_damage_taken")?;
     }
     Ok(())
 }

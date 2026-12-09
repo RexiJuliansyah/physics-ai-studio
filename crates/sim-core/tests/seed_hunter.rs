@@ -104,6 +104,8 @@ fn scoring_and_classification_invariants_hold() {
         total_parries: 10,
         total_impacts: 12,
         script_warning_count: 0,
+        ultimate_activations: 0,
+        winner_comeback_ultimate: false,
     });
     assert!(clutch_score.is_finite());
     assert!((70.0..=100.0).contains(&clutch_score));
@@ -119,6 +121,8 @@ fn scoring_and_classification_invariants_hold() {
         total_parries: 1,
         total_impacts: 4,
         script_warning_count: 0,
+        ultimate_activations: 0,
+        winner_comeback_ultimate: false,
     });
     assert!(onesided_score.is_finite());
     assert!((0.0..=100.0).contains(&onesided_score));
@@ -134,6 +138,8 @@ fn scoring_and_classification_invariants_hold() {
         total_parries: 4,
         total_impacts: 6,
         script_warning_count: 0,
+        ultimate_activations: 0,
+        winner_comeback_ultimate: false,
     });
     assert!(timeout_score.is_finite());
     assert!((0.0..=25.0).contains(&timeout_score));
@@ -149,6 +155,8 @@ fn scoring_and_classification_invariants_hold() {
         total_parries: 2,
         total_impacts: 0,
         script_warning_count: 0,
+        ultimate_activations: 0,
+        winner_comeback_ultimate: false,
     });
     assert!(zero_impact_score.is_finite());
     assert!((0.0..=20.0).contains(&zero_impact_score));
@@ -163,6 +171,8 @@ fn scoring_and_classification_invariants_hold() {
         total_parries: 10,
         total_impacts: 12,
         script_warning_count: 2,
+        ultimate_activations: 0,
+        winner_comeback_ultimate: false,
     });
     assert!(warned_score.is_finite());
     assert!((0.0..=100.0).contains(&warned_score));
@@ -177,6 +187,8 @@ fn scoring_and_classification_invariants_hold() {
         total_parries: u32::MAX,
         total_impacts: u32::MAX,
         script_warning_count: u32::MAX,
+        ultimate_activations: u32::MAX,
+        winner_comeback_ultimate: true,
     });
     assert!(nan_score.is_finite());
     assert!((0.0..=100.0).contains(&nan_score));

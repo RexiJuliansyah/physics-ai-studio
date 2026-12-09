@@ -1,19 +1,19 @@
 //! Cel-shaded *Ancient Stone Colosseum* scene builder (`sim-core` snapshot -> 2D triangle mesh).
 
 use std::collections::BTreeMap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_4, PI, TAU};
 
 use sim_core::{
     ArenaConfig, BodySnapshot, ContestantConfig, PrefabKind, RenderSnapshot, WeaponArchetype,
 };
 
 use crate::camera::Camera2D;
-use crate::fx::{CalloutKind, FxState, ParticleKind};
+use crate::fx::{CalloutKind, FxState, ParticleKind, format_ultimate_strip_text};
 use crate::mesh::MeshBuilder;
 use crate::palette::{
     ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
     ARENA_IRON_HIGHLIGHT, ARENA_STONE_BASE, ARENA_STONE_LIGHT, ARENA_STONE_SHADOW, BORDER_SUBTLE,
-    ERROR, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, PRIMARY, PRIMARY_HOVER, SUCCESS,
+    ERROR, LinearColor, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, PRIMARY, PRIMARY_HOVER, SUCCESS,
     SURFACE_ELEVATED, SURFACE_PANEL, TERTIARY, parse_hex_or, with_alpha,
 };
 
@@ -65,7 +65,7 @@ pub fn build_scene_mesh(
             continue;
         };
         let is_flashing = fx.hit_flash_by_runner.contains_key(&body.id);
-        draw_runner_and_weapon(mesh, cam, body, cfg, is_flashing);
+        draw_runner_and_weapon(mesh, cam, body, cfg, is_flashing, snapshot.tick);
     }
 
     // 7. Dynamic FX (shock rings, sparks, dust puffs, floating callouts).
@@ -484,19 +484,50 @@ fn shortest_arc_delta(from_rad: f32, to_rad: f32) -> f32 {
     diff
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 fn draw_runner_and_weapon(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     body: &BodySnapshot,
     cfg: &ContestantConfig,
     is_flashing: bool,
+    tick: u64,
 ) {
     let accent = parse_hex_or(&cfg.weapon.color_hex, PRIMARY);
     let body_r = cfg.weapon.body_radius;
     let blade_len = cfg.weapon.weapon_length * body.weapon_scale;
     let blade_half_t = cfg.weapon.weapon_thickness * 0.5;
     let outline_m = 0.09;
+
+    // 0. Flat 2D concentric aura when Ultimate Skill is active:
+    // outer contestant-accent ring -> crisp `#1B1917` ink rim -> inner forged gold (`#F2B84B`) ring.
+    if body.ultimate_active_ticks > 0 {
+        let pulse = ((tick as f32) * 0.25).sin() * 0.05;
+        mesh.push_world_ring(
+            cam,
+            body.position,
+            body_r * 1.34 + pulse,
+            body_r * 1.48 + pulse,
+            32,
+            with_alpha(accent, 0.78),
+        );
+        mesh.push_world_ring(
+            cam,
+            body.position,
+            body_r * 1.25 + pulse * 0.6,
+            body_r * 1.31 + pulse * 0.6,
+            32,
+            with_alpha(ARENA_INK_OUTLINE, 0.62),
+        );
+        mesh.push_world_ring(
+            cam,
+            body.position,
+            body_r * 1.12 + pulse * 0.5,
+            body_r * 1.24 + pulse * 0.5,
+            32,
+            with_alpha(ARENA_IMPACT_SPARK, 0.85),
+        );
+    }
 
     // 1. Archetype-distinct weapon blade silhouette (with clean ChargeParry default fallback).
     match cfg.weapon.archetype {
@@ -618,10 +649,12 @@ fn draw_runner_and_weapon(
 
 #[allow(clippy::too_many_lines)]
 fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
-    // Expanding shock rings.
+    // Expanding shock rings (gold, contestant-accent, or terracotta).
     for ring in &fx.rings {
         let alpha = (f32::from(ring.ttl) / f32::from(ring.max_ttl.max(1))).clamp(0.0, 1.0);
-        let color = if ring.is_gold {
+        let color = if let Some(accent) = ring.accent_color {
+            with_alpha(accent, alpha * 0.85)
+        } else if ring.is_gold {
             with_alpha(ARENA_IMPACT_SPARK, alpha * 0.85)
         } else {
             with_alpha(TERTIARY, alpha * 0.85)
@@ -694,13 +727,13 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
     }
 
     // Floating manga callouts (`PARRY!`, `-18`, `KO!`), clamped cleanly inside the arena band
-    // so they never overlap top HUD cards or enter the 9:16 bottom safe zone (`y >= 1498`).
+    // so they never overlap HUD cards or enter the 9:16 bottom safe zone (`y >= 1498`).
     for callout in &fx.callouts {
         let raw_px = cam.world_to_screen_px(callout.pos);
         let (min_x, max_x, min_y, max_y) = match cam.aspect {
-            crate::AspectRatio::Vertical9x16 => (96.0, cam.width_px - 96.0, 460.0, 1345.0),
+            crate::AspectRatio::Vertical9x16 => (120.0, cam.width_px - 120.0, 488.0, 1320.0),
             crate::AspectRatio::Widescreen16x9 => {
-                (110.0, cam.width_px - 110.0, 108.0, cam.height_px - 88.0)
+                (140.0, cam.width_px - 140.0, 122.0, cam.height_px - 96.0)
             }
         };
         let cx = raw_px[0].clamp(min_x, max_x);
@@ -783,13 +816,20 @@ fn draw_hud_shorts_9x16(
         Some(ARENA_INK_OUTLINE),
     );
 
-    // 2. Side-by-side flat dark-slate contestant HUD cards (y = 286..=436, h = 150).
+    // 2. Side-by-side flat dark-slate contestant HUD cards:
+    // - All OFF: 3 rows (`y = 286..=436`, `h = 150`)
+    // - Any ON (including Boss Mode): symmetric outer height (`y = 274..=446`, `h = 172`),
+    //   with Row 4 `ULT` bar drawn ONLY on contestants whose `ultimate_enabled == true`.
+    let any_ultimate_enabled = snapshot.bodies.iter().any(|b| b.ultimate_enabled);
     let count = snapshot.bodies.len().max(1);
     let margin_x = 36.0_f32;
     let gap = 24.0_f32;
     let card_w = (w - margin_x * 2.0 - gap * ((count.saturating_sub(1)) as f32)) / (count as f32);
-    let card_y = 286.0_f32;
-    let card_h = 150.0_f32;
+    let (card_y, card_h) = if any_ultimate_enabled {
+        (274.0_f32, 172.0_f32)
+    } else {
+        (286.0_f32, 150.0_f32)
+    };
 
     for (idx, body) in snapshot.bodies.iter().enumerate() {
         let cx = margin_x + (idx as f32) * (card_w + gap);
@@ -810,35 +850,41 @@ fn draw_hud_shorts_9x16(
         mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, SURFACE_ELEVATED);
         mesh.push_screen_rect(cam, cx, card_y, 10.0, card_h, accent);
 
-        // Procedural weapon icon badge on left side of card.
+        // Procedural weapon icon badge on left side of card with flat 2D contestant-colored aura.
         let badge_size = 64.0_f32;
         let badge_x = cx + 22.0;
         let badge_y = card_y + (card_h - badge_size) * 0.5;
-        mesh.push_screen_rect(
+        let is_ult_ready_or_active = body.ultimate_enabled
+            && (body.ultimate_active_ticks > 0 || body.ultimate_gauge >= 99.5);
+        draw_weapon_icon_badge_framed(
+            mesh,
             cam,
-            badge_x - 1.0,
-            badge_y - 1.0,
-            badge_size + 2.0,
-            badge_size + 2.0,
-            BORDER_SUBTLE,
+            badge_x,
+            badge_y,
+            badge_size,
+            archetype,
+            accent,
+            is_ult_ready_or_active,
         );
-        mesh.push_screen_rect(cam, badge_x, badge_y, badge_size, badge_size, SURFACE_PANEL);
-        mesh.push_weapon_icon_badge(cam, badge_x, badge_y, badge_size, archetype, accent);
 
-        // Text & HP bar region to the right of the icon badge.
+        // Text & bar region to the right of the icon badge.
         let content_x = badge_x + badge_size + 16.0;
         let content_right = cx + card_w - 18.0;
         let content_w = (content_right - content_x).max(80.0);
         let readout = format_passive_hud_readout(body, cfg, fx);
 
-        // Row 1: Fighter name (left) + right-aligned `DMG <n>` (calmer muted tone for hierarchy).
-        let dmg_font_size = 2.6_f32;
+        // Row 1: Fighter name (left) + right-aligned `DMG <n>` with >= 22px breathing room.
+        let dmg_font_size = 2.5_f32;
         let dmg_w = MeshBuilder::screen_text_width(&readout.dmg_label, dmg_font_size);
         let dmg_x = content_right - dmg_w;
-        let name_max_w = (dmg_x - content_x - 12.0).max(60.0);
-        let name_chars = label.chars().count().max(1) as f32;
-        let name_px = (name_max_w / (name_chars * 6.0)).clamp(2.0, 3.6);
-        let row1_y = card_y + 18.0;
+        let name_max_w = (dmg_x - content_x - 22.0).max(56.0);
+        let unit_name_w = MeshBuilder::screen_text_width(label, 1.0).max(6.0);
+        let name_px = (name_max_w / unit_name_w).clamp(1.7, 3.2);
+        let row1_y = if any_ultimate_enabled {
+            card_y + 16.0
+        } else {
+            card_y + 18.0
+        };
         mesh.push_screen_text(cam, label, content_x, row1_y, name_px, ON_SURFACE, None);
         mesh.push_screen_text(
             cam,
@@ -851,8 +897,11 @@ fn draw_hud_shorts_9x16(
         );
 
         // Row 2: Gold-bordered dark `[PASSIVE]` mini badge + live passive value.
-        let row2_y = card_y + 56.0;
-        let badge_h = 28.0_f32;
+        let (row2_y, badge_h) = if any_ultimate_enabled {
+            (card_y + 50.0, 26.0_f32)
+        } else {
+            (card_y + 56.0, 28.0_f32)
+        };
         let p_label_px = 1.9_f32;
         let p_label_w = MeshBuilder::screen_text_width("PASSIVE", p_label_px);
         let p_pill_w = p_label_w + 16.0;
@@ -889,10 +938,12 @@ fn draw_hud_shorts_9x16(
             None,
         );
 
-        // Row 3: `HP` label + horizontal HP bar (bar `ULT` intentionally omitted in M4.5).
-        let hp_label_px = 2.6_f32;
-        let bar_y = card_y + 104.0;
-        let bar_h = 22.0_f32;
+        // Row 3: `HP` label + horizontal HP bar.
+        let (hp_label_px, bar_y, bar_h, label_col_w) = if any_ultimate_enabled {
+            (2.2_f32, card_y + 90.0, 20.0_f32, 56.0_f32)
+        } else {
+            (2.6_f32, card_y + 104.0, 22.0_f32, 42.0_f32)
+        };
         mesh.push_screen_text(
             cam,
             "HP",
@@ -902,8 +953,8 @@ fn draw_hud_shorts_9x16(
             SUCCESS,
             None,
         );
-        let bar_x = content_x + 42.0;
-        let bar_w = (content_w - 42.0).max(40.0);
+        let bar_x = content_x + label_col_w;
+        let bar_w = (content_w - label_col_w).max(40.0);
         let hp_ratio = if body.max_hp > 0.0 {
             (body.hp / body.max_hp).clamp(0.0, 1.0)
         } else {
@@ -928,6 +979,47 @@ fn draw_hud_shorts_9x16(
             ERROR
         };
         mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
+
+        // Row 4: Conditional `ULT` gauge / active countdown drain bar (hidden completely when OFF),
+        // paired with a clean thin effect strip tucked directly beneath the card outside the arena arc.
+        if body.ultimate_enabled {
+            draw_ultimate_bar_row(
+                mesh,
+                cam,
+                body,
+                accent,
+                content_x,
+                bar_x,
+                card_y + 124.0,
+                bar_w,
+                24.0,
+                2.2,
+                2.0,
+            );
+
+            let strip_text = format_ultimate_strip_text(cfg, body.ultimate_active_ticks > 0);
+            let strip_w = 340.0_f32.min(card_w);
+            let strip_h = 28.0_f32;
+            let strip_y = card_y + card_h + 6.0;
+            let align_right = idx > 0 && idx + 1 == count;
+            let strip_x = if align_right {
+                cx + card_w - strip_w
+            } else {
+                cx
+            };
+            draw_ultimate_effect_strip(
+                mesh,
+                cam,
+                strip_x,
+                strip_y,
+                strip_w,
+                strip_h,
+                &strip_text,
+                accent,
+                is_ult_ready_or_active,
+                align_right,
+            );
+        }
     }
 
     // 3. Compact stats pill directly below the circular arena (`y = 1404..=1476`),
@@ -1000,8 +1092,14 @@ fn draw_hud_widescreen_16x9(
     let w = cam.width_px;
     let h = cam.height_px;
 
-    // Top HUD header strip.
-    let header_h = 96.0_f32;
+    let any_ultimate_enabled = snapshot.bodies.iter().any(|b| b.ultimate_enabled);
+
+    // Top HUD header strip (expanded cleanly when any contestant has ultimates enabled).
+    let (header_h, card_y, card_h) = if any_ultimate_enabled {
+        (114.0_f32, 8.0_f32, 98.0_f32)
+    } else {
+        (96.0_f32, 10.0_f32, 74.0_f32)
+    };
     mesh.push_screen_rect(
         cam,
         0.0,
@@ -1012,13 +1110,11 @@ fn draw_hud_widescreen_16x9(
     );
     mesh.push_screen_rect(cam, 0.0, header_h - 2.0, w, 2.0, BORDER_SUBTLE);
 
-    // Contestant HP cards in top HUD (3-row anatomy matching 9:16: Name + DMG, [PASSIVE] badge, HP bar).
+    // Contestant HUD cards in top header (symmetric height in Boss Mode; Row 4 `ULT` hidden when OFF).
     let count = snapshot.bodies.len().max(1);
     let pad = 28.0_f32;
     let gap = 20.0_f32;
     let card_w = (w - pad * 2.0 - gap * ((count.saturating_sub(1)) as f32)) / (count as f32);
-    let card_y = 10.0_f32;
-    let card_h = 74.0_f32;
 
     for (idx, body) in snapshot.bodies.iter().enumerate() {
         let cx = pad + (idx as f32) * (card_w + gap);
@@ -1033,22 +1129,44 @@ fn draw_hud_widescreen_16x9(
         let badge_size = 52.0_f32;
         let badge_x = cx + 14.0;
         let badge_y = card_y + (card_h - badge_size) * 0.5;
-        mesh.push_weapon_icon_badge(cam, badge_x, badge_y, badge_size, archetype, accent);
+        let is_ult_ready_or_active = body.ultimate_enabled
+            && (body.ultimate_active_ticks > 0 || body.ultimate_gauge >= 99.5);
+        draw_weapon_icon_badge_framed(
+            mesh,
+            cam,
+            badge_x,
+            badge_y,
+            badge_size,
+            archetype,
+            accent,
+            is_ult_ready_or_active,
+        );
 
         let content_x = badge_x + badge_size + 14.0;
         let content_right = cx + card_w - 16.0;
         let readout = format_passive_hud_readout(body, cfg, fx);
 
-        // Row 1: Weapon name (left) + right-aligned `DMG <n>`.
-        let dmg_font_size = 2.2_f32;
+        // Row 1: Weapon name (left) + right-aligned `DMG <n>` with >= 18px breathing room.
+        let dmg_font_size = 2.1_f32;
         let dmg_w = MeshBuilder::screen_text_width(&readout.dmg_label, dmg_font_size);
         let dmg_x = content_right - dmg_w;
-        mesh.push_screen_text(cam, label, content_x, card_y + 6.0, 2.4, ON_SURFACE, None);
+        let name_max_w = (dmg_x - content_x - 18.0).max(56.0);
+        let unit_name_w = MeshBuilder::screen_text_width(label, 1.0).max(6.0);
+        let name_px = (name_max_w / unit_name_w).clamp(1.6, 2.3);
+        mesh.push_screen_text(
+            cam,
+            label,
+            content_x,
+            card_y + 6.0,
+            name_px,
+            ON_SURFACE,
+            None,
+        );
         mesh.push_screen_text(
             cam,
             &readout.dmg_label,
             dmg_x,
-            card_y + 7.0,
+            card_y + 6.0 + ((name_px - dmg_font_size) * 7.0 * 0.5).max(0.0),
             dmg_font_size,
             ON_SURFACE_MUTED,
             None,
@@ -1097,6 +1215,11 @@ fn draw_hud_widescreen_16x9(
         let bar_y = card_y + 54.0;
         let bar_h = 12.0_f32;
         let hp_px = 1.6_f32;
+        let label_col_w = if any_ultimate_enabled {
+            40.0_f32
+        } else {
+            28.0_f32
+        };
         mesh.push_screen_text(
             cam,
             "HP",
@@ -1106,7 +1229,7 @@ fn draw_hud_widescreen_16x9(
             SUCCESS,
             None,
         );
-        let bar_x = content_x + 28.0;
+        let bar_x = content_x + label_col_w;
         let bar_w = (content_right - bar_x).max(20.0);
 
         mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
@@ -1120,6 +1243,47 @@ fn draw_hud_widescreen_16x9(
             ERROR
         };
         mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
+
+        // Row 4: Conditional `ULT` gauge / active countdown drain bar (hidden completely when OFF),
+        // paired with a clean thin effect strip tucked in the outer margin below the header.
+        if body.ultimate_enabled {
+            draw_ultimate_bar_row(
+                mesh,
+                cam,
+                body,
+                accent,
+                content_x,
+                bar_x,
+                card_y + 74.0,
+                bar_w,
+                14.0,
+                1.6,
+                1.5,
+            );
+
+            let strip_text = format_ultimate_strip_text(cfg, body.ultimate_active_ticks > 0);
+            let strip_w = 320.0_f32.min(card_w);
+            let strip_h = 24.0_f32;
+            let strip_y = header_h + 6.0;
+            let align_right = idx > 0 && idx + 1 == count;
+            let strip_x = if align_right {
+                cx + card_w - strip_w
+            } else {
+                cx
+            };
+            draw_ultimate_effect_strip(
+                mesh,
+                cam,
+                strip_x,
+                strip_y,
+                strip_w,
+                strip_h,
+                &strip_text,
+                accent,
+                is_ult_ready_or_active,
+                align_right,
+            );
+        }
     }
 
     // Bottom footer strip (match timer & total clashes).
@@ -1173,6 +1337,248 @@ fn draw_hud_widescreen_16x9(
             ko_px,
             PRIMARY_HOVER,
             Some(ARENA_INK_OUTLINE),
+        );
+    }
+}
+
+/// Draws a weapon icon badge with a flat 2D contestant-colored backing aura and subtle frame.
+/// When `is_ult_highlighted` is true (`ACTIVE` or `READY`), reinforces the frame with `#F2B84B` + accent.
+#[allow(clippy::too_many_arguments)]
+fn draw_weapon_icon_badge_framed(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    badge_x: f32,
+    badge_y: f32,
+    badge_size: f32,
+    archetype: WeaponArchetype,
+    accent: LinearColor,
+    is_ult_highlighted: bool,
+) {
+    if is_ult_highlighted {
+        mesh.push_screen_rect(
+            cam,
+            badge_x - 3.0,
+            badge_y - 3.0,
+            badge_size + 6.0,
+            badge_size + 6.0,
+            ARENA_IMPACT_SPARK,
+        );
+        mesh.push_screen_rect(
+            cam,
+            badge_x - 1.5,
+            badge_y - 1.5,
+            badge_size + 3.0,
+            badge_size + 3.0,
+            accent,
+        );
+    } else {
+        mesh.push_screen_rect(
+            cam,
+            badge_x - 1.5,
+            badge_y - 1.5,
+            badge_size + 3.0,
+            badge_size + 3.0,
+            BORDER_SUBTLE,
+        );
+        mesh.push_screen_rect(
+            cam,
+            badge_x - 0.5,
+            badge_y - 0.5,
+            badge_size + 1.0,
+            badge_size + 1.0,
+            with_alpha(accent, 0.55),
+        );
+    }
+    mesh.push_screen_rect(cam, badge_x, badge_y, badge_size, badge_size, SURFACE_PANEL);
+
+    // Subtle flat 2D contestant-colored backing diamond & inner medallion behind the weapon silhouette.
+    let center = [badge_x + badge_size * 0.5, badge_y + badge_size * 0.5];
+    let diamond_half = badge_size * 0.30;
+    mesh.push_screen_oriented_rect(
+        cam,
+        center,
+        diamond_half,
+        diamond_half,
+        FRAC_PI_4,
+        with_alpha(accent, if is_ult_highlighted { 0.34 } else { 0.22 }),
+    );
+    mesh.push_screen_circle(
+        cam,
+        center,
+        badge_size * 0.27,
+        20,
+        with_alpha(
+            if is_ult_highlighted {
+                ARENA_IMPACT_SPARK
+            } else {
+                accent
+            },
+            if is_ult_highlighted { 0.26 } else { 0.16 },
+        ),
+    );
+    mesh.push_weapon_icon_badge(cam, badge_x, badge_y, badge_size, archetype, accent);
+}
+
+/// Draws a clean flat dark-slate Ultimate effect strip directly beneath a fighter's HUD card
+/// with an outer-edge contestant accent bar and auto-fitted `hud_label` text.
+#[allow(clippy::too_many_arguments)]
+fn draw_ultimate_effect_strip(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ult_label: &str,
+    accent: LinearColor,
+    is_highlighted: bool,
+    accent_on_right: bool,
+) {
+    if is_highlighted {
+        mesh.push_screen_rect(cam, x - 2.5, y - 2.5, w + 5.0, h + 5.0, ARENA_IMPACT_SPARK);
+        mesh.push_screen_rect(cam, x - 1.0, y - 1.0, w + 2.0, h + 2.0, accent);
+    } else {
+        mesh.push_screen_rect(cam, x - 1.5, y - 1.5, w + 3.0, h + 3.0, BORDER_SUBTLE);
+    }
+    mesh.push_screen_rect(cam, x, y, w, h, SURFACE_ELEVATED);
+
+    let accent_bar_w = 6.0_f32;
+    let accent_x = if accent_on_right {
+        x + w - accent_bar_w
+    } else {
+        x
+    };
+    mesh.push_screen_rect(cam, accent_x, y, accent_bar_w, h, accent);
+
+    let text_area_x = if accent_on_right {
+        x + 8.0
+    } else {
+        x + accent_bar_w + 8.0
+    };
+    let text_area_w = (w - accent_bar_w - 16.0).max(40.0);
+    let unit_w = MeshBuilder::screen_text_width(ult_label, 1.0).max(6.0);
+    let max_px = (h * 0.08).clamp(1.5, 2.2);
+    let fitted_px = (text_area_w / unit_w).clamp(0.85, max_px);
+    let center_x = text_area_x + text_area_w * 0.5;
+    let text_y = y + (h - fitted_px * 7.0) * 0.5;
+    let text_color = if is_highlighted {
+        ARENA_IMPACT_SPARK
+    } else {
+        ON_SURFACE
+    };
+    mesh.push_screen_text_centered(
+        cam, ult_label, center_x, text_y, fitted_px, text_color, None,
+    );
+}
+
+/// Draws Row 4 `ULT` gauge / active countdown drain bar strictly within `DESIGN.md` tokens.
+///
+/// - Charging: clean warm Forged Amber (`#D99B4E`) fill bar without cluttered text.
+/// - Full (`>= 99.5`): bright amber (`#F2B84B`) full bar with `"READY"` + `#1B1917` outline.
+/// - Active (`ultimate_active_ticks > 0`): contestant-accent outer border + `#F2B84B` countdown
+///   drain bar (`ultimate_active_ticks / ultimate_duration_ticks`) with `"ACTIVE"` + `#1B1917` outline.
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn draw_ultimate_bar_row(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    body: &BodySnapshot,
+    accent: LinearColor,
+    label_x: f32,
+    bar_x: f32,
+    bar_y: f32,
+    bar_w: f32,
+    bar_h: f32,
+    label_font_size: f32,
+    max_status_font_size: f32,
+) {
+    let is_active = body.ultimate_active_ticks > 0;
+    let is_ready = !is_active && body.ultimate_gauge >= 99.5;
+
+    mesh.push_screen_text(
+        cam,
+        "ULT",
+        label_x,
+        bar_y + (bar_h - label_font_size * 7.0) * 0.5,
+        label_font_size,
+        if is_active || is_ready {
+            ARENA_IMPACT_SPARK
+        } else {
+            PRIMARY
+        },
+        None,
+    );
+
+    if is_active {
+        // Contestant accent outer frame highlighting which fighter owns the active ultimate.
+        mesh.push_screen_rect(
+            cam,
+            bar_x - 3.5,
+            bar_y - 3.5,
+            bar_w + 7.0,
+            bar_h + 7.0,
+            accent,
+        );
+        mesh.push_screen_rect(
+            cam,
+            bar_x - 1.5,
+            bar_y - 1.5,
+            bar_w + 3.0,
+            bar_h + 3.0,
+            ARENA_INK_OUTLINE,
+        );
+    } else {
+        mesh.push_screen_rect(
+            cam,
+            bar_x - 2.0,
+            bar_y - 2.0,
+            bar_w + 4.0,
+            bar_h + 4.0,
+            ARENA_INK_OUTLINE,
+        );
+    }
+    mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
+
+    let fill_ratio = if is_active {
+        if body.ultimate_duration_ticks > 0 {
+            (body.ultimate_active_ticks as f32 / body.ultimate_duration_ticks as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    } else {
+        (body.ultimate_gauge / 100.0).clamp(0.0, 1.0)
+    };
+    let fill_color = if is_active || is_ready {
+        ARENA_IMPACT_SPARK
+    } else {
+        PRIMARY
+    };
+    mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * fill_ratio, bar_h, fill_color);
+
+    let status_text = if is_active {
+        Some("ACTIVE")
+    } else if is_ready {
+        Some("READY")
+    } else {
+        None
+    };
+
+    if let Some(bar_text) = status_text {
+        let max_text_w = (bar_w - 12.0).max(24.0);
+        let unit_w = MeshBuilder::screen_text_width(bar_text, 1.0).max(6.0);
+        let fitted_px = (max_text_w / unit_w).clamp(1.0, max_status_font_size);
+        let center_x = bar_x + bar_w * 0.5;
+        let text_y = bar_y + (bar_h - fitted_px * 7.0) * 0.5;
+        let outline_pad = (fitted_px * 0.65).clamp(1.2, 1.9);
+        mesh.push_screen_text_centered_with_pad(
+            cam,
+            bar_text,
+            center_x,
+            text_y,
+            fitted_px,
+            ARENA_IMPACT_DUST,
+            ARENA_INK_OUTLINE,
+            outline_pad,
         );
     }
 }

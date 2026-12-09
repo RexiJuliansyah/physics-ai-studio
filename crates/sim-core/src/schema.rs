@@ -8,6 +8,21 @@ use crate::units::{DEFAULT_ARENA_HEIGHT_METERS, DEFAULT_ARENA_WIDTH_METERS};
 /// Current JSON schema version for arena, weapon, and match configs.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Default active Ultimate Skill duration in fixed 60 Hz ticks (`3.0` seconds).
+pub const DEFAULT_ULTIMATE_DURATION_TICKS: u32 = 180;
+
+/// Maximum permitted Ultimate Skill duration in fixed 60 Hz ticks (`60.0` seconds).
+pub const MAX_ULTIMATE_DURATION_TICKS: u32 = 3_600;
+
+/// Default Ultimate Gauge charge awarded per parry (`0.0..=100.0`).
+pub const DEFAULT_GAUGE_PER_PARRY: f32 = 18.0;
+
+/// Default Ultimate Gauge charge awarded per weapon-vs-body impact dealt (`0.0..=100.0`).
+pub const DEFAULT_GAUGE_PER_IMPACT: f32 = 22.0;
+
+/// Default Ultimate Gauge charge awarded per `1.0` HP of damage taken (`0.0..=100.0`).
+pub const DEFAULT_GAUGE_PER_DAMAGE_TAKEN: f32 = 1.1;
+
 /// Visual theme preset for an arena (strictly grounded non-neon Colosseum aesthetics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -122,6 +137,80 @@ pub enum WeaponArchetype {
     RapidSlash,
 }
 
+/// Global rule toggles controlling optional match mechanics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MatchRules {
+    /// Global toggle enabling weapon Ultimate Skills (defaults to `false`).
+    #[serde(default)]
+    pub ultimates_enabled: bool,
+}
+
+/// Concise display metadata for a weapon's permanent Passive Skill (for Shorts/Tournament HUD).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PassiveSkillSpec {
+    /// Human-readable passive skill name (e.g., `"Blood Frenzy"`).
+    pub name: String,
+    /// Optional short uppercase HUD tag (e.g., `"SPIN"`, `"CRUSH"`).
+    #[serde(default)]
+    pub hud_tag: Option<String>,
+}
+
+/// Deterministic configuration and gauge charge rates for a weapon's toggleable Ultimate Skill.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UltimateSkillSpec {
+    /// Human-readable ultimate skill name (e.g., `"Phantom Flurry"`, `"Colossus Cleave"`).
+    #[serde(default = "default_ultimate_name")]
+    pub name: String,
+    /// Optional short uppercase HUD label (e.g., `"FLURRY"`, `"CLEAVE"`).
+    #[serde(default)]
+    pub hud_label: Option<String>,
+    /// Active ultimate duration in fixed 60 Hz ticks (`1..=3600`, default `180`).
+    #[serde(default = "default_ultimate_duration_ticks")]
+    pub duration_ticks: u32,
+    /// Ultimate gauge gained per parry (`0.0..=100.0`, default `18.0`).
+    #[serde(default = "default_gauge_per_parry")]
+    pub gauge_per_parry: f32,
+    /// Ultimate gauge gained per weapon-vs-body impact dealt (`0.0..=100.0`, default `22.0`).
+    #[serde(default = "default_gauge_per_impact")]
+    pub gauge_per_impact: f32,
+    /// Ultimate gauge gained per `1.0` HP of damage taken (`0.0..=100.0`, default `1.1`).
+    #[serde(default = "default_gauge_per_damage_taken")]
+    pub gauge_per_damage_taken: f32,
+}
+
+impl Default for UltimateSkillSpec {
+    fn default() -> Self {
+        Self {
+            name: default_ultimate_name(),
+            hud_label: None,
+            duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+            gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+            gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+            gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+        }
+    }
+}
+
+fn default_ultimate_name() -> String {
+    "Overdrive".to_owned()
+}
+
+const fn default_ultimate_duration_ticks() -> u32 {
+    DEFAULT_ULTIMATE_DURATION_TICKS
+}
+
+const fn default_gauge_per_parry() -> f32 {
+    DEFAULT_GAUGE_PER_PARRY
+}
+
+const fn default_gauge_per_impact() -> f32 {
+    DEFAULT_GAUGE_PER_IMPACT
+}
+
+const fn default_gauge_per_damage_taken() -> f32 {
+    DEFAULT_GAUGE_PER_DAMAGE_TAKEN
+}
+
 /// Weapon and runner body physical parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WeaponConfig {
@@ -158,6 +247,12 @@ pub struct WeaponConfig {
     /// Optional inline Rhai weapon script source injected in memory (`sim-core` never reads disk).
     #[serde(default)]
     pub script_source: Option<String>,
+    /// Optional display metadata for the weapon's permanent Passive Skill.
+    #[serde(default)]
+    pub passive: Option<PassiveSkillSpec>,
+    /// Optional configuration for the weapon's toggleable Ultimate Skill.
+    #[serde(default)]
+    pub ultimate: Option<UltimateSkillSpec>,
 }
 
 /// Contestant assignment binding a weapon preset to a validated `StoneSpawnPit` node.
@@ -169,6 +264,20 @@ pub struct ContestantConfig {
     pub spawn_node_id: String,
     /// Equipped weapon and body configuration.
     pub weapon: WeaponConfig,
+    /// Optional per-contestant Ultimate toggle overriding `MatchRules.ultimates_enabled` (Boss Mode).
+    #[serde(default)]
+    pub ultimate_override: Option<bool>,
+}
+
+impl ContestantConfig {
+    /// Resolves whether Ultimate Skills are enabled for this contestant under `rules`.
+    #[must_use]
+    pub const fn effective_ultimate_enabled(&self, rules: &MatchRules) -> bool {
+        match self.ultimate_override {
+            Some(enabled) => enabled,
+            None => rules.ultimates_enabled,
+        }
+    }
 }
 
 /// Complete deterministic match blueprint.
@@ -184,6 +293,9 @@ pub struct MatchConfig {
     pub arena: ArenaConfig,
     /// Contestants participating in the match.
     pub contestants: Vec<ContestantConfig>,
+    /// Optional global rule toggles (defaults to `ultimates_enabled = false`).
+    #[serde(default)]
+    pub rules: MatchRules,
 }
 
 /// Generates the JSON Schema for [`ArenaConfig`].
@@ -213,6 +325,7 @@ pub fn default_colosseum_match(seed: u64) -> MatchConfig {
         max_duration_secs: 90.0,
         arena: default_colosseum_arena(),
         contestants: default_colosseum_contestants(),
+        rules: MatchRules::default(),
     }
 }
 
@@ -310,7 +423,20 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
                 color_hex: "#9E3B2E".to_owned(),
                 script_path: None,
                 script_source: Some(DRAGON_GREATSWORD_SCRIPT.to_owned()),
+                passive: Some(PassiveSkillSpec {
+                    name: "Crushing Momentum".to_owned(),
+                    hud_tag: Some("DMG".to_owned()),
+                }),
+                ultimate: Some(UltimateSkillSpec {
+                    name: "Colossus Cleave".to_owned(),
+                    hud_label: Some("GIANT +8 DMG".to_owned()),
+                    duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                    gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                    gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                    gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+                }),
             },
+            ultimate_override: None,
         },
         ContestantConfig {
             id: "demon_katana".to_owned(),
@@ -332,7 +458,20 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
                 color_hex: "#3D4F63".to_owned(),
                 script_path: None,
                 script_source: Some(DEMON_KATANA_SCRIPT.to_owned()),
+                passive: Some(PassiveSkillSpec {
+                    name: "Blood Frenzy".to_owned(),
+                    hud_tag: Some("SPIN".to_owned()),
+                }),
+                ultimate: Some(UltimateSkillSpec {
+                    name: "Phantom Flurry".to_owned(),
+                    hud_label: Some("DASH + TURBO SPIN".to_owned()),
+                    duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
+                    gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
+                    gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
+                    gauge_per_damage_taken: DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+                }),
             },
+            ultimate_override: None,
         },
     ]
 }
@@ -349,6 +488,17 @@ fn on_weapon_impact(ctx) {
 fn on_parry(ctx) {
     ctx.add_hitstop(1);
 }
+
+fn on_ultimate(ctx) {
+    ctx.add_weapon_scale(0.35);
+    ctx.add_damage(8.0);
+    ctx.add_hitstop(3);
+}
+
+fn on_ultimate_end(ctx) {
+    ctx.add_weapon_scale(-0.35);
+    ctx.add_damage(-8.0);
+}
 ";
 
 /// Starter Rhai script for the Demon Katana (`RapidSlash` archetype).
@@ -362,5 +512,15 @@ fn on_weapon_impact(ctx) {
 
 fn on_parry(ctx) {
     ctx.add_spin_speed(0.5);
+}
+
+fn on_ultimate(ctx) {
+    ctx.add_spin_speed(7.5);
+    ctx.add_move_impulse(16.0);
+    ctx.add_hitstop(2);
+}
+
+fn on_ultimate_end(ctx) {
+    ctx.add_spin_speed(-7.5);
 }
 ";

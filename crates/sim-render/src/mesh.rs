@@ -857,14 +857,78 @@ impl MeshBuilder {
         color: LinearColor,
         outline: Option<LinearColor>,
     ) {
-        let char_count = text.chars().count();
-        if char_count == 0 {
+        let total_w = Self::screen_text_width(text, pixel_size);
+        if total_w <= 0.0 {
             return;
         }
-        let step_x = pixel_size * 6.0;
-        let total_w = (char_count as f32) * step_x - pixel_size;
         let start_x = center_x_px - total_w * 0.5;
         self.push_screen_text(cam, text, start_x, top_y_px, pixel_size, color, outline);
+    }
+
+    /// Draws centered text with an explicit single-layer outline padding in pixels (ideal for small HUD bars).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_screen_text_centered_with_pad(
+        &mut self,
+        cam: Camera2D,
+        text: &str,
+        center_x_px: f32,
+        top_y_px: f32,
+        pixel_size: f32,
+        color: LinearColor,
+        outline: LinearColor,
+        outline_pad_px: f32,
+    ) {
+        let total_w = Self::screen_text_width(text, pixel_size);
+        if total_w <= 0.0 {
+            return;
+        }
+        let start_x = center_x_px - total_w * 0.5;
+        self.push_screen_text_layer(
+            cam,
+            text,
+            start_x,
+            top_y_px,
+            pixel_size,
+            outline,
+            outline_pad_px,
+        );
+        self.push_screen_text_layer(cam, text, start_x, top_y_px, pixel_size, color, 0.0);
+    }
+
+    /// Draws centered comic text with a double layered outline:
+    /// outer contestant accent rim -> thick inner `#1B1917` ink outline -> crisp foreground fill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_screen_text_centered_layered(
+        &mut self,
+        cam: Camera2D,
+        text: &str,
+        center_x_px: f32,
+        top_y_px: f32,
+        pixel_size: f32,
+        fill_color: LinearColor,
+        inner_outline: LinearColor,
+        outer_rim: LinearColor,
+    ) {
+        let total_w = Self::screen_text_width(text, pixel_size);
+        if total_w <= 0.0 {
+            return;
+        }
+        let start_x = center_x_px - total_w * 0.5;
+        let inner_pad = (pixel_size * 0.45).max(2.0);
+        let outer_pad = inner_pad + (pixel_size * 0.35).max(1.8);
+        self.push_screen_text_layer(
+            cam, text, start_x, top_y_px, pixel_size, outer_rim, outer_pad,
+        );
+        self.push_screen_text_layer(
+            cam,
+            text,
+            start_x,
+            top_y_px,
+            pixel_size,
+            inner_outline,
+            inner_pad,
+        );
+        self.push_screen_text_layer(cam, text, start_x, top_y_px, pixel_size, fill_color, 0.0);
     }
 
     /// Draws crisp 5x7 geometric pixel-block text starting at `(start_x_px, top_y_px)`.
@@ -879,35 +943,43 @@ impl MeshBuilder {
         color: LinearColor,
         outline: Option<LinearColor>,
     ) {
+        if let Some(outline_color) = outline {
+            let pad = (pixel_size * 0.45).max(2.0);
+            self.push_screen_text_layer(
+                cam,
+                text,
+                start_x_px,
+                top_y_px,
+                pixel_size,
+                outline_color,
+                pad,
+            );
+        }
+        self.push_screen_text_layer(cam, text, start_x_px, top_y_px, pixel_size, color, 0.0);
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+    fn push_screen_text_layer(
+        &mut self,
+        cam: Camera2D,
+        text: &str,
+        start_x_px: f32,
+        top_y_px: f32,
+        pixel_size: f32,
+        color: LinearColor,
+        pad_px: f32,
+    ) {
         let step_x = pixel_size * 6.0;
+        let rect_size = pixel_size + pad_px * 2.0;
         for (i, ch) in text.chars().enumerate() {
             let glyph = glyph_5x7(ch.to_ascii_uppercase());
             let gx = start_x_px + (i as f32) * step_x;
-            if let Some(outline_color) = outline {
-                let pad = (pixel_size * 0.45).max(2.0);
-                for (row_idx, row_bits) in glyph.iter().enumerate() {
-                    for col_idx in 0..5_u8 {
-                        if (row_bits >> (4 - col_idx)) & 1 == 1 {
-                            let px = gx + f32::from(col_idx) * pixel_size;
-                            let py = top_y_px + (row_idx as f32) * pixel_size;
-                            self.push_screen_rect(
-                                cam,
-                                px - pad,
-                                py - pad,
-                                pixel_size + pad * 2.0,
-                                pixel_size + pad * 2.0,
-                                outline_color,
-                            );
-                        }
-                    }
-                }
-            }
             for (row_idx, row_bits) in glyph.iter().enumerate() {
                 for col_idx in 0..5_u8 {
                     if (row_bits >> (4 - col_idx)) & 1 == 1 {
-                        let px = gx + f32::from(col_idx) * pixel_size;
-                        let py = top_y_px + (row_idx as f32) * pixel_size;
-                        self.push_screen_rect(cam, px, py, pixel_size, pixel_size, color);
+                        let px = gx + f32::from(col_idx) * pixel_size - pad_px;
+                        let py = top_y_px + (row_idx as f32) * pixel_size - pad_px;
+                        self.push_screen_rect(cam, px, py, rect_size, rect_size, color);
                     }
                 }
             }

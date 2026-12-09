@@ -52,6 +52,9 @@ pub const MAX_WEAPON_SCALE: f32 = 2.5;
 /// Maximum bonus knockback impulse a script may request per hook.
 pub const MAX_SCRIPT_KNOCKBACK: f32 = 40.0;
 
+/// Maximum self-movement dash impulse a script may request per hook.
+pub const MAX_SCRIPT_SELF_IMPULSE: f32 = 35.0;
+
 /// Maximum self-damage a script may inflict per hook.
 pub const MAX_SCRIPT_SELF_DAMAGE: f32 = 50.0;
 
@@ -72,6 +75,10 @@ pub enum ScriptHook {
     OnWallBounce,
     /// Called once per simulation tick for active runners.
     OnTick,
+    /// Called once when this runner's Ultimate Skill activates at `100.0` gauge.
+    OnUltimate,
+    /// Called once when this runner's Ultimate Skill expires (or on elimination while active).
+    OnUltimateEnd,
 }
 
 impl ScriptHook {
@@ -83,6 +90,8 @@ impl ScriptHook {
             Self::OnParry => "on_parry",
             Self::OnWallBounce => "on_wall_bounce",
             Self::OnTick => "on_tick",
+            Self::OnUltimate => "on_ultimate",
+            Self::OnUltimateEnd => "on_ultimate_end",
         }
     }
 }
@@ -104,6 +113,10 @@ pub struct ScriptStateSnapshot {
     pub spin_speed: f32,
     /// Runner current stack counter.
     pub stacks: u32,
+    /// Runner current Ultimate Gauge in `0.0..=100.0`.
+    pub ultimate_gauge: f32,
+    /// Runner remaining active Ultimate Skill ticks (`0` when inactive).
+    pub ultimate_active_ticks: u32,
     /// World X coordinate of the triggering contact (or runner position for `on_tick`).
     pub hit_x: f32,
     /// World Y coordinate of the triggering contact (or runner position for `on_tick`).
@@ -123,6 +136,7 @@ enum BufferedAction {
     AddStacks(i64),
     SelfDamage(f64),
     ApplyKnockback(f64),
+    AddMoveImpulse(f64),
     AddHitstop(i64),
 }
 
@@ -159,6 +173,8 @@ pub struct SanitizedScriptActions {
     pub self_damage: f32,
     /// Non-negative bonus knockback impulse magnitude.
     pub bonus_knockback: f32,
+    /// Non-negative self-movement dash impulse magnitude directed toward nearest living opponent.
+    pub self_impulse: f32,
     /// Additional hit-stop ticks requested.
     pub hitstop_ticks: u32,
     /// Non-fatal sanitization warnings (e.g., rejected `NaN` or `Inf` values).
@@ -282,6 +298,14 @@ fn apply_buffered_action(out: &mut SanitizedScriptActions, action: BufferedActio
                     .push(format!("rejected non-finite apply_knockback({val})"));
             }
         }
+        BufferedAction::AddMoveImpulse(val) => {
+            if let Some(clean) = sanitize_f64_to_f32(val, 0.0, MAX_SCRIPT_SELF_IMPULSE) {
+                out.self_impulse = (out.self_impulse + clean).clamp(0.0, MAX_SCRIPT_SELF_IMPULSE);
+            } else {
+                out.warnings
+                    .push(format!("rejected non-finite add_move_impulse({val})"));
+            }
+        }
         BufferedAction::AddHitstop(ticks) => {
             let clamped =
                 u32::try_from(ticks.clamp(0, i64::from(MAX_SCRIPT_HITSTOP_TICKS))).unwrap_or(0);
@@ -304,10 +328,12 @@ fn sanitize_f64_to_f32(val: f64, min: f32, max: f32) -> Option<f32> {
     sanitize_finite(clamped_f64 as f32, min, max)
 }
 
-const HOOK_BIT_IMPACT: u8 = 0b0001;
-const HOOK_BIT_PARRY: u8 = 0b0010;
-const HOOK_BIT_WALL: u8 = 0b0100;
-const HOOK_BIT_TICK: u8 = 0b1000;
+const HOOK_BIT_IMPACT: u8 = 0b0000_0001;
+const HOOK_BIT_PARRY: u8 = 0b0000_0010;
+const HOOK_BIT_WALL: u8 = 0b0000_0100;
+const HOOK_BIT_TICK: u8 = 0b0000_1000;
+const HOOK_BIT_ULTIMATE: u8 = 0b0001_0000;
+const HOOK_BIT_ULTIMATE_END: u8 = 0b0010_0000;
 
 /// Precompiled Rhai weapon script `AST` with fast hook presence flags.
 #[derive(Debug, Clone)]
@@ -325,6 +351,8 @@ impl CompiledWeaponScript {
             ScriptHook::OnParry => HOOK_BIT_PARRY,
             ScriptHook::OnWallBounce => HOOK_BIT_WALL,
             ScriptHook::OnTick => HOOK_BIT_TICK,
+            ScriptHook::OnUltimate => HOOK_BIT_ULTIMATE,
+            ScriptHook::OnUltimateEnd => HOOK_BIT_ULTIMATE_END,
         };
         (self.hook_mask & bit) != 0
     }
@@ -391,6 +419,8 @@ impl WeaponScriptEngine {
                 ("on_parry", 1) => hook_mask |= HOOK_BIT_PARRY,
                 ("on_wall_bounce", 1) => hook_mask |= HOOK_BIT_WALL,
                 ("on_tick", 1) => hook_mask |= HOOK_BIT_TICK,
+                ("on_ultimate", 1) => hook_mask |= HOOK_BIT_ULTIMATE,
+                ("on_ultimate_end", 1) => hook_mask |= HOOK_BIT_ULTIMATE_END,
                 _ => {}
             }
         }
@@ -449,6 +479,15 @@ fn register_script_context(engine: &mut Engine) {
     engine.register_fn("stacks", |ctx: &mut ScriptContext| {
         i64::from(ctx.state.stacks)
     });
+    engine.register_fn("ultimate_gauge", |ctx: &mut ScriptContext| {
+        f64::from(ctx.state.ultimate_gauge)
+    });
+    engine.register_fn("ultimate_active_ticks", |ctx: &mut ScriptContext| {
+        i64::from(ctx.state.ultimate_active_ticks)
+    });
+    engine.register_fn("is_ultimate_active", |ctx: &mut ScriptContext| {
+        ctx.state.ultimate_active_ticks > 0
+    });
     engine.register_fn("hit_x", |ctx: &mut ScriptContext| {
         f64::from(ctx.state.hit_x)
     });
@@ -502,6 +541,14 @@ fn register_script_context(engine: &mut Engine) {
     engine.register_fn("apply_knockback", |ctx: &mut ScriptContext, force: i64| {
         #[allow(clippy::cast_precision_loss)]
         ctx.record(BufferedAction::ApplyKnockback(force as f64));
+    });
+
+    engine.register_fn("add_move_impulse", |ctx: &mut ScriptContext, force: f64| {
+        ctx.record(BufferedAction::AddMoveImpulse(force));
+    });
+    engine.register_fn("add_move_impulse", |ctx: &mut ScriptContext, force: i64| {
+        #[allow(clippy::cast_precision_loss)]
+        ctx.record(BufferedAction::AddMoveImpulse(force as f64));
     });
 
     engine.register_fn("add_hitstop", |ctx: &mut ScriptContext, ticks: i64| {

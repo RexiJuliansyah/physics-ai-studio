@@ -1,6 +1,6 @@
 //! Headless parallel Seed Hunter with pre-compiled arena/Rhai batching and deterministic scoring.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,6 +12,7 @@ use crate::error::SimError;
 use crate::prefab::{CompiledArena, validate_match_config};
 use crate::schema::MatchConfig;
 use crate::script::{CompiledWeaponScript, WeaponScriptEngine};
+use crate::snapshot::SimEvent;
 use crate::units::{FIXED_DT, sanitize_finite};
 use crate::world::SimulationWorld;
 
@@ -184,6 +185,9 @@ pub struct SeedReport {
     pub total_impacts: u32,
     /// Total runner-vs-hazard contact events during the match.
     pub total_hazard_hits: u32,
+    /// Total Ultimate Skill activations recorded during the match (`0` when ultimates are OFF).
+    #[serde(default)]
+    pub ultimate_activations: u32,
     /// Total non-fatal Rhai script warnings or faults recorded during the match.
     pub script_warning_count: u32,
     /// Deterministic Clutch Drama Score in `0.0..=100.0`.
@@ -235,6 +239,10 @@ pub struct ScoreInput {
     pub total_impacts: u32,
     /// Total Rhai script warnings/faults recorded.
     pub script_warning_count: u32,
+    /// Total Ultimate Skill activations recorded during the match.
+    pub ultimate_activations: u32,
+    /// Whether the match winner activated an Ultimate Skill while at low HP (`<= 45%`).
+    pub winner_comeback_ultimate: bool,
 }
 
 /// Computes a finite `clutch_score` in `0.0..=100.0` and deterministic [`SeedClassification`].
@@ -277,10 +285,21 @@ pub fn score_and_classify(input: &ScoreInput) -> (f32, SeedClassification) {
         (25.0 - 20.0 * tail_frac, 0.0)
     };
 
-    // 4. Stale and script warning penalties.
+    // 4. Bounded comeback ultimate bonus (0..=8 pts; 0 when ultimates are OFF).
+    let ultimate_bonus = if !input.has_winner || input.total_impacts == 0 {
+        0.0
+    } else if input.winner_comeback_ultimate {
+        8.0
+    } else if input.ultimate_activations > 0 {
+        2.0
+    } else {
+        0.0
+    };
+
+    // 5. Stale and script warning penalties.
     let warnings_f = f32::from(u16::try_from(input.script_warning_count.min(4)).unwrap_or(4));
     let warning_penalty = 15.0 * warnings_f;
-    let mut raw_score = close_score + parry_score + impact_score + pacing_score
+    let mut raw_score = close_score + parry_score + impact_score + pacing_score + ultimate_bonus
         - instant_ko_penalty
         - warning_penalty;
 
@@ -371,17 +390,30 @@ fn evaluate_seed(
     let mut world = SimulationWorld::from_compiled(compiled, seed)?;
     let mut last_snapshot = world.snapshot();
     let mut script_warning_count: u32 = 0;
+    let mut low_hp_ultimate_runners: BTreeSet<String> = BTreeSet::new();
 
     for _ in 0..max_ticks {
         last_snapshot = world.step_tick();
         let tick_warnings = u32::try_from(last_snapshot.script_warnings.len()).unwrap_or(u32::MAX);
         script_warning_count = script_warning_count.saturating_add(tick_warnings);
+        for event in &last_snapshot.events {
+            if let SimEvent::UltimateActivated { runner_id, .. } = event
+                && let Some(body) = last_snapshot.bodies.iter().find(|b| &b.id == runner_id)
+                && body.max_hp > 0.0
+                && (body.hp / body.max_hp) <= 0.45
+            {
+                low_hp_ultimate_runners.insert(runner_id.clone());
+            }
+        }
         if last_snapshot.stats.is_finished {
             break;
         }
     }
 
     let winner_id = last_snapshot.stats.winner_id.clone();
+    let winner_comeback_ultimate = winner_id
+        .as_ref()
+        .is_some_and(|winner| low_hp_ultimate_runners.contains(winner));
     let winner_hp_ratio = match &winner_id {
         Some(winner) => last_snapshot
             .bodies
@@ -411,6 +443,8 @@ fn evaluate_seed(
         total_parries: last_snapshot.stats.total_parries,
         total_impacts: last_snapshot.stats.total_impacts,
         script_warning_count,
+        ultimate_activations: last_snapshot.stats.total_ultimate_activations,
+        winner_comeback_ultimate,
     });
 
     Ok(SeedReport {
@@ -422,6 +456,7 @@ fn evaluate_seed(
         total_parries: last_snapshot.stats.total_parries,
         total_impacts: last_snapshot.stats.total_impacts,
         total_hazard_hits: last_snapshot.stats.total_hazard_hits,
+        ultimate_activations: last_snapshot.stats.total_ultimate_activations,
         script_warning_count,
         clutch_score,
         classification,

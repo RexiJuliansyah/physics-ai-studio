@@ -26,17 +26,19 @@ pub use prefab::{
     validate_match_config,
 };
 pub use schema::{
-    ArenaConfig, ArenaTheme, ContestantConfig, DEMON_KATANA_SCRIPT, DRAGON_GREATSWORD_SCRIPT,
-    MatchConfig, PortConnection, PortKind, PrefabKind, PrefabNode, SCHEMA_VERSION, WeaponArchetype,
-    WeaponConfig, arena_config_schema, default_colosseum_match, match_config_schema,
-    weapon_config_schema,
+    ArenaConfig, ArenaTheme, ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
+    DEFAULT_GAUGE_PER_IMPACT, DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS,
+    DEMON_KATANA_SCRIPT, DRAGON_GREATSWORD_SCRIPT, MAX_ULTIMATE_DURATION_TICKS, MatchConfig,
+    MatchRules, PassiveSkillSpec, PortConnection, PortKind, PrefabKind, PrefabNode, SCHEMA_VERSION,
+    UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_config_schema, default_colosseum_match,
+    match_config_schema, weapon_config_schema,
 };
 pub use script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS, MAX_SCRIPT_KNOCKBACK,
-    MAX_SCRIPT_SELF_DAMAGE, MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE, MIN_WEAPON_SCALE,
-    SCRIPT_MAX_ARRAY_SIZE, SCRIPT_MAX_CALL_LEVELS, SCRIPT_MAX_EXPR_DEPTH, SCRIPT_MAX_FN_EXPR_DEPTH,
-    SCRIPT_MAX_MAP_SIZE, SCRIPT_MAX_OPERATIONS, SCRIPT_MAX_STRING_SIZE, SanitizedScriptActions,
-    ScriptHook, ScriptRunOutcome, ScriptStateSnapshot, WeaponScriptEngine,
+    MAX_SCRIPT_SELF_DAMAGE, MAX_SCRIPT_SELF_IMPULSE, MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE,
+    MIN_WEAPON_SCALE, SCRIPT_MAX_ARRAY_SIZE, SCRIPT_MAX_CALL_LEVELS, SCRIPT_MAX_EXPR_DEPTH,
+    SCRIPT_MAX_FN_EXPR_DEPTH, SCRIPT_MAX_MAP_SIZE, SCRIPT_MAX_OPERATIONS, SCRIPT_MAX_STRING_SIZE,
+    SanitizedScriptActions, ScriptHook, ScriptRunOutcome, ScriptStateSnapshot, WeaponScriptEngine,
 };
 pub use snapshot::{
     BodySnapshot, MatchStats, PrefabSnapshot, RenderSnapshot, ScriptDiagnostic, SimEvent,

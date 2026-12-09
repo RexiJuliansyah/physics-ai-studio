@@ -189,7 +189,7 @@ pub fn export_match_to_mp4(
 
     for _frame_idx in 0..total_frames {
         let snapshot = world.step_tick();
-        fx.update(&snapshot);
+        fx.update_with_contestants(&snapshot, &config.contestants);
         match renderer.render_frame(&config.arena, &config.contestants, &snapshot, &fx) {
             Ok(rgba) => {
                 if let Err(err) = stdin.write_all(rgba) {

@@ -406,3 +406,100 @@ fn cli_render_rejects_invalid_bgm_path_and_volume() -> Result<(), Box<dyn std::e
 
     Ok(())
 }
+
+#[test]
+fn cli_render_with_ultimates_on_exports_valid_60fps_mp4_verified_by_ffprobe()
+-> Result<(), Box<dyn std::error::Error>> {
+    let match_path = workspace_root().join("assets/arenas/colosseum_mvp.json");
+    let out_dir = std::env::temp_dir().join(format!("sim_cli_render_ult_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    let out_mp4 = out_dir.join("shorts_ult_on.mp4");
+
+    let match_str = match_path.to_str().ok_or("non-utf8 match path")?;
+    let out_str = out_mp4.to_str().ok_or("non-utf8 out path")?;
+
+    let render_output = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--match",
+            match_str,
+            "--seed",
+            "48243",
+            "--aspect",
+            "9:16",
+            "--max-ticks",
+            "60",
+            "--ultimates",
+            "on",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        render_output.status.success(),
+        "sim-cli render --ultimates on failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&render_output.stdout),
+        String::from_utf8_lossy(&render_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&render_output.stdout);
+    assert!(
+        stdout.contains("ultimates=on"),
+        "expected render output to report ultimates=on, got: {stdout}"
+    );
+    assert!(out_mp4.exists(), "rendered MP4 must exist");
+
+    let probe_output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        probe_output.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe_output.stderr)
+    );
+
+    let probe_json: Value = serde_json::from_slice(&probe_output.stdout)?;
+    let streams = probe_json
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or("missing streams array in ffprobe output")?;
+    let video = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
+        .ok_or("missing video stream")?;
+    assert_eq!(
+        video.get("codec_name").and_then(Value::as_str),
+        Some("h264")
+    );
+    assert_eq!(
+        video.get("pix_fmt").and_then(Value::as_str),
+        Some("yuv420p")
+    );
+    assert_eq!(
+        video.get("r_frame_rate").and_then(Value::as_str),
+        Some("60/1")
+    );
+    assert_eq!(video.get("width").and_then(Value::as_u64), Some(1080));
+    assert_eq!(video.get("height").and_then(Value::as_u64), Some(1920));
+
+    let audio = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"))
+        .ok_or("missing audio stream")?;
+    assert_eq!(audio.get("codec_name").and_then(Value::as_str), Some("aac"));
+    assert_eq!(
+        audio.get("sample_rate").and_then(Value::as_str),
+        Some("48000")
+    );
+    assert_eq!(audio.get("channels").and_then(Value::as_u64), Some(2));
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

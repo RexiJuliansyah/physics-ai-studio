@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use sim_core::{
     FIXED_DT, HuntConfig, MatchConfig, arena_config_schema, hunt_seeds, match_config_schema,
     validate_match_config, weapon_config_schema,
@@ -14,6 +14,21 @@ use sim_render::{
     AspectRatio, DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, ExportOptions, RenderConfig,
     export_match_to_mp4,
 };
+
+/// Binary CLI toggle value (`on` or `off`) for overriding boolean match rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ToggleArg {
+    /// Enable the feature.
+    On,
+    /// Disable the feature.
+    Off,
+}
+
+impl ToggleArg {
+    const fn as_bool(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
 
 /// Rust 2D Physics AI Studio — Phase 1 CLI.
 #[derive(Debug, Parser)]
@@ -61,6 +76,9 @@ enum Commands {
         /// Optional path to write the complete sorted `HuntReport` JSON.
         #[arg(long = "out")]
         out: Option<PathBuf>,
+        /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
+        #[arg(long = "ultimates", value_enum)]
+        ultimates: Option<ToggleArg>,
     },
     /// Render a deterministic 60 FPS cel-shaded MP4 video via offscreen WGPU and FFmpeg pipe.
     Render {
@@ -88,6 +106,9 @@ enum Commands {
         /// Background music volume multiplier in `0.0..=1.0` (default `0.25`).
         #[arg(long = "bgm-volume", default_value_t = DEFAULT_BGM_VOLUME, allow_hyphen_values = true)]
         bgm_volume: f32,
+        /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
+        #[arg(long = "ultimates", value_enum)]
+        ultimates: Option<ToggleArg>,
     },
 }
 
@@ -103,6 +124,7 @@ fn main() -> Result<()> {
             max_ticks,
             top_k,
             out,
+            ultimates,
         } => run_hunt(
             &match_path,
             seed_count,
@@ -110,6 +132,7 @@ fn main() -> Result<()> {
             max_ticks,
             top_k,
             out.as_deref(),
+            ultimates,
         ),
         Commands::Render {
             match_path,
@@ -120,6 +143,7 @@ fn main() -> Result<()> {
             no_audio,
             bgm,
             bgm_volume,
+            ultimates,
         } => run_render(
             &match_path,
             seed,
@@ -129,6 +153,7 @@ fn main() -> Result<()> {
             !no_audio,
             bgm.as_deref(),
             bgm_volume,
+            ultimates,
         ),
     }
 }
@@ -192,12 +217,16 @@ fn run_hunt(
     max_ticks: Option<u64>,
     top_k: usize,
     out_path: Option<&Path>,
+    ultimates: Option<ToggleArg>,
 ) -> Result<()> {
     if top_k == 0 {
         bail!("--top must be at least 1");
     }
 
-    let config = load_match_config(match_path)?;
+    let mut config = load_match_config(match_path)?;
+    if let Some(toggle) = ultimates {
+        config.rules.ultimates_enabled = toggle.as_bool();
+    }
     let resolved_start = start_seed.unwrap_or(config.seed);
     let resolved_max_ticks =
         max_ticks.unwrap_or_else(|| default_max_ticks(config.max_duration_secs));
@@ -216,19 +245,24 @@ fn run_hunt(
 
     let end_seed = resolved_start.saturating_add(u64::from(seed_count.saturating_sub(1)));
     println!(
-        "HUNT arena=`{}` seeds={} range={}..={} max_ticks={} elapsed={:.2}s",
+        "HUNT arena=`{}` seeds={} range={}..={} max_ticks={} ultimates={} elapsed={:.2}s",
         report.arena_id,
         report.seed_count,
         report.start_seed,
         end_seed,
         report.max_ticks,
+        if config.rules.ultimates_enabled {
+            "on"
+        } else {
+            "off"
+        },
         elapsed.as_secs_f64()
     );
     println!(
-        "{:<4} | {:<10} | {:>6} | {:<20} | {:<16} | {:>6} | {:>5} | {:>5} | {:>4} | {:<12}",
-        "RANK", "SEED", "SCORE", "CLASS", "WINNER", "TIME", "HP%", "PARRY", "HIT", "HASH"
+        "{:<4} | {:<10} | {:>6} | {:<20} | {:<16} | {:>6} | {:>5} | {:>5} | {:>4} | {:>3} | {:<12}",
+        "RANK", "SEED", "SCORE", "CLASS", "WINNER", "TIME", "HP%", "PARRY", "HIT", "ULT", "HASH"
     );
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(114));
 
     for (idx, seed_report) in report.top_reports(top_k).iter().enumerate() {
         let winner = seed_report.winner_id.as_deref().unwrap_or("-");
@@ -237,7 +271,7 @@ fn run_hunt(
             .get(..12)
             .unwrap_or(&seed_report.final_state_hash);
         println!(
-            "{:<4} | {:<10} | {:>6.2} | {:<20} | {:<16} | {:>5.1}s | {:>4.0}% | {:>5} | {:>4} | {:<12}",
+            "{:<4} | {:<10} | {:>6.2} | {:<20} | {:<16} | {:>5.1}s | {:>4.0}% | {:>5} | {:>4} | {:>3} | {:<12}",
             idx + 1,
             seed_report.seed,
             seed_report.clutch_score,
@@ -247,6 +281,7 @@ fn run_hunt(
             seed_report.winner_hp_ratio * 100.0,
             seed_report.total_parries,
             seed_report.total_impacts,
+            seed_report.ultimate_activations,
             hash_prefix
         );
     }
@@ -279,10 +314,14 @@ fn run_render(
     enable_audio: bool,
     bgm_path: Option<&Path>,
     bgm_volume: f32,
+    ultimates: Option<ToggleArg>,
 ) -> Result<()> {
     let aspect = AspectRatio::parse_str(aspect_str)
         .with_context(|| format!("invalid --aspect argument `{aspect_str}`"))?;
-    let config = load_match_config(match_path)?;
+    let mut config = load_match_config(match_path)?;
+    if let Some(toggle) = ultimates {
+        config.rules.ultimates_enabled = toggle.as_bool();
+    }
 
     let options = ExportOptions {
         aspect,
@@ -301,7 +340,7 @@ fn run_render(
 
     let winner = summary.winner_id.as_deref().unwrap_or("-");
     println!(
-        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} duration={:.2}s winner={} audio={} elapsed={:.2}s",
+        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} duration={:.2}s winner={} audio={} ultimates={} elapsed={:.2}s",
         summary.out_path.display(),
         summary.seed,
         summary.width,
@@ -310,6 +349,11 @@ fn run_render(
         summary.duration_secs,
         winner,
         if summary.audio_enabled { "on" } else { "off" },
+        if config.rules.ultimates_enabled {
+            "on"
+        } else {
+            "off"
+        },
         elapsed.as_secs_f64()
     );
     Ok(())

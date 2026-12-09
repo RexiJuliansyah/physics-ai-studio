@@ -120,6 +120,11 @@ impl AudioTrack {
                     let pan = (position[0] * inv_half_w).clamp(-0.5, 0.5);
                     self.mix_ko_boom(start_frame, 0.95, pan);
                 }
+                SimEvent::UltimateActivated { position, .. } => {
+                    let pan = (position[0] * inv_half_w).clamp(-0.6, 0.6);
+                    self.mix_ultimate_gong(start_frame, 0.85, pan);
+                }
+                SimEvent::UltimateEnded { .. } => {}
             }
         }
     }
@@ -253,6 +258,42 @@ impl AudioTrack {
             let rumble = deterministic_noise(i as u32 ^ 0xDEAD) * (-t * 9.0).exp() * 0.32;
             let chime = (TAU * 880.0 * t).sin() * (-t * 12.0).exp() * 0.25;
             let s = phase.sin() * sub_env * 0.85 + rumble + chime;
+            self.add_stereo(start_frame + i, s * gl, s * gr);
+        }
+    }
+
+    fn mix_ultimate_gong(&mut self, start_frame: usize, gain: f32, pan: f32) {
+        // Warm forged-bronze colosseum gong (~380ms) layered with a crisp metallic accent chime.
+        let len = (AUDIO_SAMPLE_RATE as usize * 380) / 1000;
+        let attack_samples = (AUDIO_SAMPLE_RATE as usize * 8) / 1000;
+        let chime_len = (AUDIO_SAMPLE_RATE as usize * 120) / 1000;
+        let (gl, gr) = stereo_gains(gain, pan);
+
+        for i in 0..len {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let attack = if i < attack_samples {
+                (i as f32) / (attack_samples.max(1) as f32)
+            } else {
+                1.0
+            };
+            let body_env = attack * (-t * 6.5).exp();
+            let bronze = (TAU * 138.0 * t).sin() * 0.48
+                + (TAU * 214.0 * t).sin() * 0.28
+                + (TAU * 352.0 * t).sin() * 0.16
+                + (TAU * 528.0 * t).sin() * 0.08;
+            let chime = if i < chime_len {
+                let chime_env = (-t * 24.0).exp();
+                let ring = (TAU * 1320.0 * t).sin() * 0.55 + (TAU * 1980.0 * t).sin() * 0.45;
+                ring * chime_env * 0.30
+            } else {
+                0.0
+            };
+            let strike = if i < 160 {
+                deterministic_noise(i as u32 ^ 0xA17E) * (1.0 - (i as f32 / 160.0)) * 0.24
+            } else {
+                0.0
+            };
+            let s = (bronze * body_env * 0.88 + chime + strike) * 0.85;
             self.add_stereo(start_frame + i, s * gl, s * gr);
         }
     }

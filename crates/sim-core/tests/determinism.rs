@@ -124,6 +124,11 @@ fn snapshot_hash_normalizes_negative_zero() {
             hp: 100.0,
             max_hp: 100.0,
             eliminated: false,
+            ultimate_enabled: false,
+            ultimate_gauge: 0.0_f32,
+            ultimate_active_ticks: 0,
+            ultimate_duration_ticks: 0,
+            ultimate_activations: 0,
         }],
         prefabs: vec![PrefabSnapshot {
             id: "cog".to_owned(),
@@ -153,6 +158,11 @@ fn snapshot_hash_normalizes_negative_zero() {
             hp: 100.0,
             max_hp: 100.0,
             eliminated: false,
+            ultimate_enabled: false,
+            ultimate_gauge: -0.0_f32,
+            ultimate_active_ticks: 0,
+            ultimate_duration_ticks: 0,
+            ultimate_activations: 0,
         }],
         prefabs: vec![PrefabSnapshot {
             id: "cog".to_owned(),

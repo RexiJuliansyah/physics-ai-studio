@@ -49,6 +49,9 @@ pub const GROUP_RUNNER_BODY: u32 = 0b0100;
 /// Collision bitmask for active weapon blades.
 pub const GROUP_WEAPON_BLADE: u32 = 0b1000;
 
+/// Minimum angular speed magnitude preserved when reverting negative `add_spin_speed` deltas.
+const MIN_WEAPON_SPIN_SPEED: f32 = 1.0;
+
 struct RunnerState {
     body_handle: RigidBodyHandle,
     body_collider: ColliderHandle,
@@ -67,6 +70,18 @@ struct RunnerState {
     weapon_angle: f32,
     weapon_angular_velocity: f32,
     eliminated: bool,
+    ultimate_enabled: bool,
+    ultimate_name: String,
+    ultimate_duration_ticks: u32,
+    gauge_per_parry: f32,
+    gauge_per_impact: f32,
+    gauge_per_damage_taken: f32,
+    ultimate_gauge: f32,
+    ultimate_active_ticks: u32,
+    ultimate_activations: u32,
+    ult_applied_damage_delta: Option<f32>,
+    ult_applied_spin_delta: Option<f32>,
+    ult_applied_scale_delta: Option<f32>,
     script: Option<Arc<CompiledWeaponScript>>,
     script_disabled: bool,
 }
@@ -167,6 +182,7 @@ impl SimulationWorld {
         for id in runners.keys() {
             stats.damage_dealt_by_runner.insert(id.clone(), 0.0);
             stats.parries_by_runner.insert(id.clone(), 0);
+            stats.ultimate_activations_by_runner.insert(id.clone(), 0);
         }
 
         let integration_parameters = IntegrationParameters {
@@ -271,6 +287,7 @@ impl SimulationWorld {
             self.clamp_runner_velocities_and_advance_weapons();
         }
 
+        self.update_ultimates();
         self.run_on_tick_hooks();
         self.update_match_completion();
         self.snapshot()
@@ -307,6 +324,15 @@ impl SimulationWorld {
                     hp: runner.hp,
                     max_hp: runner.max_hp,
                     eliminated: runner.eliminated,
+                    ultimate_enabled: runner.ultimate_enabled,
+                    ultimate_gauge: runner.ultimate_gauge,
+                    ultimate_active_ticks: runner.ultimate_active_ticks,
+                    ultimate_duration_ticks: if runner.ultimate_enabled {
+                        runner.ultimate_duration_ticks
+                    } else {
+                        0
+                    },
+                    ultimate_activations: runner.ultimate_activations,
                 });
             }
         }
@@ -508,6 +534,18 @@ impl SimulationWorld {
             impact_speed: sanitize_finite(impact_speed, 0.0, MAX_LINEAR_SPEED * 2.0).unwrap_or(0.0),
         });
 
+        // Charge Ultimate Gauge deterministically in canonical ID order (`first_id < second_id`).
+        let first_parry_charge = self
+            .runners
+            .get(first_id)
+            .map_or(0.0, |r| r.gauge_per_parry);
+        let second_parry_charge = self
+            .runners
+            .get(second_id)
+            .map_or(0.0, |r| r.gauge_per_parry);
+        self.charge_ultimate_gauge(first_id, first_parry_charge);
+        self.charge_ultimate_gauge(second_id, second_parry_charge);
+
         // Invoke Rhai on_parry in canonical ID order.
         let _ = self.invoke_runner_hook(first_id, ScriptHook::OnParry, midpoint);
         let _ = self.invoke_runner_hook(second_id, ScriptHook::OnParry, midpoint);
@@ -572,6 +610,20 @@ impl SimulationWorld {
             damage,
             position: midpoint,
         });
+
+        // Charge Ultimate Gauge deterministically for attacker (Impact) and surviving defender (Damage Taken).
+        let attacker_charge = self
+            .runners
+            .get(attacker_id)
+            .map_or(0.0, |r| r.gauge_per_impact);
+        self.charge_ultimate_gauge(attacker_id, attacker_charge);
+        if !defender_eliminated_now {
+            let defender_charge = self
+                .runners
+                .get(defender_id)
+                .map_or(0.0, |r| damage * r.gauge_per_damage_taken);
+            self.charge_ultimate_gauge(defender_id, defender_charge);
+        }
 
         let bonus_knockback =
             self.invoke_runner_hook(attacker_id, ScriptHook::OnWeaponImpact, midpoint);
@@ -661,6 +713,95 @@ impl SimulationWorld {
 
         if eliminated_now {
             self.eliminate_runner(runner_id, None, runner_pos);
+        } else {
+            let hazard_charge = self
+                .runners
+                .get(runner_id)
+                .map_or(0.0, |r| safe_damage * r.gauge_per_damage_taken);
+            self.charge_ultimate_gauge(runner_id, hazard_charge);
+        }
+    }
+
+    fn charge_ultimate_gauge(&mut self, runner_id: &str, delta: f32) {
+        if !delta.is_finite() || delta <= 0.0 {
+            return;
+        }
+        if let Some(runner) = self.runners.get_mut(runner_id) {
+            if !runner.ultimate_enabled || runner.eliminated || runner.ultimate_active_ticks > 0 {
+                return;
+            }
+            runner.ultimate_gauge =
+                sanitize_finite(runner.ultimate_gauge + delta, 0.0, 100.0).unwrap_or(100.0);
+        }
+    }
+
+    fn update_ultimates(&mut self) {
+        let runner_ids: Vec<String> = self.runners.keys().cloned().collect();
+        for runner_id in runner_ids {
+            let Some((enabled, eliminated, active_ticks, gauge, duration_ticks, ult_name)) =
+                self.runners.get(&runner_id).map(|r| {
+                    (
+                        r.ultimate_enabled,
+                        r.eliminated,
+                        r.ultimate_active_ticks,
+                        r.ultimate_gauge,
+                        r.ultimate_duration_ticks,
+                        r.ultimate_name.clone(),
+                    )
+                })
+            else {
+                continue;
+            };
+            if !enabled || eliminated {
+                continue;
+            }
+
+            let pos = self.runner_position(&runner_id).unwrap_or([0.0, 0.0]);
+            if active_ticks > 0 {
+                let remaining = active_ticks - 1;
+                if let Some(runner) = self.runners.get_mut(&runner_id) {
+                    runner.ultimate_active_ticks = remaining;
+                }
+                if remaining == 0 {
+                    self.tick_events.push(SimEvent::UltimateEnded {
+                        tick: self.tick,
+                        runner_id: runner_id.clone(),
+                        position: pos,
+                    });
+                    let _ = self.invoke_runner_hook(&runner_id, ScriptHook::OnUltimateEnd, pos);
+                    if let Some(runner) = self.runners.get_mut(&runner_id) {
+                        runner.ult_applied_damage_delta = None;
+                        runner.ult_applied_spin_delta = None;
+                        runner.ult_applied_scale_delta = None;
+                    }
+                }
+            } else if gauge >= 100.0 {
+                if let Some(runner) = self.runners.get_mut(&runner_id) {
+                    runner.ultimate_gauge = 0.0;
+                    runner.ultimate_active_ticks = duration_ticks;
+                    runner.ultimate_activations = runner.ultimate_activations.saturating_add(1);
+                    runner.ult_applied_damage_delta = None;
+                    runner.ult_applied_spin_delta = None;
+                    runner.ult_applied_scale_delta = None;
+                }
+                self.stats.total_ultimate_activations =
+                    self.stats.total_ultimate_activations.saturating_add(1);
+                if let Some(entry) = self
+                    .stats
+                    .ultimate_activations_by_runner
+                    .get_mut(&runner_id)
+                {
+                    *entry = entry.saturating_add(1);
+                }
+                self.tick_events.push(SimEvent::UltimateActivated {
+                    tick: self.tick,
+                    runner_id: runner_id.clone(),
+                    ultimate_name: ult_name,
+                    duration_ticks,
+                    position: pos,
+                });
+                let _ = self.invoke_runner_hook(&runner_id, ScriptHook::OnUltimate, pos);
+            }
         }
     }
 
@@ -683,10 +824,20 @@ impl SimulationWorld {
         hook: ScriptHook,
         contact_pos: [f32; 2],
     ) -> f32 {
+        self.invoke_runner_hook_inner(runner_id, hook, contact_pos, false)
+    }
+
+    fn invoke_runner_hook_inner(
+        &mut self,
+        runner_id: &str,
+        hook: ScriptHook,
+        contact_pos: [f32; 2],
+        allow_eliminated: bool,
+    ) -> f32 {
         let Some(runner) = self.runners.get(runner_id) else {
             return 0.0;
         };
-        if runner.eliminated || runner.script_disabled {
+        if (runner.eliminated && !allow_eliminated) || runner.script_disabled {
             return 0.0;
         }
         let Some(script) = runner.script.as_ref() else {
@@ -704,6 +855,8 @@ impl SimulationWorld {
             weapon_length: runner.base_weapon_length * runner.weapon_scale,
             spin_speed: runner.weapon_angular_velocity,
             stacks: runner.stacks,
+            ultimate_gauge: runner.ultimate_gauge,
+            ultimate_active_ticks: runner.ultimate_active_ticks,
             hit_x: contact_pos[0],
             hit_y: contact_pos[1],
             dt: FIXED_DT,
@@ -731,6 +884,7 @@ impl SimulationWorld {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_sanitized_actions(
         &mut self,
         runner_id: &str,
@@ -752,20 +906,56 @@ impl SimulationWorld {
 
         if let Some(runner) = self.runners.get_mut(runner_id) {
             if actions.damage_delta != 0.0 {
-                runner.current_damage = (runner.current_damage + actions.damage_delta)
-                    .clamp(MIN_EFFECTIVE_DAMAGE, MAX_EFFECTIVE_DAMAGE);
+                let effective_delta = if hook == ScriptHook::OnUltimateEnd
+                    && actions.damage_delta < 0.0
+                    && let Some(applied) = runner.ult_applied_damage_delta
+                {
+                    -applied.min(actions.damage_delta.abs())
+                } else {
+                    actions.damage_delta
+                };
+                let before = runner.current_damage;
+                runner.current_damage =
+                    (before + effective_delta).clamp(MIN_EFFECTIVE_DAMAGE, MAX_EFFECTIVE_DAMAGE);
+                if hook == ScriptHook::OnUltimate && effective_delta > 0.0 {
+                    runner.ult_applied_damage_delta =
+                        Some((runner.current_damage - before).max(0.0));
+                }
             }
 
             if actions.spin_speed_delta != 0.0 {
+                let effective_delta = if hook == ScriptHook::OnUltimateEnd
+                    && actions.spin_speed_delta < 0.0
+                    && let Some(applied) = runner.ult_applied_spin_delta
+                {
+                    -applied.min(actions.spin_speed_delta.abs())
+                } else {
+                    actions.spin_speed_delta
+                };
                 let sign = if runner.weapon_angular_velocity < 0.0 {
                     -1.0
                 } else {
                     1.0
                 };
-                let updated = runner.weapon_angular_velocity + (sign * actions.spin_speed_delta);
+                let before_mag = runner.weapon_angular_velocity.abs();
+                let next_mag = if effective_delta < 0.0 {
+                    let floor = if before_mag >= MIN_WEAPON_SPIN_SPEED {
+                        MIN_WEAPON_SPIN_SPEED
+                    } else {
+                        0.0
+                    };
+                    (before_mag + effective_delta).clamp(floor, MAX_ANGULAR_SPEED)
+                } else {
+                    (before_mag + effective_delta).clamp(0.0, MAX_ANGULAR_SPEED)
+                };
+                let updated = sign * next_mag;
                 runner.weapon_angular_velocity =
                     sanitize_finite(updated, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
                         .unwrap_or(runner.weapon_angular_velocity);
+                if hook == ScriptHook::OnUltimate && effective_delta > 0.0 {
+                    runner.ult_applied_spin_delta =
+                        Some((runner.weapon_angular_velocity.abs() - before_mag).max(0.0));
+                }
             }
 
             let prev_scale = runner.weapon_scale;
@@ -773,8 +963,20 @@ impl SimulationWorld {
                 runner.weapon_scale = override_scale.clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
             }
             if actions.weapon_scale_delta != 0.0 {
-                runner.weapon_scale = (runner.weapon_scale + actions.weapon_scale_delta)
-                    .clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
+                let effective_delta = if hook == ScriptHook::OnUltimateEnd
+                    && actions.weapon_scale_delta < 0.0
+                    && let Some(applied) = runner.ult_applied_scale_delta
+                {
+                    -applied.min(actions.weapon_scale_delta.abs())
+                } else {
+                    actions.weapon_scale_delta
+                };
+                let before = runner.weapon_scale;
+                runner.weapon_scale =
+                    (before + effective_delta).clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
+                if hook == ScriptHook::OnUltimate && effective_delta > 0.0 {
+                    runner.ult_applied_scale_delta = Some((runner.weapon_scale - before).max(0.0));
+                }
             }
             scale_changed = (runner.weapon_scale - prev_scale).abs() > 1e-5;
 
@@ -787,12 +989,20 @@ impl SimulationWorld {
                     .saturating_sub(actions.stacks_delta.unsigned_abs());
             }
 
-            if actions.self_damage > 0.0 {
+            if actions.self_damage > 0.0 && !runner.eliminated {
                 runner.hp = (runner.hp - actions.self_damage).max(0.0);
-                if runner.hp <= 0.0 && !runner.eliminated {
+                if runner.hp <= 0.0 {
                     self_eliminated = true;
                 }
             }
+        }
+
+        if actions.self_impulse > 0.0 && !self.is_runner_eliminated(runner_id) {
+            let dir = self.compute_move_impulse_direction(runner_id);
+            self.apply_runner_impulse(
+                runner_id,
+                [dir[0] * actions.self_impulse, dir[1] * actions.self_impulse],
+            );
         }
 
         if actions.hitstop_ticks > 0 {
@@ -811,13 +1021,58 @@ impl SimulationWorld {
         actions.bonus_knockback
     }
 
+    /// Computes a deterministic unit impulse vector aimed at the nearest living opponent
+    /// (tie-broken by canonical `BTreeMap` runner ID order), falling back to `weapon_angle`.
+    fn compute_move_impulse_direction(&self, runner_id: &str) -> [f32; 2] {
+        let fallback = self.runners.get(runner_id).map_or([1.0, 0.0], |r| {
+            let (s, c) = r.weapon_angle.sin_cos();
+            [c, s]
+        });
+        let Some(origin) = self.runner_position(runner_id) else {
+            return fallback;
+        };
+
+        let mut best_dist_sq = f32::INFINITY;
+        let mut best_vec: Option<[f32; 2]> = None;
+
+        // `self.runners` is a `BTreeMap`, so strict `<` deterministically tie-breaks by canonical ID.
+        for (other_id, other) in &self.runners {
+            if other_id == runner_id || other.eliminated {
+                continue;
+            }
+            let Some(other_pos) = self.runner_position(other_id) else {
+                continue;
+            };
+            let dx = other_pos[0] - origin[0];
+            let dy = other_pos[1] - origin[1];
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq.is_finite() && dist_sq < best_dist_sq {
+                best_dist_sq = dist_sq;
+                best_vec = Some([dx, dy]);
+            }
+        }
+
+        if let Some([dx, dy]) = best_vec {
+            let dist = dx.hypot(dy);
+            if dist.is_finite() && dist >= 1e-4 {
+                return [dx / dist, dy / dist];
+            }
+        }
+        fallback
+    }
+
     fn eliminate_runner(&mut self, runner_id: &str, killer_id: Option<&str>, position: [f32; 2]) {
+        let mut was_ultimate_active = false;
         if let Some(runner) = self.runners.get_mut(runner_id) {
             if runner.eliminated {
                 return;
             }
             runner.eliminated = true;
             runner.hp = 0.0;
+            if runner.ultimate_active_ticks > 0 {
+                was_ultimate_active = true;
+                runner.ultimate_active_ticks = 0;
+            }
             if let Some(body_col) = self.collider_set.get_mut(runner.body_collider) {
                 body_col.set_enabled(false);
             }
@@ -828,6 +1083,21 @@ impl SimulationWorld {
                 rb.set_linvel(Vector::new(0.0, 0.0), false);
                 rb.set_angvel(0.0, false);
                 rb.set_enabled(false);
+            }
+        }
+
+        if was_ultimate_active {
+            self.tick_events.push(SimEvent::UltimateEnded {
+                tick: self.tick,
+                runner_id: runner_id.to_owned(),
+                position,
+            });
+            let _ =
+                self.invoke_runner_hook_inner(runner_id, ScriptHook::OnUltimateEnd, position, true);
+            if let Some(runner) = self.runners.get_mut(runner_id) {
+                runner.ult_applied_damage_delta = None;
+                runner.ult_applied_spin_delta = None;
+                runner.ult_applied_scale_delta = None;
             }
         }
 
@@ -1214,6 +1484,7 @@ fn spawn_contestants(
         let runner = spawn_single_contestant(
             id,
             contestant,
+            contestant.effective_ultimate_enabled(&config.rules),
             spawn_node,
             body_groups,
             weapon_groups,
@@ -1234,6 +1505,7 @@ fn spawn_contestants(
 fn spawn_single_contestant(
     id: &str,
     contestant: &crate::schema::ContestantConfig,
+    ultimate_enabled: bool,
     spawn_node: &ResolvedPrefab,
     body_groups: InteractionGroups,
     weapon_groups: InteractionGroups,
@@ -1305,6 +1577,8 @@ fn spawn_single_contestant(
         },
     );
 
+    let ult_spec = contestant.weapon.ultimate.clone().unwrap_or_default();
+
     RunnerState {
         body_handle,
         body_collider: body_collider_handle,
@@ -1323,6 +1597,18 @@ fn spawn_single_contestant(
         weapon_angle: initial_weapon_angle,
         weapon_angular_velocity: contestant.weapon.initial_angular_velocity,
         eliminated: false,
+        ultimate_enabled,
+        ultimate_name: ult_spec.name,
+        ultimate_duration_ticks: ult_spec.duration_ticks,
+        gauge_per_parry: ult_spec.gauge_per_parry,
+        gauge_per_impact: ult_spec.gauge_per_impact,
+        gauge_per_damage_taken: ult_spec.gauge_per_damage_taken,
+        ultimate_gauge: 0.0,
+        ultimate_active_ticks: 0,
+        ultimate_activations: 0,
+        ult_applied_damage_delta: None,
+        ult_applied_spin_delta: None,
+        ult_applied_scale_delta: None,
         script: compiled_script,
         script_disabled: false,
     }

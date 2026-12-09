@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 
-use sim_core::{FIXED_DT, RenderSnapshot, SimEvent};
+use sim_core::{ContestantConfig, FIXED_DT, RenderSnapshot, SimEvent};
+
+use crate::palette::{LinearColor, PRIMARY, parse_hex_or};
 
 /// Maximum historical weapon samples retained per runner for 2D arc slash trails.
 pub const MAX_TRAIL_SAMPLES: usize = 7;
@@ -75,7 +77,7 @@ pub struct FloorCrack {
     pub scale: f32,
 }
 
-/// Expanding ring burst emitted on parries, impacts, and KO eliminations.
+/// Expanding ring burst emitted on parries, impacts, ultimates, and KO eliminations.
 #[derive(Debug, Clone, Copy)]
 pub struct ShockRing {
     /// World center `[x, y]` in meters.
@@ -90,9 +92,11 @@ pub struct ShockRing {
     pub max_ttl: u16,
     /// Whether this ring is a golden parry/KO highlight or terracotta impact.
     pub is_gold: bool,
+    /// Optional contestant accent color override (used for ultimate activation outer shock rings).
+    pub accent_color: Option<LinearColor>,
 }
 
-/// Visual style category for floating manga callouts.
+/// Visual style category for floating manga callouts (`PARRY!`, `-18`, `KO!`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalloutKind {
     /// Golden metallic clash banner (`PARRY!`).
@@ -106,10 +110,12 @@ pub enum CalloutKind {
 /// Floating manga-style callout banner (`PARRY!`, `-18`, `KO!`).
 #[derive(Debug, Clone)]
 pub struct Callout {
-    /// Text to display.
+    /// Primary text to display.
     pub text: String,
-    /// World anchor `[x, y]` in meters.
+    /// World anchor `[x, y]` in meters (center of the callout bounding box).
     pub pos: [f32; 2],
+    /// Deterministic world-meter bounding-box half-extents `[half_w, half_h]` for anti-overlap.
+    pub half_extents_m: [f32; 2],
     /// Remaining lifetime in ticks.
     pub ttl: u16,
     /// Initial lifetime in ticks.
@@ -148,12 +154,59 @@ const MAX_PARTICLES: usize = 320;
 const MAX_CALLOUTS: usize = 8;
 const PARRY_CALLOUT_COOLDOWN_TICKS: u64 = 8;
 const PARRY_CALLOUT_COOLDOWN_RADIUS_M: f32 = 1.4;
-const CALLOUT_MIN_SEPARATION_M: f32 = 0.75;
+const CALLOUT_BOX_MARGIN_M: f32 = 0.14;
+
+/// Resolves the concise uppercase Ultimate HUD effect label for a contestant,
+/// falling back cleanly to `ultimate.name` or `"ULTIMATE"` for legacy configs.
+#[must_use]
+pub fn resolve_ultimate_hud_label(cfg: Option<&ContestantConfig>) -> String {
+    if let Some(ult) = cfg.and_then(|c| c.weapon.ultimate.as_ref()) {
+        if let Some(label) = ult.hud_label.as_deref() {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_uppercase();
+            }
+        }
+        let name = ult.name.trim();
+        if !name.is_empty() {
+            return name.to_ascii_uppercase();
+        }
+    }
+    String::from("ULTIMATE")
+}
+
+/// Formats the Ultimate strip text shown beneath a fighter's HUD card:
+/// - Active: `"<ULTIMATE NAME>! - <EFFECT LABEL>"` (e.g., `"PHANTOM FLURRY! - DASH + TURBO SPIN"`).
+/// - Charging / Ready: concise `<EFFECT LABEL>` (e.g., `"DASH + TURBO SPIN"`).
+#[must_use]
+pub fn format_ultimate_strip_text(cfg: Option<&ContestantConfig>, is_active: bool) -> String {
+    let effect_label = resolve_ultimate_hud_label(cfg);
+    if !is_active {
+        return effect_label;
+    }
+    if let Some(ult) = cfg.and_then(|c| c.weapon.ultimate.as_ref()) {
+        let name = ult.name.trim().to_ascii_uppercase();
+        if !name.is_empty() && name != effect_label {
+            return format!("{name}! - {effect_label}");
+        }
+    }
+    format!("ULTIMATE! - {effect_label}")
+}
 
 impl FxState {
-    /// Advances all active FX by one 60 Hz tick and ingests new events from `snapshot`.
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    /// Advances all active FX by one 60 Hz tick without contestant color metadata (fallback mode).
     pub fn update(&mut self, snapshot: &RenderSnapshot) {
+        self.update_with_contestants(snapshot, &[]);
+    }
+
+    /// Advances all active FX by one 60 Hz tick, tagging ultimate callouts and shock rings
+    /// with each contestant's accent color and concise effect sub-line.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    pub fn update_with_contestants(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        contestants: &[ContestantConfig],
+    ) {
         // Decay existing particles.
         for p in &mut self.particles {
             p.pos[0] += p.vel[0] * FIXED_DT;
@@ -266,6 +319,7 @@ impl FxState {
                         ttl: 12,
                         max_ttl: 12,
                         is_gold: true,
+                        accent_color: None,
                     });
                     let suppress_parry = self.last_parry_callout.is_some_and(|(tick, last_pos)| {
                         let dt = snapshot.tick.saturating_sub(tick);
@@ -307,6 +361,7 @@ impl FxState {
                         ttl: 10,
                         max_ttl: 10,
                         is_gold: false,
+                        accent_color: None,
                     });
                     if self.cracks.len() < MAX_CRACKS {
                         self.cracks.push(FloorCrack {
@@ -382,8 +437,60 @@ impl FxState {
                         ttl: 24,
                         max_ttl: 24,
                         is_gold: true,
+                        accent_color: None,
                     });
                     self.ko_banner = Some(String::from("KO!"));
+                }
+                SimEvent::UltimateActivated {
+                    runner_id,
+                    position,
+                    ..
+                } => {
+                    // Non-text arena activation FX only (gold + contestant-accent shock rings & sparks);
+                    // ultimate name/effect banner is displayed cleanly in the HUD card bottom strip.
+                    let cfg = contestants.iter().find(|c| c.id == *runner_id);
+                    let accent =
+                        cfg.map_or(PRIMARY, |c| parse_hex_or(&c.weapon.color_hex, PRIMARY));
+
+                    self.shake_intensity = self.shake_intensity.max(0.75);
+                    self.spawn_burst(
+                        *position,
+                        16,
+                        9.2,
+                        0.17,
+                        24,
+                        ParticleKind::ParrySpark,
+                        seed_phase,
+                    );
+                    self.rings.push(ShockRing {
+                        pos: *position,
+                        radius: 0.42,
+                        expand_speed: 7.5,
+                        ttl: 18,
+                        max_ttl: 18,
+                        is_gold: true,
+                        accent_color: None,
+                    });
+                    self.rings.push(ShockRing {
+                        pos: *position,
+                        radius: 0.75,
+                        expand_speed: 10.5,
+                        ttl: 22,
+                        max_ttl: 22,
+                        is_gold: false,
+                        accent_color: Some(accent),
+                    });
+                }
+                SimEvent::UltimateEnded { position, .. } => {
+                    self.spawn_burst(
+                        *position,
+                        6,
+                        3.2,
+                        0.20,
+                        16,
+                        ParticleKind::DustPuff,
+                        seed_phase,
+                    );
                 }
             }
         }
@@ -417,8 +524,8 @@ impl FxState {
         }
     }
 
-    /// Deterministically nudges newly spawned callouts so concurrent `PARRY!` and `-DMG` labels
-    /// never stack directly on top of each other.
+    /// Deterministically separates newly spawned callouts using AABB bounding-box overlap checks
+    /// so concurrent `PARRY!` and `-DMG` labels stack cleanly without overlapping.
     fn push_callout_non_overlapping(
         &mut self,
         text: String,
@@ -430,22 +537,34 @@ impl FxState {
             self.callouts.remove(0);
         }
 
-        let offsets: [[f32; 2]; 7] = [
+        let half_extents_m = estimate_callout_half_extents(&text, kind);
+        let step_y = (half_extents_m[1] * 2.15).max(0.95);
+        let step_x = (half_extents_m[0] * 1.15).max(1.25);
+
+        let offsets: [[f32; 2]; 11] = [
             [0.0, 0.0],
-            [0.0, 0.85],
-            [0.95, 0.45],
-            [-0.95, 0.45],
-            [0.0, -0.85],
-            [1.05, -0.45],
-            [-1.05, -0.45],
+            [0.0, step_y],
+            [0.0, -step_y],
+            [0.0, step_y * 2.0],
+            [0.0, -step_y * 2.0],
+            [0.0, step_y * 3.0],
+            [0.0, -step_y * 3.0],
+            [step_x, step_y * 0.6],
+            [-step_x, step_y * 0.6],
+            [step_x, -step_y * 0.6],
+            [-step_x, -step_y * 0.6],
         ];
 
         let mut chosen = base_pos;
         for offset in offsets {
             let candidate = [base_pos[0] + offset[0], base_pos[1] + offset[1]];
             let overlaps = self.callouts.iter().any(|existing| {
-                (existing.pos[0] - candidate[0]).hypot(existing.pos[1] - candidate[1])
-                    < CALLOUT_MIN_SEPARATION_M
+                aabb_overlaps(
+                    existing.pos,
+                    existing.half_extents_m,
+                    candidate,
+                    half_extents_m,
+                )
             });
             if !overlaps {
                 chosen = candidate;
@@ -457,11 +576,29 @@ impl FxState {
         self.callouts.push(Callout {
             text,
             pos: chosen,
+            half_extents_m,
             ttl,
             max_ttl: ttl,
             kind,
         });
     }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn estimate_callout_half_extents(text: &str, kind: CalloutKind) -> [f32; 2] {
+    let chars = text.chars().count() as f32;
+    match kind {
+        CalloutKind::Parry => [(chars * 0.15 + 0.25).clamp(1.1, 2.0), 0.44],
+        CalloutKind::Damage => [(chars * 0.13 + 0.20).clamp(0.55, 1.3), 0.38],
+        CalloutKind::Ko => [1.25, 0.58],
+    }
+}
+
+fn aabb_overlaps(pos_a: [f32; 2], ext_a: [f32; 2], pos_b: [f32; 2], ext_b: [f32; 2]) -> bool {
+    let dx = (pos_a[0] - pos_b[0]).abs();
+    let dy = (pos_a[1] - pos_b[1]).abs();
+    dx < (ext_a[0] + ext_b[0] + CALLOUT_BOX_MARGIN_M)
+        && dy < (ext_a[1] + ext_b[1] + CALLOUT_BOX_MARGIN_M)
 }
 
 fn shortest_arc_delta(from_rad: f32, to_rad: f32) -> f32 {

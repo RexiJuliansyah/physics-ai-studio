@@ -195,3 +195,93 @@ fn cli_hunt_generates_top_k_table_and_json_report_and_rejects_invalid_args() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn cli_hunt_supports_ultimates_on_and_off_override() {
+    let work_dir = unique_temp_dir("hunt_ultimates").expect("create temp dir");
+    let out_off = work_dir.join("hunt_off.json");
+    let out_on = work_dir.join("hunt_on.json");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("arenas")
+        .join("colosseum_mvp.json");
+
+    let run_off = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args(["hunt", "--match"])
+        .arg(&fixture_path)
+        .args([
+            "--seeds",
+            "6",
+            "--start-seed",
+            "48240",
+            "--max-ticks",
+            "2400",
+            "--top",
+            "3",
+            "--ultimates",
+            "off",
+            "--out",
+        ])
+        .arg(&out_off)
+        .output()
+        .expect("run sim-cli hunt --ultimates off");
+    assert!(
+        run_off.status.success(),
+        "hunt --ultimates off failed: {}",
+        String::from_utf8_lossy(&run_off.stderr)
+    );
+    let report_off: HuntReport =
+        serde_json::from_str(&fs::read_to_string(&out_off).expect("read hunt_off.json"))
+            .expect("parse hunt_off.json");
+    let total_ults_off: u32 = report_off
+        .reports
+        .iter()
+        .map(|r| r.ultimate_activations)
+        .sum();
+    assert_eq!(
+        total_ults_off, 0,
+        "--ultimates off must record zero ultimate activations"
+    );
+
+    let run_on = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args(["hunt", "--match"])
+        .arg(&fixture_path)
+        .args([
+            "--seeds",
+            "6",
+            "--start-seed",
+            "48240",
+            "--max-ticks",
+            "2400",
+            "--top",
+            "3",
+            "--ultimates",
+            "on",
+            "--out",
+        ])
+        .arg(&out_on)
+        .output()
+        .expect("run sim-cli hunt --ultimates on");
+    assert!(
+        run_on.status.success(),
+        "hunt --ultimates on failed: {}",
+        String::from_utf8_lossy(&run_on.stderr)
+    );
+    let report_on: HuntReport =
+        serde_json::from_str(&fs::read_to_string(&out_on).expect("read hunt_on.json"))
+            .expect("parse hunt_on.json");
+    let total_ults_on: u32 = report_on
+        .reports
+        .iter()
+        .map(|r| r.ultimate_activations)
+        .sum();
+    assert!(
+        total_ults_on > 0,
+        "--ultimates on must record > 0 ultimate activations across batch"
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

@@ -37,6 +37,21 @@ pub struct BodySnapshot {
     pub max_hp: f32,
     /// Whether this contestant has been eliminated.
     pub eliminated: bool,
+    /// Effective Ultimate Skill enabled flag for this contestant (`override.unwrap_or(global)`).
+    #[serde(default)]
+    pub ultimate_enabled: bool,
+    /// Deterministic Ultimate Gauge in `0.0..=100.0` (`0.0` when disabled or active).
+    #[serde(default)]
+    pub ultimate_gauge: f32,
+    /// Remaining active Ultimate Skill ticks (`0` when inactive).
+    #[serde(default)]
+    pub ultimate_active_ticks: u32,
+    /// Total configured Ultimate Skill duration in ticks (`0` when ultimates disabled for this runner).
+    #[serde(default)]
+    pub ultimate_duration_ticks: u32,
+    /// Cumulative number of Ultimate Skill activations by this contestant.
+    #[serde(default)]
+    pub ultimate_activations: u32,
 }
 
 /// Immutable transform snapshot of an arena prefab at a simulation tick.
@@ -115,6 +130,28 @@ pub enum SimEvent {
         /// World position `[x, y]` in meters at elimination.
         position: [f32; 2],
     },
+    /// Contestant reached `100.0` Ultimate Gauge and activated their Ultimate Skill.
+    UltimateActivated {
+        /// Tick index when the ultimate activated.
+        tick: u64,
+        /// Contestant identifier activating their ultimate.
+        runner_id: String,
+        /// Human-readable ultimate skill name.
+        ultimate_name: String,
+        /// Configured active duration in fixed 60 Hz ticks.
+        duration_ticks: u32,
+        /// World position `[x, y]` in meters at activation.
+        position: [f32; 2],
+    },
+    /// Contestant's active Ultimate Skill expired or ended due to elimination.
+    UltimateEnded {
+        /// Tick index when the ultimate ended.
+        tick: u64,
+        /// Contestant identifier whose ultimate ended.
+        runner_id: String,
+        /// World position `[x, y]` in meters when the ultimate ended.
+        position: [f32; 2],
+    },
 }
 
 /// Structured non-fatal warning or runtime fault emitted by the sandboxed Rhai engine.
@@ -139,10 +176,16 @@ pub struct MatchStats {
     pub total_parries: u32,
     /// Total runner-vs-hazard hit events recorded.
     pub total_hazard_hits: u32,
+    /// Total Ultimate Skill activation events recorded across all contestants.
+    #[serde(default)]
+    pub total_ultimate_activations: u32,
     /// Cumulative damage dealt keyed by contestant ID (`BTreeMap` for determinism).
     pub damage_dealt_by_runner: BTreeMap<String, f32>,
     /// Cumulative parry count keyed by contestant ID (`BTreeMap` for determinism).
     pub parries_by_runner: BTreeMap<String, u32>,
+    /// Cumulative Ultimate Skill activation count keyed by contestant ID (`BTreeMap` for determinism).
+    #[serde(default)]
+    pub ultimate_activations_by_runner: BTreeMap<String, u32>,
     /// Winning contestant ID if the match ended with a single survivor.
     pub winner_id: Option<String>,
     /// Whether the match has reached its terminal condition (KO or max duration).
@@ -229,6 +272,11 @@ fn encode_bodies(out: &mut Vec<u8>, bodies: &[BodySnapshot]) {
         push_f32(out, body.hp);
         push_f32(out, body.max_hp);
         out.push(u8::from(body.eliminated));
+        out.push(u8::from(body.ultimate_enabled));
+        push_f32(out, body.ultimate_gauge);
+        out.extend_from_slice(&body.ultimate_active_ticks.to_le_bytes());
+        out.extend_from_slice(&body.ultimate_duration_ticks.to_le_bytes());
+        out.extend_from_slice(&body.ultimate_activations.to_le_bytes());
     }
 }
 
@@ -242,6 +290,7 @@ fn encode_prefabs(out: &mut Vec<u8>, prefabs: &[PrefabSnapshot]) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn encode_events(out: &mut Vec<u8>, events: &[SimEvent]) {
     push_len(out, events.len());
     for event in events {
@@ -323,6 +372,32 @@ fn encode_events(out: &mut Vec<u8>, events: &[SimEvent]) {
                 push_f32(out, position[0]);
                 push_f32(out, position[1]);
             }
+            SimEvent::UltimateActivated {
+                tick,
+                runner_id,
+                ultimate_name,
+                duration_ticks,
+                position,
+            } => {
+                out.push(6);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, runner_id);
+                push_str(out, ultimate_name);
+                out.extend_from_slice(&duration_ticks.to_le_bytes());
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
+            SimEvent::UltimateEnded {
+                tick,
+                runner_id,
+                position,
+            } => {
+                out.push(7);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, runner_id);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
         }
     }
 }
@@ -341,6 +416,7 @@ fn encode_stats(out: &mut Vec<u8>, stats: &MatchStats) {
     out.extend_from_slice(&stats.total_impacts.to_le_bytes());
     out.extend_from_slice(&stats.total_parries.to_le_bytes());
     out.extend_from_slice(&stats.total_hazard_hits.to_le_bytes());
+    out.extend_from_slice(&stats.total_ultimate_activations.to_le_bytes());
 
     push_len(out, stats.damage_dealt_by_runner.len());
     for (id, dmg) in &stats.damage_dealt_by_runner {
@@ -350,6 +426,12 @@ fn encode_stats(out: &mut Vec<u8>, stats: &MatchStats) {
 
     push_len(out, stats.parries_by_runner.len());
     for (id, count) in &stats.parries_by_runner {
+        push_str(out, id);
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+
+    push_len(out, stats.ultimate_activations_by_runner.len());
+    for (id, count) in &stats.ultimate_activations_by_runner {
         push_str(out, id);
         out.extend_from_slice(&count.to_le_bytes());
     }
