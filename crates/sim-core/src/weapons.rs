@@ -137,11 +137,11 @@ fn on_tick(ctx) {
         return;
     }
     let spd = 15.0;
-    let dmg = 9.0;
+    let dmg = 4.0;
     let ttl = 110;
     if fire_ult {
         spd = 17.0;
-        dmg = 10.0;
+        dmg = 5.0;
         ttl = 115;
     }
     ctx.spawn_projectile(\"arrow\", spd, dmg, 0.22, ttl, 0);
@@ -154,14 +154,14 @@ fn on_tick(ctx) {
 }
 
 fn on_parry(ctx) {
-    ctx.spawn_projectile(\"arrow\", 16.5, 8.0, 0.20, 95, 0);
+    ctx.spawn_projectile(\"arrow\", 16.5, 3.8, 0.20, 95, 0);
     ctx.add_stacks(1);
 }
 
 fn on_ultimate(ctx) {
-    ctx.spawn_projectile(\"arrow\", 17.5, 11.0, 0.24, 120, 0);
-    ctx.spawn_projectile(\"arrow\", 17.5, 11.0, 0.24, 120, 0);
-    ctx.spawn_projectile(\"arrow\", 17.5, 11.0, 0.24, 120, 0);
+    ctx.spawn_projectile(\"arrow\", 17.5, 5.0, 0.24, 120, 0);
+    ctx.spawn_projectile(\"arrow\", 17.5, 5.0, 0.24, 120, 0);
+    ctx.spawn_projectile(\"arrow\", 17.5, 5.0, 0.24, 120, 0);
     ctx.add_stacks(3);
     ctx.add_hitstop(2);
 }
@@ -189,25 +189,25 @@ fn on_tick(ctx) {
         ttl = 200;
         bounces = 4;
     }
-    ctx.spawn_projectile(\"arcane_orb\", spd, 10.0, 0.28, ttl, bounces);
+    ctx.spawn_projectile(\"arcane_orb\", spd, 4.2, 0.28, ttl, bounces);
     ctx.add_stacks(1);
     if !fire_ult {
         return;
     }
-    ctx.spawn_projectile(\"arcane_orb\", spd, 10.0, 0.28, ttl, bounces);
+    ctx.spawn_projectile(\"arcane_orb\", spd, 4.2, 0.28, ttl, bounces);
     ctx.add_stacks(1);
 }
 
 fn on_parry(ctx) {
-    ctx.spawn_projectile(\"arcane_orb\", 12.0, 8.5, 0.26, 150, 2);
+    ctx.spawn_projectile(\"arcane_orb\", 12.0, 3.8, 0.26, 150, 2);
     ctx.add_stacks(1);
 }
 
 fn on_ultimate(ctx) {
-    ctx.spawn_projectile(\"arcane_orb\", 13.0, 11.0, 0.30, 220, 4);
-    ctx.spawn_projectile(\"arcane_orb\", 13.0, 11.0, 0.30, 220, 4);
-    ctx.spawn_projectile(\"arcane_orb\", 13.0, 11.0, 0.30, 220, 4);
-    ctx.spawn_projectile(\"arcane_orb\", 13.0, 11.0, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 13.0, 5.0, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 13.0, 5.0, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 13.0, 5.0, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 13.0, 5.0, 0.30, 220, 4);
     ctx.add_stacks(4);
     ctx.add_hitstop(2);
 }
@@ -223,7 +223,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "demon_katana".to_owned(),
             display_name: "Demon Katana".to_owned(),
             archetype: WeaponArchetype::RapidSlash,
-            base_hp: 100.0,
+            base_hp: 195.0,
             body_radius: 0.55,
             body_mass: 2.1,
             restitution: 0.85,
@@ -253,7 +253,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "dragon_slayer".to_owned(),
             display_name: "Dragon Slayer".to_owned(),
             archetype: WeaponArchetype::HeavyCrush,
-            base_hp: 120.0,
+            base_hp: 210.0,
             body_radius: 0.65,
             body_mass: 4.8,
             restitution: 0.65,
@@ -283,7 +283,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "colosseum_gladius".to_owned(),
             display_name: "Colosseum Gladius".to_owned(),
             archetype: WeaponArchetype::ChargeParry,
-            base_hp: 110.0,
+            base_hp: 200.0,
             body_radius: 0.58,
             body_mass: 2.8,
             restitution: 0.78,
@@ -313,7 +313,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "executioner_axe".to_owned(),
             display_name: "Executioner Axe".to_owned(),
             archetype: WeaponArchetype::BattleAxe,
-            base_hp: 118.0,
+            base_hp: 208.0,
             body_radius: 0.63,
             body_mass: 4.2,
             restitution: 0.68,
@@ -343,7 +343,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "primal_spear".to_owned(),
             display_name: "Primal Spear".to_owned(),
             archetype: WeaponArchetype::Spear,
-            base_hp: 105.0,
+            base_hp: 198.0,
             body_radius: 0.56,
             body_mass: 2.5,
             restitution: 0.78,
@@ -373,7 +373,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "aegis_shield".to_owned(),
             display_name: "Aegis Shield".to_owned(),
             archetype: WeaponArchetype::Shield,
-            base_hp: 145.0,
+            base_hp: 260.0,
             body_radius: 0.66,
             body_mass: 5.2,
             restitution: 0.72,
@@ -403,7 +403,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "titan_bow".to_owned(),
             display_name: "Titan Bow".to_owned(),
             archetype: WeaponArchetype::Bow,
-            base_hp: 96.0,
+            base_hp: 190.0,
             body_radius: 0.54,
             body_mass: 2.0,
             restitution: 0.88,
@@ -433,7 +433,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "arcane_wand".to_owned(),
             display_name: "Arcane Wand".to_owned(),
             archetype: WeaponArchetype::Wand,
-            base_hp: 94.0,
+            base_hp: 185.0,
             body_radius: 0.53,
             body_mass: 1.9,
             restitution: 0.88,

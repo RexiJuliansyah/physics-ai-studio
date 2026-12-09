@@ -126,10 +126,12 @@ fn arena_world_span_meters(arena: &ArenaConfig) -> (f32, f32) {
         if let PrefabKind::ColosseumRing {
             outer_radius,
             wall_thickness,
-            ..
+            segments,
         } = node.prefab
         {
-            let diameter = (outer_radius + wall_thickness * 0.6) * 2.0;
+            let segs = f32::from(segments.max(8));
+            let corner_r = outer_radius / (std::f32::consts::PI / segs).cos();
+            let diameter = (corner_r + wall_thickness * 0.45) * 2.0;
             max_ring_diameter = max_ring_diameter.max(diameter);
         }
     }

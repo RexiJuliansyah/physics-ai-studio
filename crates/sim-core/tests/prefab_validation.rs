@@ -11,17 +11,17 @@ fn prefab_port_snapping_resolves_deterministic_coordinates() {
     let compiled = validate_and_compile_arena(&config.arena).expect("default arena must be valid");
 
     let keys: Vec<&str> = compiled.prefabs.keys().map(String::as_str).collect();
-    assert_eq!(
-        keys,
-        vec!["center_cog", "ring_main", "spawn_east", "spawn_west"]
-    );
+    assert_eq!(keys, vec!["ring_main", "spawn_east", "spawn_west"]);
 
-    let cog = compiled
+    let ring = compiled
         .prefabs
-        .get("center_cog")
-        .expect("center_cog resolved");
-    assert!((cog.position[0] - 0.0).abs() <= 1e-5);
-    assert!((cog.position[1] - 0.0).abs() <= 1e-5);
+        .get("ring_main")
+        .expect("ring_main resolved");
+    assert!(
+        matches!(ring.prefab, PrefabKind::ColosseumRing { segments: 10, .. }),
+        "default colosseum must be a 10-sided decagon, got {:?}",
+        ring.prefab
+    );
 
     let west = compiled
         .prefabs
@@ -39,6 +39,17 @@ fn prefab_port_snapping_resolves_deterministic_coordinates() {
 #[test]
 fn prefab_validator_rejects_overlapping_prefabs() {
     let mut config = default_colosseum_match(48_209);
+    config.arena.nodes.push(PrefabNode {
+        id: "cog_a".to_owned(),
+        anchor_position: Some([0.0, 0.0]),
+        rotation_deg: 0.0,
+        prefab: PrefabKind::RotatingIronCog {
+            radius: 1.4,
+            teeth: 6,
+            angular_speed: 1.5,
+            contact_damage: 4.0,
+        },
+    });
     config.arena.nodes.push(PrefabNode {
         id: "rogue_cog".to_owned(),
         anchor_position: Some([0.8, 0.0]),
@@ -148,7 +159,7 @@ fn prefab_validator_rejects_cycles_and_invalid_ports() {
     // Duplicate node id
     let mut dup = default_colosseum_match(48_209);
     dup.arena.nodes.push(PrefabNode {
-        id: "center_cog".to_owned(),
+        id: "spawn_west".to_owned(),
         anchor_position: Some([0.0, 3.5]),
         rotation_deg: 0.0,
         prefab: PrefabKind::StoneSpawnPit {
@@ -175,10 +186,7 @@ fn prefab_validator_rejects_cycles_and_invalid_ports() {
         .arena
         .nodes
         .retain(|n| !matches!(n.prefab, PrefabKind::StoneSpawnPit { .. }));
-    no_spawn
-        .arena
-        .connections
-        .retain(|c| c.to_node == "center_cog");
+    no_spawn.arena.connections.clear();
     assert!(matches!(
         validate_and_compile_arena(&no_spawn.arena),
         Err(SimError::MissingSpawnPit)
@@ -214,7 +222,7 @@ fn prefab_validator_rejects_non_finite_and_invalid_contestants() {
 
     let mut wrong_spawn = default_colosseum_match(48_209);
     if let Some(first) = wrong_spawn.contestants.first_mut() {
-        first.spawn_node_id = "center_cog".to_owned();
+        first.spawn_node_id = "ring_main".to_owned();
     }
     assert!(matches!(
         validate_match_config(&wrong_spawn),

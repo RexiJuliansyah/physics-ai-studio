@@ -254,7 +254,7 @@ fn draw_arena_floor(
     arena: &ArenaConfig,
     prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
 ) {
-    let mut ring_info: Option<([f32; 2], f32, u16)> = None;
+    let mut ring_info: Option<([f32; 2], f32, f32, u16)> = None;
     for node in &arena.nodes {
         if let PrefabKind::ColosseumRing {
             outer_radius,
@@ -262,51 +262,72 @@ fn draw_arena_floor(
             ..
         } = node.prefab
         {
-            let pos = prefab_poses
+            let (pos, rot) = prefab_poses
                 .get(node.id.as_str())
-                .map_or([0.0, 0.0], |(p, _)| *p);
-            ring_info = Some((pos, outer_radius, segments));
+                .copied()
+                .unwrap_or(([0.0, 0.0], 0.0));
+            ring_info = Some((pos, rot, outer_radius, segments));
             break;
         }
     }
 
-    if let Some((center, outer_r, segments)) = ring_info {
-        let segs = segments.max(32);
-        // Outer ink halo + sunlit warm stone floor.
-        mesh.push_world_circle(cam, center, outer_r + 0.18, segs, ARENA_INK_OUTLINE);
-        mesh.push_world_circle(cam, center, outer_r, segs, ARENA_STONE_LIGHT);
-        // Subtle weathered concentric stone rings for grounded colosseum texture.
-        mesh.push_world_ring(
+    if let Some((center, rot, outer_apothem, segments)) = ring_info {
+        let segs = segments.max(8);
+        let half_step = PI / f32::from(segs);
+        let cos_half = half_step.cos().max(0.5);
+        let start_angle = rot + half_step;
+        let outer_corner_r = outer_apothem / cos_half;
+
+        // Outer ink halo + sunlit warm stone N-gon floor (exact 10-sided decagon by default).
+        mesh.push_world_polygon(
             cam,
             center,
-            outer_r * 0.62,
-            outer_r * 0.66,
+            outer_corner_r + 0.18 / cos_half,
             segs,
+            start_angle,
+            ARENA_INK_OUTLINE,
+        );
+        mesh.push_world_polygon(
+            cam,
+            center,
+            outer_corner_r,
+            segs,
+            start_angle,
+            ARENA_STONE_LIGHT,
+        );
+        // Subtle weathered concentric stone rings matching the polygon geometry.
+        mesh.push_world_polygon_ring(
+            cam,
+            center,
+            outer_corner_r * 0.62,
+            outer_corner_r * 0.66,
+            segs,
+            start_angle,
             with_alpha(ARENA_STONE_BASE, 0.75),
         );
-        mesh.push_world_ring(
+        mesh.push_world_polygon_ring(
             cam,
             center,
-            outer_r * 0.30,
-            outer_r * 0.33,
+            outer_corner_r * 0.30,
+            outer_corner_r * 0.33,
             segs,
+            start_angle,
             with_alpha(ARENA_STONE_BASE, 0.65),
         );
 
-        // Radial stone masonry grout lines.
-        let spokes: u16 = 12;
-        for i in 0..spokes {
-            let angle = (f32::from(i) / f32::from(spokes)) * TAU;
+        // Radial stone masonry grout lines pointing directly to the N polygon corners.
+        for i in 0..segs {
+            let angle = start_angle + (f32::from(i) / f32::from(segs)) * TAU;
             let (s, c) = angle.sin_cos();
             let a = [
-                center[0] + c * (outer_r * 0.33),
-                center[1] + s * (outer_r * 0.33),
+                center[0] + c * (outer_corner_r * 0.33),
+                center[1] + s * (outer_corner_r * 0.33),
             ];
             let b = [
-                center[0] + c * (outer_r * 0.96),
-                center[1] + s * (outer_r * 0.96),
+                center[0] + c * (outer_corner_r * 0.94),
+                center[1] + s * (outer_corner_r * 0.94),
             ];
-            mesh.push_world_segment(cam, a, b, 0.05, with_alpha(ARENA_STONE_SHADOW, 0.32));
+            mesh.push_world_segment(cam, a, b, 0.05, with_alpha(ARENA_STONE_SHADOW, 0.34));
         }
     } else {
         let hw = arena.width_meters * 0.5;
@@ -438,26 +459,39 @@ fn draw_arena_walls_and_hazards(
                 wall_thickness,
                 segments,
             } => {
-                let segs = segments.max(24);
+                let segs = segments.max(8);
+                let half_step = PI / f32::from(segs);
+                let cos_half = half_step.cos().max(0.5);
+                let start_angle = rot + half_step;
                 let inner_r = (outer_radius - wall_thickness).max(1.0);
-                // Thick dark ink outline around stone wall.
-                mesh.push_world_ring(
+                // Thick dark ink outline around beveled N-gon stone wall.
+                mesh.push_world_polygon_ring(
                     cam,
                     pos,
-                    inner_r - 0.10,
-                    outer_radius + 0.14,
+                    (inner_r - 0.10) / cos_half,
+                    (outer_radius + 0.14) / cos_half,
                     segs,
+                    start_angle,
                     ARENA_INK_OUTLINE,
                 );
                 // Weathered stone wall body.
-                mesh.push_world_ring(cam, pos, inner_r, outer_radius, segs, ARENA_STONE_SHADOW);
-                // Lit top stone bevel.
-                mesh.push_world_ring(
+                mesh.push_world_polygon_ring(
                     cam,
                     pos,
-                    inner_r + wall_thickness * 0.16,
-                    outer_radius - wall_thickness * 0.18,
+                    inner_r / cos_half,
+                    outer_radius / cos_half,
                     segs,
+                    start_angle,
+                    ARENA_STONE_SHADOW,
+                );
+                // Lit top stone bevel.
+                mesh.push_world_polygon_ring(
+                    cam,
+                    pos,
+                    (inner_r + wall_thickness * 0.16) / cos_half,
+                    (outer_radius - wall_thickness * 0.18) / cos_half,
+                    segs,
+                    start_angle,
                     ARENA_STONE_BASE,
                 );
             }

@@ -270,17 +270,19 @@ pub fn score_and_classify(input: &ScoreInput) -> (f32, SeedClassification) {
     let parry_score = 20.0 * (parries_f / 12.0).clamp(0.0, 1.0);
     let impact_score = 15.0 * (impacts_f / 14.0).clamp(0.0, 1.0);
 
-    // 3. Pacing / Shorts sweet spot (0..=25 pts; ideal 12s..=45s).
+    // 3. Pacing / Shorts sweet spot (0..=25 pts; ideal 35s..=45s).
     let (pacing_score, instant_ko_penalty) = if !input.has_winner {
         (0.0, 0.0)
     } else if duration < 5.0 {
         (0.0, 10.0)
-    } else if duration < 12.0 {
-        (25.0 * ((duration - 5.0) / 7.0), 0.0)
+    } else if duration < 10.0 {
+        (8.0 * ((duration - 5.0) / 5.0), 4.0)
+    } else if duration < 35.0 {
+        (8.0 + 17.0 * ((duration - 10.0) / 25.0), 0.0)
     } else if duration <= 45.0 {
         (25.0, 0.0)
     } else {
-        let tail_span = (max_duration - 45.0).max(15.0);
+        let tail_span = (max_duration - 45.0).max(20.0);
         let tail_frac = ((duration - 45.0) / tail_span).clamp(0.0, 1.0);
         (25.0 - 20.0 * tail_frac, 0.0)
     };
@@ -466,8 +468,11 @@ fn evaluate_seed(
 
 fn sort_reports_deterministically(reports: &mut [SeedReport]) {
     reports.sort_by(|a, b| {
+        let a_ideal = (35.0..=45.0).contains(&a.duration_secs);
+        let b_ideal = (35.0..=45.0).contains(&b.duration_secs);
         b.clutch_score
             .total_cmp(&a.clutch_score)
+            .then_with(|| b_ideal.cmp(&a_ideal))
             .then_with(|| b.total_parries.cmp(&a.total_parries))
             .then_with(|| a.seed.cmp(&b.seed))
     });

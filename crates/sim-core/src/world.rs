@@ -96,6 +96,14 @@ struct DynamicPrefabState {
     body_handle: RigidBodyHandle,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ArenaRingWall {
+    center: [f32; 2],
+    inner_apothem: f32,
+    rotation_rad: f32,
+    segments: u16,
+}
+
 /// Headless, deterministic 2D physics simulation world with weapon combat and sandboxed Rhai hooks.
 ///
 /// All entity registries use [`BTreeMap`] (zero `HashMap` iteration) and all randomness flows
@@ -106,7 +114,7 @@ pub struct SimulationWorld {
     initial_contestants: usize,
     arena_half_width: f32,
     arena_half_height: f32,
-    arena_ring: Option<([f32; 2], f32)>,
+    arena_ring: Option<ArenaRingWall>,
     cog_obstacles: BTreeMap<String, f32>,
     integration_parameters: IntegrationParameters,
     physics_pipeline: PhysicsPipeline,
@@ -210,10 +218,15 @@ impl SimulationWorld {
                 PrefabKind::ColosseumRing {
                     outer_radius,
                     wall_thickness,
-                    ..
+                    segments,
                 } => {
-                    let inner_r = (outer_radius - wall_thickness).max(1.0);
-                    arena_ring = Some((resolved.position, inner_r));
+                    let inner_apothem = (outer_radius - wall_thickness).max(1.0);
+                    arena_ring = Some(ArenaRingWall {
+                        center: resolved.position,
+                        inner_apothem,
+                        rotation_rad: resolved.rotation_rad,
+                        segments: segments.max(8),
+                    });
                 }
                 PrefabKind::RotatingIronCog { radius, .. } => {
                     cog_obstacles.insert(id.clone(), radius);
@@ -1243,16 +1256,19 @@ impl SimulationWorld {
             let mut sx = runner_pos[0] + dir[0] * spawn_offset;
             let mut sy = runner_pos[1] + dir[1] * spawn_offset;
 
-            // Keep spawn point inside the ring wall if the owner is pressed against the arena rim.
-            if let Some((ring_c, inner_r)) = self.arena_ring {
-                let dx = sx - ring_c[0];
-                let dy = sy - ring_c[1];
-                let dist = dx.hypot(dy);
-                let max_r = (inner_r - req.radius - 0.04).max(0.5);
-                if dist > max_r && dist > 1e-4 {
-                    let s = max_r / dist;
-                    sx = ring_c[0] + dx * s;
-                    sy = ring_c[1] + dy * s;
+            // Keep spawn point inside the regular N-gon wall half-planes if the owner hugs the rim.
+            if let Some(ring) = self.arena_ring {
+                let step = TAU / f32::from(ring.segments);
+                let max_proj = (ring.inner_apothem - req.radius - 0.04).max(0.5);
+                for idx in 0..ring.segments {
+                    let theta = ring.rotation_rad + f32::from(idx) * step;
+                    let (sin_t, cos_t) = theta.sin_cos();
+                    let proj = (sx - ring.center[0]) * cos_t + (sy - ring.center[1]) * sin_t;
+                    if proj > max_proj {
+                        let excess = proj - max_proj;
+                        sx -= cos_t * excess;
+                        sy -= sin_t * excess;
+                    }
                 }
             }
 
@@ -1476,23 +1492,42 @@ impl SimulationWorld {
                 continue;
             }
 
-            // 4. Check arena boundary (`ColosseumRing` inner circle or rectangular arena bounds).
-            if let Some((ring_c, inner_r)) = self.arena_ring {
-                let dx = next[0] - ring_c[0];
-                let dy = next[1] - ring_c[1];
-                let dist = dx.hypot(dy);
-                let max_r = (inner_r - proj.radius).max(0.5);
-                if dist >= max_r {
+            // 4. Check arena boundary (`ColosseumRing` N-sided polygon half-planes or rect bounds).
+            if let Some(ring) = self.arena_ring {
+                let step = TAU / f32::from(ring.segments);
+                let max_proj = (ring.inner_apothem - proj.radius).max(0.5);
+                let mut hit_face_normal: Option<[f32; 2]> = None;
+                let mut worst_excess = 0.0_f32;
+                for idx in 0..ring.segments {
+                    let theta = ring.rotation_rad + f32::from(idx) * step;
+                    let (sin_t, cos_t) = theta.sin_cos();
+                    let signed =
+                        (next[0] - ring.center[0]) * cos_t + (next[1] - ring.center[1]) * sin_t;
+                    if signed >= max_proj {
+                        let excess = signed - max_proj;
+                        if hit_face_normal.is_none() || excess > worst_excess {
+                            worst_excess = excess;
+                            hit_face_normal = Some([-cos_t, -sin_t]);
+                        }
+                    }
+                }
+                if let Some(inward) = hit_face_normal {
                     if proj.remaining_bounces > 0 {
-                        let inward = normalize_or_fallback(-dx, -dy);
                         let reflected = reflect_velocity([proj.vx, proj.vy], inward);
                         proj.vx = reflected[0];
                         proj.vy = reflected[1];
-                        let clamped_r = (max_r - 0.03).max(0.2);
-                        next = [
-                            ring_c[0] - inward[0] * clamped_r,
-                            ring_c[1] - inward[1] * clamped_r,
-                        ];
+                        // Push cleanly inside all polygon half-planes so corners never trap orbs.
+                        for idx in 0..ring.segments {
+                            let theta = ring.rotation_rad + f32::from(idx) * step;
+                            let (sin_t, cos_t) = theta.sin_cos();
+                            let signed = (next[0] - ring.center[0]) * cos_t
+                                + (next[1] - ring.center[1]) * sin_t;
+                            if signed > max_proj - 0.03 {
+                                let push = signed - (max_proj - 0.03);
+                                next[0] -= cos_t * push;
+                                next[1] -= sin_t * push;
+                            }
+                        }
                         proj.remaining_bounces -= 1;
                     } else {
                         continue;

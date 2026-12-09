@@ -248,7 +248,8 @@ fn spawn_projectile_and_deal_bonus_damage_sanitization_and_caps()
 #[test]
 fn arcane_orb_bounces_off_walls_and_projectile_can_be_parried_and_ignores_owner()
 -> Result<(), Box<dyn std::error::Error>> {
-    // 1. ArcaneOrb wall bounce test: single orb with 3 bounces aimed outward reflects deterministically.
+    // 1. ArcaneOrb wall bounce test: 3-orb fanned volley ensures outer orbs clear the opponent
+    // and reflect cleanly off the 10-sided decagon arena walls.
     let mut bounce_cfg = build_duel_match(48_243, "arcane_wand", "aegis_shield")?;
     bounce_cfg.contestants[0].weapon.base_hp = 500.0;
     bounce_cfg.contestants[1].weapon.base_hp = 500.0;
@@ -258,14 +259,15 @@ fn arcane_orb_bounces_off_walls_and_projectile_can_be_parried_and_ignores_owner(
              if t != 1 {\n\
                  return;\n\
              }\n\
-             ctx.spawn_projectile(\"arcane_orb\", 20.0, 6.0, 0.25, 240, 3);\n\
+             ctx.spawn_projectile(\"arcane_orb\", 22.0, 6.0, 0.25, 240, 3);\n\
+             ctx.spawn_projectile(\"arcane_orb\", 22.0, 6.0, 0.25, 240, 3);\n\
+             ctx.spawn_projectile(\"arcane_orb\", 22.0, 6.0, 0.25, 240, 3);\n\
          }\n"
         .to_owned(),
     );
     bounce_cfg.contestants[1].weapon.script_source = None;
 
     let mut bounce_world = SimulationWorld::try_new(&bounce_cfg)?;
-    let mut initial_bounces: Option<u8> = None;
     let mut saw_bounce_decrement = false;
     let mut owner_hit_self = false;
 
@@ -282,17 +284,13 @@ fn arcane_orb_bounces_off_walls_and_projectile_can_be_parried_and_ignores_owner(
                 owner_hit_self = true;
             }
         }
-        if let Some(orb) = snap
+        if snap
             .projectiles
             .iter()
-            .find(|p| p.kind == ProjectileKind::ArcaneOrb)
+            .any(|p| p.kind == ProjectileKind::ArcaneOrb && p.remaining_bounces < 3)
         {
-            if initial_bounces.is_none() {
-                initial_bounces = Some(orb.remaining_bounces);
-            } else if initial_bounces.is_some_and(|init| orb.remaining_bounces < init) {
-                saw_bounce_decrement = true;
-                break;
-            }
+            saw_bounce_decrement = true;
+            break;
         }
     }
     assert!(
@@ -341,6 +339,109 @@ fn arcane_orb_bounces_off_walls_and_projectile_can_be_parried_and_ignores_owner(
     assert!(
         saw_projectile_parry,
         "opponent spinning blade must be able to parry incoming projectiles and emit SimEvent::Parry"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn decagon_arena_has_zero_obstacles_scaled_hp_and_deterministic_wall_bounces()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::{PrefabKind, ScoreInput, default_colosseum_match, score_and_classify};
+
+    // 1. Default colosseum & build_duel_match use a 10-sided decagon with 0 RotatingIronCog obstacles.
+    let default_cfg = default_colosseum_match(48_209);
+    let duel_cfg = build_duel_match(48_243, "titan_bow", "arcane_wand")?;
+    for cfg in [&default_cfg, &duel_cfg] {
+        let has_decagon = cfg
+            .arena
+            .nodes
+            .iter()
+            .any(|n| matches!(n.prefab, PrefabKind::ColosseumRing { segments: 10, .. }));
+        assert!(
+            has_decagon,
+            "arena must use a 10-sided decagon ColosseumRing"
+        );
+        let obstacle_count = cfg
+            .arena
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.prefab, PrefabKind::RotatingIronCog { .. }))
+            .count();
+        assert_eq!(obstacle_count, 0, "default colosseum must have 0 obstacles");
+        assert!(
+            cfg.max_duration_secs >= 65.0,
+            "max_duration_secs must allow 45s+ duels without premature timeout"
+        );
+    }
+
+    // 2. All 8 starter weapons have scaled HP in the expected 35-45s Shorts bands.
+    for weapon in starter_weapon_catalog() {
+        match weapon.id.as_str() {
+            "aegis_shield" => assert!(
+                (250.0..=270.0).contains(&weapon.base_hp),
+                "tank HP out of range: {}",
+                weapon.base_hp
+            ),
+            "titan_bow" | "arcane_wand" => assert!(
+                (180.0..=195.0).contains(&weapon.base_hp),
+                "ranged HP out of range for {}: {}",
+                weapon.id,
+                weapon.base_hp
+            ),
+            _ => assert!(
+                (195.0..=215.0).contains(&weapon.base_hp),
+                "melee HP out of range for {}: {}",
+                weapon.id,
+                weapon.base_hp
+            ),
+        }
+    }
+
+    // 3. Seed Hunter pacing ranks 35-45s duels strictly higher than 15s duels.
+    let base_input = ScoreInput {
+        has_winner: true,
+        winner_hp_ratio: 0.15,
+        duration_secs: 15.0,
+        max_duration_secs: 90.0,
+        total_parries: 8,
+        total_impacts: 10,
+        script_warning_count: 0,
+        ultimate_activations: 2,
+        winner_comeback_ultimate: false,
+    };
+    let (short_score, _) = score_and_classify(&base_input);
+    let (ideal_score, _) = score_and_classify(&ScoreInput {
+        duration_secs: 40.0,
+        ..base_input
+    });
+    assert!(
+        ideal_score > short_score,
+        "40s Shorts pacing ({ideal_score}) must score higher than 15s ({short_score})"
+    );
+
+    // 4. Dual-thread determinism of decagon wall reflections for ArcaneOrb + Arrow despawn.
+    let mut cfg = build_duel_match(52_002, "titan_bow", "arcane_wand")?;
+    cfg.rules.ultimates_enabled = true;
+    let cfg_a = cfg.clone();
+    let cfg_b = cfg;
+    let run = |c: MatchConfig| -> Result<String, SimError> {
+        let mut w = SimulationWorld::try_new(&c)?;
+        for _ in 0..1_200 {
+            let s = w.step_tick();
+            if s.stats.is_finished {
+                break;
+            }
+        }
+        Ok(w.state_hash_sha256())
+    };
+    let ha = thread::spawn(move || run(cfg_a));
+    let hb = thread::spawn(move || run(cfg_b));
+    let hash_a = ha.join().map_err(|_| "thread A panicked")??;
+    let hash_b = hb.join().map_err(|_| "thread B panicked")??;
+    assert_eq!(
+        hash_a, hash_b,
+        "decagon projectile simulation must be bit-identical"
     );
 
     Ok(())

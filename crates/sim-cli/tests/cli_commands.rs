@@ -68,7 +68,7 @@ fn cli_validate_command_accepts_valid_match_and_rejects_invalid_match() {
     let mut invalid_cfg = default_colosseum_match(48_209);
     invalid_cfg.arena.nodes.push(PrefabNode {
         id: "overlap_cog".to_owned(),
-        anchor_position: Some([0.5, 0.0]),
+        anchor_position: Some([-3.5, 0.0]),
         rotation_deg: 0.0,
         prefab: PrefabKind::RotatingIronCog {
             radius: 1.5,

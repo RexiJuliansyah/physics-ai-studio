@@ -57,9 +57,12 @@ fn parallel_hunt_is_deterministic_and_replay_matches_hash() {
         let Some(b) = pair.get(1) else {
             panic!("missing second element in pair");
         };
+        let a_ideal = (35.0..=45.0).contains(&a.duration_secs);
+        let b_ideal = (35.0..=45.0).contains(&b.duration_secs);
         let ordering = b
             .clutch_score
             .total_cmp(&a.clutch_score)
+            .then_with(|| b_ideal.cmp(&a_ideal))
             .then_with(|| b.total_parries.cmp(&a.total_parries))
             .then_with(|| a.seed.cmp(&b.seed));
         assert!(

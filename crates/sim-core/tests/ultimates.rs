@@ -240,10 +240,18 @@ fn schema_validation_rejects_invalid_ultimate_spec() {
 fn legacy_json_without_ultimate_fields_matches_default_off_hash()
 -> Result<(), Box<dyn std::error::Error>> {
     let legacy: MatchConfig = serde_json::from_str(LEGACY_COLOSSEUM_JSON)?;
-    let starter = default_colosseum_match(48_209);
+    let mut annotated_off = legacy.clone();
+    annotated_off.rules.ultimates_enabled = false;
+    for contestant in &mut annotated_off.contestants {
+        contestant.weapon.passive = Some(PassiveSkillSpec {
+            name: "Legacy Passive".to_owned(),
+            hud_tag: Some("DMG".to_owned()),
+        });
+        contestant.weapon.ultimate = Some(UltimateSkillSpec::default());
+    }
 
     let mut world_legacy = SimulationWorld::try_new(&legacy)?;
-    let mut world_starter = SimulationWorld::try_new(&starter)?;
+    let mut world_starter = SimulationWorld::try_new(&annotated_off)?;
 
     for _ in 0..1_800 {
         let snap_l = world_legacy.step_tick();

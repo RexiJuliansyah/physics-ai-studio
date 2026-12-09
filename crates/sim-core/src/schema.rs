@@ -358,18 +358,7 @@ pub(crate) fn default_colosseum_arena() -> ArenaConfig {
                 prefab: PrefabKind::ColosseumRing {
                     outer_radius: 6.5,
                     wall_thickness: 0.5,
-                    segments: 24,
-                },
-            },
-            PrefabNode {
-                id: "center_cog".to_owned(),
-                anchor_position: None,
-                rotation_deg: 0.0,
-                prefab: PrefabKind::RotatingIronCog {
-                    radius: 1.4,
-                    teeth: 8,
-                    angular_speed: 2.2,
-                    contact_damage: 6.0,
+                    segments: 10,
                 },
             },
             PrefabNode {
@@ -392,12 +381,6 @@ pub(crate) fn default_colosseum_arena() -> ArenaConfig {
             },
         ],
         connections: vec![
-            PortConnection {
-                from_node: "ring_main".to_owned(),
-                from_port: "center".to_owned(),
-                to_node: "center_cog".to_owned(),
-                to_port: "entry_port".to_owned(),
-            },
             PortConnection {
                 from_node: "ring_main".to_owned(),
                 from_port: "west_bay".to_owned(),
@@ -424,7 +407,7 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
                 id: "dragon_greatsword".to_owned(),
                 display_name: "Dragon Slayer".to_owned(),
                 archetype: WeaponArchetype::HeavyCrush,
-                base_hp: 120.0,
+                base_hp: 210.0,
                 body_radius: 0.65,
                 body_mass: 4.8,
                 restitution: 0.65,
@@ -459,7 +442,7 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
                 id: "demon_katana".to_owned(),
                 display_name: "Demon Katana".to_owned(),
                 archetype: WeaponArchetype::RapidSlash,
-                base_hp: 100.0,
+                base_hp: 195.0,
                 body_radius: 0.55,
                 body_mass: 2.1,
                 restitution: 0.85,

@@ -914,15 +914,17 @@ fn ultimate_two_line_banners_show_two_rows_clear_arena_and_hide_when_off()
         };
         let card_w = (width_f - margin * 2.0 - gap) / 2.0;
 
-        // Ring geometry (world ring centre -> screen px + outer ink halo radius).
-        let (ring_id, ring_outer_r) = cfg
+        // Ring geometry (world ring centre -> screen px + outer decagon corner halo radius).
+        let (ring_id, ring_outer_r, ring_segments) = cfg
             .arena
             .nodes
             .iter()
             .find_map(|node| match node.prefab {
-                PrefabKind::ColosseumRing { outer_radius, .. } => {
-                    Some((node.id.as_str(), outer_radius))
-                }
+                PrefabKind::ColosseumRing {
+                    outer_radius,
+                    segments,
+                    ..
+                } => Some((node.id.as_str(), outer_radius, segments)),
                 _ => None,
             })
             .ok_or("arena must contain a ColosseumRing")?;
@@ -932,7 +934,10 @@ fn ultimate_two_line_banners_show_two_rows_clear_arena_and_hide_when_off()
             .find(|p| p.id == ring_id)
             .map_or([0.0, 0.0], |p| p.position);
         let ring_center_px = cam.world_to_screen_px(ring_center_world);
-        let ring_halo_px = (ring_outer_r + 0.18) * cam.effective_ppm();
+        let cos_half = (std::f32::consts::PI / f32::from(ring_segments.max(8)))
+            .cos()
+            .max(0.5);
+        let ring_halo_px = ((ring_outer_r + 0.18) / cos_half) * cam.effective_ppm();
 
         for idx in 0_usize..2 {
             let card_x = margin + (idx as f32) * (card_w + gap);
