@@ -1,9 +1,13 @@
 //! Zero-`unsafe` 2D vector mesh builder for cel-shaded geometry, particles, and crisp HUD glyphs.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_4, TAU};
+
+use sim_core::WeaponArchetype;
 
 use crate::camera::Camera2D;
-use crate::palette::LinearColor;
+use crate::palette::{
+    ARENA_INK_OUTLINE, ARENA_IRON_BASE, ARENA_IRON_HIGHLIGHT, LinearColor, ON_SURFACE, PRIMARY,
+};
 
 /// Byte stride of a single vertex (`position: [f32; 2]` + `color: [f32; 4]`).
 pub const VERTEX_STRIDE_BYTES: usize = 24;
@@ -95,6 +99,292 @@ impl MeshBuilder {
         let v3 = self.push_ndc_vertex(cam.screen_px_to_ndc([x, y + h]), color);
         self.push_triangle(v0, v1, v2);
         self.push_triangle(v0, v2, v3);
+    }
+
+    /// Draws a rotated rectangle in screen pixel coordinates (`+Y` down).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_screen_oriented_rect(
+        &mut self,
+        cam: Camera2D,
+        center_px: [f32; 2],
+        half_len_px: f32,
+        half_thick_px: f32,
+        angle_rad: f32,
+        color: LinearColor,
+    ) {
+        if half_len_px <= 0.0 || half_thick_px <= 0.0 {
+            return;
+        }
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let corners = [
+            [-half_len_px, -half_thick_px],
+            [half_len_px, -half_thick_px],
+            [half_len_px, half_thick_px],
+            [-half_len_px, half_thick_px],
+        ];
+        let mut idx = [0_u32; 4];
+        for (slot, local) in idx.iter_mut().zip(corners) {
+            let sx = center_px[0] + local[0] * cos_a - local[1] * sin_a;
+            let sy = center_px[1] + local[0] * sin_a + local[1] * cos_a;
+            *slot = self.push_ndc_vertex(cam.screen_px_to_ndc([sx, sy]), color);
+        }
+        self.push_triangle(idx[0], idx[1], idx[2]);
+        self.push_triangle(idx[0], idx[2], idx[3]);
+    }
+
+    /// Draws a procedural 2D vector weapon icon badge inside `(x, y, size, size)` matching `archetype`.
+    ///
+    /// Every [`WeaponArchetype`] has a distinct silhouette, with `ChargeParry` also serving as a
+    /// clean balanced default fallback for custom weapon names.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn push_weapon_icon_badge(
+        &mut self,
+        cam: Camera2D,
+        x: f32,
+        y: f32,
+        size: f32,
+        archetype: WeaponArchetype,
+        accent: LinearColor,
+    ) {
+        if size <= 4.0 {
+            return;
+        }
+        let cx = x + size * 0.5;
+        let cy = y + size * 0.5;
+        // Diagonal bottom-left -> top-right angle in screen space (+Y down).
+        let angle = -FRAC_PI_4;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let to_screen = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                cx + (lx * cos_a - ly * sin_a) * size,
+                cy + (lx * sin_a + ly * cos_a) * size,
+            ]
+        };
+
+        match archetype {
+            WeaponArchetype::RapidSlash => {
+                // Slender curved katana silhouette + circular tsuba + wrapped handle.
+                let outline = size * 0.045;
+                // Handle (bottom-left)
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.26, 0.01),
+                    size * 0.14 + outline,
+                    size * 0.045 + outline,
+                    angle,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.26, 0.01),
+                    size * 0.14,
+                    size * 0.042,
+                    angle,
+                    ARENA_IRON_BASE,
+                );
+                // Tsuba guard
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.11, 0.0),
+                    size * 0.032 + outline,
+                    size * 0.105 + outline,
+                    angle,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.11, 0.0),
+                    size * 0.028,
+                    size * 0.095,
+                    angle,
+                    PRIMARY,
+                );
+                // Curved blade (two angled segments for subtle katana curve)
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.08, -0.01),
+                    size * 0.19 + outline,
+                    size * 0.042 + outline,
+                    angle - 0.05,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.27, -0.045),
+                    size * 0.14 + outline,
+                    size * 0.032 + outline,
+                    angle - 0.14,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.08, -0.01),
+                    size * 0.19,
+                    size * 0.038,
+                    angle - 0.05,
+                    ON_SURFACE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.27, -0.045),
+                    size * 0.135,
+                    size * 0.028,
+                    angle - 0.14,
+                    ON_SURFACE,
+                );
+                // Spine accent along blade back
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.10, 0.015),
+                    size * 0.18,
+                    size * 0.016,
+                    angle - 0.06,
+                    accent,
+                );
+            }
+            WeaponArchetype::HeavyCrush => {
+                // Broad greatsword silhouette + wide crossguard + heavy pommel.
+                let outline = size * 0.045;
+                // Pommel & grip
+                self.push_screen_circle(
+                    cam,
+                    to_screen(-0.37, 0.0),
+                    size * 0.065 + outline,
+                    12,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.26, 0.0),
+                    size * 0.12 + outline,
+                    size * 0.045 + outline,
+                    angle,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.26, 0.0),
+                    size * 0.12,
+                    size * 0.04,
+                    angle,
+                    ARENA_IRON_BASE,
+                );
+                self.push_screen_circle(cam, to_screen(-0.37, 0.0), size * 0.055, 12, accent);
+                // Prominent crossguard
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.12, 0.0),
+                    size * 0.045 + outline,
+                    size * 0.18 + outline,
+                    angle,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.12, 0.0),
+                    size * 0.04,
+                    size * 0.165,
+                    angle,
+                    accent,
+                );
+                // Broad blade body + tapered point
+                let blade_pts = [
+                    to_screen(-0.08, -0.095),
+                    to_screen(0.24, -0.085),
+                    to_screen(0.41, 0.0),
+                    to_screen(0.24, 0.085),
+                    to_screen(-0.08, 0.095),
+                ];
+                let outline_pts = [
+                    to_screen(-0.10, -0.13),
+                    to_screen(0.25, -0.12),
+                    to_screen(0.45, 0.0),
+                    to_screen(0.25, 0.12),
+                    to_screen(-0.10, 0.13),
+                ];
+                self.push_screen_pentagon(cam, outline_pts, ARENA_INK_OUTLINE);
+                self.push_screen_pentagon(cam, blade_pts, ARENA_IRON_HIGHLIGHT);
+                // Center fuller ridge
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.11, 0.0),
+                    size * 0.17,
+                    size * 0.022,
+                    angle,
+                    ON_SURFACE,
+                );
+            }
+            WeaponArchetype::ChargeParry => {
+                // Balanced gladius / colosseum blade (also clean default fallback).
+                let outline = size * 0.045;
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.27, 0.0),
+                    size * 0.12 + outline,
+                    size * 0.042 + outline,
+                    angle,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.27, 0.0),
+                    size * 0.12,
+                    size * 0.038,
+                    angle,
+                    ARENA_IRON_BASE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.13, 0.0),
+                    size * 0.038 + outline,
+                    size * 0.13 + outline,
+                    angle,
+                    ARENA_INK_OUTLINE,
+                );
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(-0.13, 0.0),
+                    size * 0.034,
+                    size * 0.12,
+                    angle,
+                    PRIMARY,
+                );
+                let outline_pts = [
+                    to_screen(-0.10, -0.105),
+                    to_screen(0.22, -0.095),
+                    to_screen(0.43, 0.0),
+                    to_screen(0.22, 0.095),
+                    to_screen(-0.10, 0.105),
+                ];
+                let blade_pts = [
+                    to_screen(-0.08, -0.072),
+                    to_screen(0.21, -0.064),
+                    to_screen(0.39, 0.0),
+                    to_screen(0.21, 0.064),
+                    to_screen(-0.08, 0.072),
+                ];
+                self.push_screen_pentagon(cam, outline_pts, ARENA_INK_OUTLINE);
+                self.push_screen_pentagon(cam, blade_pts, ARENA_IRON_HIGHLIGHT);
+                self.push_screen_oriented_rect(
+                    cam,
+                    to_screen(0.10, 0.0),
+                    size * 0.16,
+                    size * 0.02,
+                    angle,
+                    accent,
+                );
+            }
+        }
+    }
+
+    fn push_screen_pentagon(&mut self, cam: Camera2D, pts: [[f32; 2]; 5], color: LinearColor) {
+        let mut idx = [0_u32; 5];
+        for (slot, pt) in idx.iter_mut().zip(pts) {
+            *slot = self.push_ndc_vertex(cam.screen_px_to_ndc(pt), color);
+        }
+        self.push_triangle(idx[0], idx[1], idx[3]);
+        self.push_triangle(idx[0], idx[3], idx[4]);
+        self.push_triangle(idx[1], idx[2], idx[3]);
     }
 
     /// Draws a filled circle in screen pixel coordinates.
@@ -242,6 +532,288 @@ impl MeshBuilder {
         self.push_triangle(idx[1], idx[2], idx[3]);
     }
 
+    /// Draws a world-space quad with independent per-vertex colors (used for smooth slash trails).
+    pub fn push_world_quad_gradient(
+        &mut self,
+        cam: Camera2D,
+        pts_m: [[f32; 2]; 4],
+        colors: [LinearColor; 4],
+    ) {
+        let mut idx = [0_u32; 4];
+        for (slot, (pt, col)) in idx.iter_mut().zip(pts_m.into_iter().zip(colors)) {
+            *slot = self.push_ndc_vertex(cam.world_to_ndc(pt), col);
+        }
+        self.push_triangle(idx[0], idx[1], idx[2]);
+        self.push_triangle(idx[0], idx[2], idx[3]);
+    }
+
+    /// Draws a slender curved Demon Katana blade with tsuba handguard and wrapped handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_katana_blade(
+        &mut self,
+        cam: Camera2D,
+        origin_m: [f32; 2],
+        start_offset_m: f32,
+        length_m: f32,
+        half_thick_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                origin_m[0] + lx * cos_a - ly * sin_a,
+                origin_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let outline = 0.08_f32;
+        let slim_ht = (half_thick_m * 0.78).max(0.055);
+        let x0 = start_offset_m;
+        let x_mid = x0 + length_m * 0.56;
+        let x_tip = x0 + length_m;
+        let curve_mid = slim_ht * 0.65;
+        let curve_tip = slim_ht * 2.1;
+
+        // 1. Dark ink outline for curved katana blade + tsuba + handle.
+        let handle_cx = x0 - 0.16;
+        self.push_world_oriented_rect(
+            cam,
+            to_world(handle_cx, 0.0),
+            0.22 + outline,
+            slim_ht * 0.9 + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x0 + 0.04, 0.0),
+            0.055 + outline,
+            slim_ht * 2.4 + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_curved_blade_poly(
+            cam,
+            to_world,
+            x0,
+            x_mid,
+            x_tip + outline * 1.1,
+            slim_ht + outline,
+            curve_mid,
+            curve_tip,
+            ARENA_INK_OUTLINE,
+        );
+
+        // 2. Wrapped dark iron handle + forged gold tsuba.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(handle_cx, 0.0),
+            0.21,
+            slim_ht * 0.85,
+            angle_rad,
+            ARENA_IRON_BASE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x0 + 0.04, 0.0),
+            0.05,
+            slim_ht * 2.3,
+            angle_rad,
+            PRIMARY,
+        );
+
+        // 3. Curved silver-white katana blade + accent spine ridge.
+        self.push_world_curved_blade_poly(
+            cam,
+            to_world,
+            x0 + 0.04,
+            x_mid,
+            x_tip,
+            slim_ht,
+            curve_mid,
+            curve_tip,
+            ON_SURFACE,
+        );
+        self.push_world_curved_blade_poly(
+            cam,
+            to_world,
+            x0 + 0.06,
+            x_mid,
+            x_tip - 0.10,
+            slim_ht * 0.45,
+            curve_mid - slim_ht * 0.45,
+            curve_tip - slim_ht * 0.45,
+            accent,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_world_curved_blade_poly(
+        &mut self,
+        cam: Camera2D,
+        to_world: impl Fn(f32, f32) -> [f32; 2],
+        x0: f32,
+        x_mid: f32,
+        x_tip: f32,
+        ht: f32,
+        curve_mid: f32,
+        curve_tip: f32,
+        color: LinearColor,
+    ) {
+        let pts = [
+            to_world(x0, -ht),
+            to_world(x_mid, -ht * 0.90 + curve_mid),
+            to_world(x_tip, curve_tip),
+            to_world(x_mid, ht * 0.90 + curve_mid),
+            to_world(x0, ht),
+        ];
+        let mut idx = [0_u32; 5];
+        for (slot, pt) in idx.iter_mut().zip(pts) {
+            *slot = self.push_ndc_vertex(cam.world_to_ndc(pt), color);
+        }
+        self.push_triangle(idx[0], idx[1], idx[3]);
+        self.push_triangle(idx[0], idx[3], idx[4]);
+        self.push_triangle(idx[1], idx[2], idx[3]);
+    }
+
+    /// Draws a broad, heavy Dragon Slayer greatsword with prominent crossguard, fuller, and pommel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_greatsword_blade(
+        &mut self,
+        cam: Camera2D,
+        origin_m: [f32; 2],
+        start_offset_m: f32,
+        length_m: f32,
+        half_thick_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+    ) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
+            [
+                origin_m[0] + lx * cos_a - ly * sin_a,
+                origin_m[1] + lx * sin_a + ly * cos_a,
+            ]
+        };
+        let outline = 0.095_f32;
+        let broad_ht = (half_thick_m * 1.25).max(0.14);
+        let x0 = start_offset_m;
+
+        // 1. Dark ink silhouette for crossguard + broad tapered blade.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x0 + 0.04, 0.0),
+            0.09 + outline,
+            broad_ht * 2.15 + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_blade(
+            cam,
+            origin_m,
+            x0,
+            length_m + outline * 1.15,
+            broad_ht + outline,
+            angle_rad,
+            ARENA_INK_OUTLINE,
+        );
+
+        // 2. Prominent forged crossguard in fighter accent.
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x0 + 0.04, 0.0),
+            0.085,
+            broad_ht * 2.05,
+            angle_rad,
+            accent,
+        );
+
+        // 3. Broad steel blade + bright beveled center fuller.
+        self.push_world_blade(
+            cam,
+            origin_m,
+            x0 + 0.05,
+            length_m,
+            broad_ht,
+            angle_rad,
+            ARENA_IRON_HIGHLIGHT,
+        );
+        self.push_world_blade(
+            cam,
+            origin_m,
+            x0 + 0.10,
+            length_m * 0.84,
+            broad_ht * 0.42,
+            angle_rad,
+            ON_SURFACE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x0 + length_m * 0.40, 0.0),
+            length_m * 0.30,
+            broad_ht * 0.16,
+            angle_rad,
+            accent,
+        );
+    }
+
+    /// Draws `@kurok2d`-style sharp angled white eye silhouettes inside a circular fighter body.
+    pub fn push_world_kurok_eyes(
+        &mut self,
+        cam: Camera2D,
+        center_m: [f32; 2],
+        body_radius_m: f32,
+        look_offset_m: [f32; 2],
+    ) {
+        let r = body_radius_m;
+        let ox = center_m[0] + look_offset_m[0];
+        let oy = center_m[1] + look_offset_m[1];
+        let eye_dx = r * 0.30;
+        let eye_y = oy - r * 0.04;
+        let half_w = r * 0.19;
+        let half_h = r * 0.11;
+        let slant = r * 0.09;
+
+        // Left sharp inward-slanted eye (outer-top -> inner-bottom).
+        let left_outline = [
+            [ox - eye_dx - half_w - 0.03, eye_y + half_h + slant + 0.03],
+            [ox - eye_dx + half_w + 0.03, eye_y + half_h - slant + 0.03],
+            [ox - eye_dx + half_w * 0.72 + 0.03, eye_y - half_h - 0.03],
+            [
+                ox - eye_dx - half_w * 0.65 - 0.03,
+                eye_y - half_h + slant * 0.45 - 0.03,
+            ],
+        ];
+        let left_white = [
+            [ox - eye_dx - half_w, eye_y + half_h + slant],
+            [ox - eye_dx + half_w, eye_y + half_h - slant],
+            [ox - eye_dx + half_w * 0.72, eye_y - half_h],
+            [ox - eye_dx - half_w * 0.65, eye_y - half_h + slant * 0.45],
+        ];
+
+        // Right sharp inward-slanted eye (mirrored).
+        let right_outline = [
+            [ox + eye_dx - half_w - 0.03, eye_y + half_h - slant + 0.03],
+            [ox + eye_dx + half_w + 0.03, eye_y + half_h + slant + 0.03],
+            [
+                ox + eye_dx + half_w * 0.65 + 0.03,
+                eye_y - half_h + slant * 0.45 - 0.03,
+            ],
+            [ox + eye_dx - half_w * 0.72 - 0.03, eye_y - half_h - 0.03],
+        ];
+        let right_white = [
+            [ox + eye_dx - half_w, eye_y + half_h - slant],
+            [ox + eye_dx + half_w, eye_y + half_h + slant],
+            [ox + eye_dx + half_w * 0.65, eye_y - half_h + slant * 0.45],
+            [ox + eye_dx - half_w * 0.72, eye_y - half_h],
+        ];
+
+        self.push_world_quad_gradient(cam, left_outline, [ARENA_INK_OUTLINE; 4]);
+        self.push_world_quad_gradient(cam, right_outline, [ARENA_INK_OUTLINE; 4]);
+        self.push_world_quad_gradient(cam, left_white, [ON_SURFACE; 4]);
+        self.push_world_quad_gradient(cam, right_white, [ON_SURFACE; 4]);
+    }
+
     /// Draws a world-space line segment with a given thickness in meters.
     pub fn push_world_segment(
         &mut self,
@@ -260,6 +832,17 @@ impl MeshBuilder {
         let mid = [f32::midpoint(a_m[0], b_m[0]), f32::midpoint(a_m[1], b_m[1])];
         let angle = dy.atan2(dx);
         self.push_world_oriented_rect(cam, mid, len * 0.5, thickness_m * 0.5, angle, color);
+    }
+
+    /// Returns the exact screen-space pixel width of `text` rendered at `pixel_size`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn screen_text_width(text: &str, pixel_size: f32) -> f32 {
+        let char_count = text.chars().count();
+        if char_count == 0 {
+            return 0.0;
+        }
+        (char_count as f32) * (pixel_size * 6.0) - pixel_size
     }
 
     /// Draws crisp blocky comic/HUD ASCII text centered horizontally at `center_x_px`, top at `top_y_px`.
@@ -301,7 +884,7 @@ impl MeshBuilder {
             let glyph = glyph_5x7(ch.to_ascii_uppercase());
             let gx = start_x_px + (i as f32) * step_x;
             if let Some(outline_color) = outline {
-                let pad = (pixel_size * 0.35).max(1.5);
+                let pad = (pixel_size * 0.45).max(2.0);
                 for (row_idx, row_bits) in glyph.iter().enumerate() {
                     for col_idx in 0..5_u8 {
                         if (row_bits >> (4 - col_idx)) & 1 == 1 {

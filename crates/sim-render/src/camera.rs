@@ -14,6 +14,8 @@ pub struct Camera2D {
     pub width_px: f32,
     /// Target viewport height in pixels.
     pub height_px: f32,
+    /// Screen-space pixel anchor `[cx, cy]` corresponding to `center_meters`.
+    pub screen_center_px: [f32; 2],
     /// Camera center in world meters (`[x, y]`).
     pub center_meters: [f32; 2],
     /// Isotropic zoom multiplier over `PIXELS_PER_METER` (`pixels = meters * PIXELS_PER_METER * zoom`).
@@ -37,9 +39,18 @@ impl Camera2D {
         let (arena_width_m, arena_height_m) = arena_world_span_meters(arena);
 
         // Reserve clean top/bottom HUD margins so bars and banners never cover the colosseum ring.
-        let (viewport_width_px, viewport_height_px) = match config.aspect {
-            AspectRatio::Widescreen16x9 => (width_px * 0.88, height_px * 0.78),
-            AspectRatio::Vertical9x16 => (width_px * 0.92, height_px * 0.62),
+        // For 9:16 Shorts (`1080x1920`), center the circular arena at y=916 so it sits cleanly
+        // between the top HUD cards (`y<=436`) and the stats pill (`y=1404..1476`), preserving
+        // an unobstructed 22% bottom YouTube Shorts UI safe zone (`y>=1498`).
+        let (viewport_width_px, viewport_height_px, screen_center_px) = match config.aspect {
+            AspectRatio::Widescreen16x9 => (
+                width_px * 0.88,
+                height_px * 0.78,
+                [width_px * 0.5, height_px * 0.5],
+            ),
+            AspectRatio::Vertical9x16 => {
+                (width_px * 0.86, height_px * 0.46, [width_px * 0.5, 916.0])
+            }
         };
 
         let zoom_x = viewport_width_px / (arena_width_m.max(4.0) * PIXELS_PER_METER);
@@ -49,6 +60,7 @@ impl Camera2D {
         Self {
             width_px,
             height_px,
+            screen_center_px,
             center_meters: [0.0, 0.0],
             zoom,
             shake_offset_px: [0.0, 0.0],
@@ -82,8 +94,8 @@ impl Camera2D {
         let dx = (world_m[0] - self.center_meters[0]) * ppm;
         let dy = (world_m[1] - self.center_meters[1]) * ppm;
         [
-            self.width_px * 0.5 + dx + self.shake_offset_px[0],
-            self.height_px * 0.5 - dy + self.shake_offset_px[1],
+            self.screen_center_px[0] + dx + self.shake_offset_px[0],
+            self.screen_center_px[1] - dy + self.shake_offset_px[1],
         ]
     }
 

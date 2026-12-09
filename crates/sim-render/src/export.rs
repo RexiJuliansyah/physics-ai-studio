@@ -17,6 +17,8 @@ use crate::{AspectRatio, RenderConfig};
 
 /// Default post-KO tail duration in 60 Hz ticks (1.5 seconds).
 pub const DEFAULT_POST_KO_TICKS: u64 = 90;
+/// Default background music (BGM) volume multiplier (`0.0..=1.0`).
+pub const DEFAULT_BGM_VOLUME: f32 = 0.25;
 
 static TEMP_WAV_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -31,12 +33,16 @@ pub struct ExportOptions {
     pub post_ko_ticks: u64,
     /// Whether to synthesize and mux the deterministic 48 kHz stereo SFX track.
     pub enable_audio: bool,
+    /// Optional background music file path (`.mp3`, `.wav`, `.flac`, `.ogg`, etc.) mixed via FFmpeg.
+    pub bgm_path: Option<PathBuf>,
+    /// Background music linear volume multiplier in `0.0..=1.0` (default `0.25`).
+    pub bgm_volume: f32,
     /// Destination `.mp4` file path.
     pub out_path: PathBuf,
 }
 
 impl ExportOptions {
-    /// Creates default export options (`enable_audio = true`, `post_ko_ticks = 90`).
+    /// Creates default export options (`enable_audio = true`, `post_ko_ticks = 90`, `bgm_volume = 0.25`).
     #[must_use]
     pub fn new(aspect: AspectRatio, out_path: PathBuf) -> Self {
         Self {
@@ -44,6 +50,8 @@ impl ExportOptions {
             max_ticks: None,
             post_ko_ticks: DEFAULT_POST_KO_TICKS,
             enable_audio: true,
+            bgm_path: None,
+            bgm_volume: DEFAULT_BGM_VOLUME,
             out_path,
         }
     }
@@ -146,7 +154,10 @@ pub fn export_match_to_mp4(
         width,
         height,
         render_config.fps,
+        total_frames,
         audio_guard.as_ref().map(TempFileGuard::path),
+        options.bgm_path.as_deref(),
+        options.bgm_volume,
         &options.out_path,
     );
 
@@ -232,7 +243,7 @@ pub fn export_match_to_mp4(
         height,
         total_frames,
         duration_secs: (total_frames as f32) * FIXED_DT,
-        audio_enabled: options.enable_audio,
+        audio_enabled: options.enable_audio || options.bgm_path.is_some(),
         winner_id,
     })
 }
@@ -304,11 +315,19 @@ fn prepare_timeline_and_audio(
     Ok((total_frames, winner_id, audio_guard))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
 fn build_ffmpeg_command(
     width: u32,
     height: u32,
     fps: u32,
+    total_frames: u64,
     audio_wav: Option<&Path>,
+    bgm_path: Option<&Path>,
+    bgm_volume: f32,
     out_path: &Path,
 ) -> Command {
     let mut cmd = Command::new("ffmpeg");
@@ -327,37 +346,120 @@ fn build_ffmpeg_command(
         .arg("-i")
         .arg("pipe:0");
 
-    if let Some(wav_path) = audio_wav {
-        cmd.arg("-i")
-            .arg(wav_path)
-            .arg("-c:v")
-            .arg("libx264")
-            .arg("-preset")
-            .arg("medium")
-            .arg("-crf")
-            .arg("18")
-            .arg("-pix_fmt")
-            .arg("yuv420p")
-            .arg("-c:a")
-            .arg("aac")
-            .arg("-b:a")
-            .arg("192k")
-            .arg("-movflags")
-            .arg("+faststart")
-            .arg("-shortest")
-            .arg(out_path);
-    } else {
-        cmd.arg("-c:v")
-            .arg("libx264")
-            .arg("-preset")
-            .arg("medium")
-            .arg("-crf")
-            .arg("18")
-            .arg("-pix_fmt")
-            .arg("yuv420p")
-            .arg("-movflags")
-            .arg("+faststart")
-            .arg(out_path);
+    let duration_secs = (total_frames as f64) / f64::from(fps.max(1));
+    let fade_dur = duration_secs.min(1.0);
+    let fade_start = (duration_secs - fade_dur).max(0.0);
+
+    match (audio_wav, bgm_path) {
+        (Some(wav_path), Some(bgm)) => {
+            // `-vn` strips embedded album cover art in MP3/FLAC BGM tracks so it can never
+            // corrupt the video stream or stall FFmpeg.
+            let filter = format!(
+                "[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS,volume={bgm_volume:.4},afade=t=out:st={fade_start:.6}:d={fade_dur:.6}[bgm];[1:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+            );
+            cmd.arg("-i")
+                .arg(wav_path)
+                .arg("-vn")
+                .arg("-stream_loop")
+                .arg("-1")
+                .arg("-i")
+                .arg(bgm)
+                .arg("-filter_complex")
+                .arg(filter)
+                .arg("-map")
+                .arg("0:v:0")
+                .arg("-map")
+                .arg("[aout]")
+                .arg("-c:v")
+                .arg("libx264")
+                .arg("-preset")
+                .arg("medium")
+                .arg("-crf")
+                .arg("18")
+                .arg("-pix_fmt")
+                .arg("yuv420p")
+                .arg("-c:a")
+                .arg("aac")
+                .arg("-ar")
+                .arg("48000")
+                .arg("-ac")
+                .arg("2")
+                .arg("-b:a")
+                .arg("192k")
+                .arg("-movflags")
+                .arg("+faststart")
+                .arg("-shortest")
+                .arg(out_path);
+        }
+        (None, Some(bgm)) => {
+            let filter = format!(
+                "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS,volume={bgm_volume:.4},afade=t=out:st={fade_start:.6}:d={fade_dur:.6}[aout]"
+            );
+            cmd.arg("-vn")
+                .arg("-stream_loop")
+                .arg("-1")
+                .arg("-i")
+                .arg(bgm)
+                .arg("-filter_complex")
+                .arg(filter)
+                .arg("-map")
+                .arg("0:v:0")
+                .arg("-map")
+                .arg("[aout]")
+                .arg("-c:v")
+                .arg("libx264")
+                .arg("-preset")
+                .arg("medium")
+                .arg("-crf")
+                .arg("18")
+                .arg("-pix_fmt")
+                .arg("yuv420p")
+                .arg("-c:a")
+                .arg("aac")
+                .arg("-ar")
+                .arg("48000")
+                .arg("-ac")
+                .arg("2")
+                .arg("-b:a")
+                .arg("192k")
+                .arg("-movflags")
+                .arg("+faststart")
+                .arg("-shortest")
+                .arg(out_path);
+        }
+        (Some(wav_path), None) => {
+            cmd.arg("-i")
+                .arg(wav_path)
+                .arg("-c:v")
+                .arg("libx264")
+                .arg("-preset")
+                .arg("medium")
+                .arg("-crf")
+                .arg("18")
+                .arg("-pix_fmt")
+                .arg("yuv420p")
+                .arg("-c:a")
+                .arg("aac")
+                .arg("-b:a")
+                .arg("192k")
+                .arg("-movflags")
+                .arg("+faststart")
+                .arg("-shortest")
+                .arg(out_path);
+        }
+        (None, None) => {
+            cmd.arg("-c:v")
+                .arg("libx264")
+                .arg("-preset")
+                .arg("medium")
+                .arg("-crf")
+                .arg("18")
+                .arg("-pix_fmt")
+                .arg("yuv420p")
+                .arg("-movflags")
+                .arg("+faststart")
+                .arg(out_path);
+        }
     }
 
     cmd.stdin(Stdio::piped())
@@ -381,6 +483,35 @@ fn validate_export_options(options: &ExportOptions) -> Result<(), RenderError> {
                 options.out_path.display()
             ),
         });
+    }
+    if !options.bgm_volume.is_finite() || !(0.0..=1.0).contains(&options.bgm_volume) {
+        return Err(RenderError::InvalidConfig {
+            field: "bgm_volume",
+            reason: format!(
+                "bgm_volume must be finite and within 0.0..=1.0, got {}",
+                options.bgm_volume
+            ),
+        });
+    }
+    if let Some(bgm) = &options.bgm_path {
+        if bgm.as_os_str().is_empty() {
+            return Err(RenderError::InvalidConfig {
+                field: "bgm_path",
+                reason: String::from("bgm_path must not be empty"),
+            });
+        }
+        if !bgm.exists() {
+            return Err(RenderError::InvalidConfig {
+                field: "bgm_path",
+                reason: format!("BGM file `{}` does not exist", bgm.display()),
+            });
+        }
+        if !bgm.is_file() {
+            return Err(RenderError::InvalidConfig {
+                field: "bgm_path",
+                reason: format!("BGM path `{}` is not a regular file", bgm.display()),
+            });
+        }
     }
     Ok(())
 }

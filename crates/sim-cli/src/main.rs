@@ -11,7 +11,8 @@ use sim_core::{
     validate_match_config, weapon_config_schema,
 };
 use sim_render::{
-    AspectRatio, DEFAULT_POST_KO_TICKS, ExportOptions, RenderConfig, export_match_to_mp4,
+    AspectRatio, DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, ExportOptions, RenderConfig,
+    export_match_to_mp4,
 };
 
 /// Rust 2D Physics AI Studio — Phase 1 CLI.
@@ -81,6 +82,12 @@ enum Commands {
         /// Disable deterministic synthesized SFX audio muxing.
         #[arg(long = "no-audio", default_value_t = false)]
         no_audio: bool,
+        /// Optional background music file (`.mp3`, `.wav`, `.flac`, `.ogg`) mixed via FFmpeg.
+        #[arg(long = "bgm")]
+        bgm: Option<PathBuf>,
+        /// Background music volume multiplier in `0.0..=1.0` (default `0.25`).
+        #[arg(long = "bgm-volume", default_value_t = DEFAULT_BGM_VOLUME, allow_hyphen_values = true)]
+        bgm_volume: f32,
     },
 }
 
@@ -111,7 +118,18 @@ fn main() -> Result<()> {
             aspect,
             max_ticks,
             no_audio,
-        } => run_render(&match_path, seed, &out, &aspect, max_ticks, !no_audio),
+            bgm,
+            bgm_volume,
+        } => run_render(
+            &match_path,
+            seed,
+            &out,
+            &aspect,
+            max_ticks,
+            !no_audio,
+            bgm.as_deref(),
+            bgm_volume,
+        ),
     }
 }
 
@@ -251,6 +269,7 @@ fn run_hunt(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_render(
     match_path: &Path,
     seed: u64,
@@ -258,6 +277,8 @@ fn run_render(
     aspect_str: &str,
     max_ticks: Option<u64>,
     enable_audio: bool,
+    bgm_path: Option<&Path>,
+    bgm_volume: f32,
 ) -> Result<()> {
     let aspect = AspectRatio::parse_str(aspect_str)
         .with_context(|| format!("invalid --aspect argument `{aspect_str}`"))?;
@@ -268,6 +289,8 @@ fn run_render(
         max_ticks,
         post_ko_ticks: DEFAULT_POST_KO_TICKS,
         enable_audio,
+        bgm_path: bgm_path.map(Path::to_path_buf),
+        bgm_volume,
         out_path: out_path.to_path_buf(),
     };
 

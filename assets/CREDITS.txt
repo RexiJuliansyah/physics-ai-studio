@@ -2,3 +2,19 @@
 =========================
 - Weapon Icons (assets/icons/*.svg): Game-icons.net (CC BY 3.0) - https://game-icons.net
 - Music (assets/audio/bgm/): NoCopyrightSounds (NCS) - https://ncs.io (copy per-track credit into video description)
+
+Song: Max Brhon - Redemption [NCS Release]
+Music provided by NoCopyrightSounds
+Free Download/Stream: https://ncs.io/mb_redemption
+
+Song: Egzod, Maestro Chives, Neoni - Royalty [NCS Release]
+Music provided by NoCopyrightSounds
+Free Download/Stream: https://ncs.io/royalty
+
+Song: Lost Sky - Fearless [NCS Release]
+Music provided by NoCopyrightSounds
+Free Download/Stream: https://ncs.io/fearless
+
+Song: DR MØB & Chris Linton - Fearless Funk
+Music provided by NoCopyrightSounds
+Free Download/Stream: https://ncs.io/fearlessfunk/hvau5s8

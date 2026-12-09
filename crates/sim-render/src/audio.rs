@@ -22,7 +22,13 @@ pub struct AudioTrack {
     total_frames: usize,
     /// Interleaved stereo floating-point samples `[L0, R0, L1, R1, ...]`.
     samples: Vec<f32>,
+    /// Last frame index where a `Parry` occurred (for deterministic combo pitch rise).
+    last_parry_frame: Option<u64>,
+    /// Current consecutive parry combo step (`0..=8`).
+    parry_combo: u32,
 }
+
+const PARRY_COMBO_WINDOW_FRAMES: u64 = 120;
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 impl AudioTrack {
@@ -35,6 +41,8 @@ impl AudioTrack {
         Self {
             total_frames,
             samples: vec![0.0_f32; total_frames.saturating_mul(2)],
+            last_parry_frame: None,
+            parry_combo: 0,
         }
     }
 
@@ -76,9 +84,17 @@ impl AudioTrack {
                     impact_speed,
                     ..
                 } => {
+                    if let Some(prev) = self.last_parry_frame
+                        && frame_index.saturating_sub(prev) <= PARRY_COMBO_WINDOW_FRAMES
+                    {
+                        self.parry_combo = self.parry_combo.saturating_add(1).min(8);
+                    } else {
+                        self.parry_combo = 0;
+                    }
+                    self.last_parry_frame = Some(frame_index);
                     let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
                     let gain = (0.45 + (*impact_speed / 25.0).clamp(0.0, 0.45)).min(0.85);
-                    self.mix_parry_clang(start_frame, gain, pan);
+                    self.mix_parry_clang(start_frame, gain, pan, self.parry_combo);
                 }
                 SimEvent::Impact {
                     damage, position, ..
@@ -92,7 +108,7 @@ impl AudioTrack {
                 } => {
                     if *speed >= 1.5 {
                         let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
-                        let gain = ((*speed / 18.0) * 0.35).clamp(0.10, 0.38);
+                        let gain = ((*speed / 18.0) * 0.20).clamp(0.06, 0.22);
                         self.mix_wall_tap(start_frame, gain, pan);
                     }
                 }
@@ -145,22 +161,36 @@ impl AudioTrack {
         Ok(())
     }
 
-    fn mix_parry_clang(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Metallic dual-inharmonic steel ring (~1480 Hz + 2210 Hz + 3570 Hz) with crisp attack.
+    fn mix_parry_clang(&mut self, start_frame: usize, gain: f32, pan: f32, combo: u32) {
+        // Metallic dual-inharmonic steel ring rising smoothly with consecutive parry combos,
+        // layered with a crisp transient click and thin high-frequency blade scrape.
         let len = (AUDIO_SAMPLE_RATE as usize * 220) / 1000;
+        let scrape_len = (AUDIO_SAMPLE_RATE as usize * 90) / 1000;
+        let pitch_mult = 1.0 + (combo.min(8) as f32) * 0.045;
         let (gl, gr) = stereo_gains(gain, pan);
         for i in 0..len {
             let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
             let env = (-t * 18.0).exp();
-            let ring = (TAU * 1480.0 * t).sin() * 0.45
-                + (TAU * 2210.0 * t).sin() * 0.35
-                + (TAU * 3570.0 * t).sin() * 0.20;
+            let ring = (TAU * (1480.0 * pitch_mult) * t).sin() * 0.44
+                + (TAU * (2210.0 * pitch_mult) * t).sin() * 0.34
+                + (TAU * (3570.0 * pitch_mult) * t).sin() * 0.22;
             let click = if i < 96 {
-                deterministic_noise(i as u32 ^ 0x51A7) * (1.0 - (i as f32 / 96.0)) * 0.45
+                deterministic_noise(i as u32 ^ 0x51A7 ^ combo.wrapping_mul(17))
+                    * (1.0 - (i as f32 / 96.0))
+                    * 0.42
             } else {
                 0.0
             };
-            let s = (ring * env + click) * 0.75;
+            let scrape = if i < scrape_len {
+                let scrape_env = (-t * 36.0).exp();
+                let carrier = (TAU * (4600.0 * pitch_mult) * t).sin() * 0.55
+                    + (TAU * (6150.0 * pitch_mult) * t).sin() * 0.45;
+                let grit = 0.5 + 0.5 * deterministic_noise(i as u32 ^ 0x7B31);
+                carrier * grit * scrape_env * 0.14
+            } else {
+                0.0
+            };
+            let s = (ring * env + click + scrape) * 0.74;
             self.add_stereo(start_frame + i, s * gl, s * gr);
         }
     }
@@ -182,15 +212,15 @@ impl AudioTrack {
     }
 
     fn mix_wall_tap(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Short dry stone knock (~310 Hz).
-        let len = (AUDIO_SAMPLE_RATE as usize * 65) / 1000;
+        // Short, dry stone impact knock (~190 Hz damped thump + brief rock grit, ~38ms).
+        let len = (AUDIO_SAMPLE_RATE as usize * 38) / 1000;
         let (gl, gr) = stereo_gains(gain, pan);
         for i in 0..len {
             let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let env = (-t * 62.0).exp();
-            let body =
-                (TAU * 310.0 * t).sin() * 0.65 + deterministic_noise(i as u32 ^ 0x2468) * 0.35;
-            let s = body * env;
+            let env = (-t * 115.0).exp();
+            let stone_body = (TAU * 190.0 * t).sin() * 0.50 + (TAU * 340.0 * t).sin() * 0.15;
+            let grit = deterministic_noise(i as u32 ^ 0x2468) * (-t * 165.0).exp() * 0.45;
+            let s = stone_body * env + grit;
             self.add_stereo(start_frame + i, s * gl, s * gr);
         }
     }

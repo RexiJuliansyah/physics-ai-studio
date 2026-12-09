@@ -19,7 +19,9 @@ use sim_core::RenderSnapshot;
 pub use audio::{AUDIO_SAMPLE_RATE, AudioTrack, SAMPLES_PER_TICK};
 pub use camera::Camera2D;
 pub use error::RenderError;
-pub use export::{DEFAULT_POST_KO_TICKS, ExportOptions, ExportSummary, export_match_to_mp4};
+pub use export::{
+    DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, ExportOptions, ExportSummary, export_match_to_mp4,
+};
 pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};
 

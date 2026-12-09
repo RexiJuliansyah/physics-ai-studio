@@ -193,3 +193,216 @@ fn cli_render_rejects_invalid_aspect_and_invalid_output_path()
 
     Ok(())
 }
+
+/// Writes a valid 0.5-second 48 kHz 16-bit stereo PCM WAV file (shorter than a 1.0s video to
+/// exercise FFmpeg `-stream_loop -1`, trimming, volume scaling, and fade-out).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn write_short_test_wav(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let sample_rate: u32 = 48_000;
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let frame_count: u32 = 24_000; // 0.5s
+    let data_bytes: u32 = frame_count * u32::from(channels) * u32::from(bits_per_sample / 8);
+    let riff_size: u32 = 36 + data_bytes;
+    let byte_rate: u32 = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+    let block_align: u16 = channels * (bits_per_sample / 8);
+
+    let mut buf = Vec::with_capacity((44 + data_bytes) as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16_u32.to_le_bytes());
+    buf.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..frame_count {
+        let t = (i as f32) / (sample_rate as f32);
+        let sample =
+            ((std::f32::consts::TAU * 220.0 * t).sin() * 0.25 * f32::from(i16::MAX)) as i16;
+        buf.extend_from_slice(&sample.to_le_bytes());
+        buf.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(path, buf)?;
+    Ok(())
+}
+
+#[test]
+fn cli_render_with_bgm_wav_exports_valid_60fps_mp4_verified_by_ffprobe()
+-> Result<(), Box<dyn std::error::Error>> {
+    let match_path = workspace_root().join("assets/arenas/colosseum_mvp.json");
+    let out_dir = std::env::temp_dir().join(format!("sim_cli_render_bgm_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir)?;
+
+    let bgm_wav = out_dir.join("short_bgm.wav");
+    write_short_test_wav(&bgm_wav)?;
+    let out_mp4 = out_dir.join("shorts_with_bgm.mp4");
+
+    let match_str = match_path.to_str().ok_or("non-utf8 match path")?;
+    let bgm_str = bgm_wav.to_str().ok_or("non-utf8 bgm path")?;
+    let out_str = out_mp4.to_str().ok_or("non-utf8 out path")?;
+
+    let render_output = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--match",
+            match_str,
+            "--seed",
+            "48243",
+            "--aspect",
+            "9:16",
+            "--max-ticks",
+            "60",
+            "--bgm",
+            bgm_str,
+            "--bgm-volume",
+            "0.25",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+
+    assert!(
+        render_output.status.success(),
+        "sim-cli render with --bgm failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&render_output.stdout),
+        String::from_utf8_lossy(&render_output.stderr)
+    );
+    assert!(out_mp4.exists(), "rendered MP4 with BGM should exist");
+
+    let probe_output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        probe_output.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe_output.stderr)
+    );
+
+    let probe_json: Value = serde_json::from_slice(&probe_output.stdout)?;
+    let streams = probe_json
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or("missing streams array in ffprobe output")?;
+
+    let video = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
+        .ok_or("MP4 must contain a video stream")?;
+    assert_eq!(
+        video.get("codec_name").and_then(Value::as_str),
+        Some("h264")
+    );
+    assert_eq!(
+        video.get("pix_fmt").and_then(Value::as_str),
+        Some("yuv420p")
+    );
+    assert_eq!(
+        video.get("r_frame_rate").and_then(Value::as_str),
+        Some("60/1")
+    );
+    assert_eq!(video.get("width").and_then(Value::as_u64), Some(1080));
+    assert_eq!(video.get("height").and_then(Value::as_u64), Some(1920));
+
+    let audio = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"))
+        .ok_or("MP4 must contain a valid mixed audio stream")?;
+    assert_eq!(audio.get("codec_name").and_then(Value::as_str), Some("aac"));
+    assert_eq!(
+        audio.get("sample_rate").and_then(Value::as_str),
+        Some("48000")
+    );
+    assert_eq!(audio.get("channels").and_then(Value::as_u64), Some(2));
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}
+
+#[test]
+fn cli_render_rejects_invalid_bgm_path_and_volume() -> Result<(), Box<dyn std::error::Error>> {
+    let match_path = workspace_root().join("assets/arenas/colosseum_mvp.json");
+    let match_str = match_path.to_str().ok_or("non-utf8 match path")?;
+    let temp_dir = std::env::temp_dir();
+    let out_mp4 = temp_dir.join(format!("unused_invalid_bgm_{}.mp4", std::process::id()));
+    let out_str = out_mp4.to_str().ok_or("non-utf8 out path")?;
+
+    // 1. Missing BGM file -> non-zero exit.
+    let missing_bgm = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--match",
+            match_str,
+            "--seed",
+            "48243",
+            "--max-ticks",
+            "10",
+            "--bgm",
+            "assets/audio/bgm/does_not_exist_m45.mp3",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        !missing_bgm.status.success(),
+        "missing --bgm file must exit non-zero"
+    );
+
+    // 2. BGM volume > 1.0 -> non-zero exit.
+    let high_vol = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--match",
+            match_str,
+            "--seed",
+            "48243",
+            "--max-ticks",
+            "10",
+            "--bgm-volume",
+            "1.5",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        !high_vol.status.success(),
+        "--bgm-volume > 1.0 must exit non-zero"
+    );
+
+    // 3. Negative BGM volume -> non-zero exit.
+    let neg_vol = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--match",
+            match_str,
+            "--seed",
+            "48243",
+            "--max-ticks",
+            "10",
+            "--bgm-volume=-0.1",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        !neg_vol.status.success(),
+        "negative --bgm-volume must exit non-zero"
+    );
+
+    Ok(())
+}
