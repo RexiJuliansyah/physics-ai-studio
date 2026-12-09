@@ -1,0 +1,4 @@
+﻿Kurok2D Asset Attribution
+=========================
+- Weapon Icons (assets/icons/*.svg): Game-icons.net (CC BY 3.0) - https://game-icons.net
+- Music (assets/audio/bgm/): NoCopyrightSounds (NCS) - https://ncs.io (copy per-track credit into video description)

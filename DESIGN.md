@@ -135,7 +135,7 @@ Industrial-grade dark desktop workbench framing a warm, tactile, non-neon *Ancie
 
 ### Dual-World Separation
 - **Studio Chrome (`sim-studio`):** Matte dark slate surfaces (`#16191E` to `#242932`), crisp 1px borders, warm forged-gold primary accent (`#D99B4E`).
-- **Simulation Viewport (`sim-render`):** Sunlit/torchlit stone colosseum (`#C9B99F`, `#A8977E`), dark ink cel-shaded outlines (`#1B1917`), solid ground shadows, physical dust puffs, stone debris chips, and steel sparks—zero neon glow.
+- **Simulation Viewport (`sim-render`):** Strictly **flat 2D top-down orthographic procedural vector** arena (no 3D perspective, no angled colosseum stands/tribunes) rendered in warm weathered stone (`#C9B99F`, `#A8977E`, `#6E6150`), forged iron (`#4A4E54`, `#7B818A`), crisp dark ink outlines (`#1B1917`), subtle flat ground shadows, physical dust puffs, stone debris chips, and steel sparks—zero neon glow.
 
 ## Colors
 - **Primary (`#D99B4E` — Forged Amber):** Primary actions (`Render & Export`, active seed selection border, active format toggle) and high-drama clutch highlights.
@@ -161,7 +161,7 @@ Industrial-grade dark desktop workbench framing a warm, tactile, non-neon *Ancie
 
 ## Elevation & Depth
 - **Studio Chrome:** Flat tonal layering separated by `1px solid {colors.border-subtle}` borders—no heavy drop shadows or frosted-glass blur. Modals or context menus use `1px solid {colors.border-strong}` plus a restrained `0 8px 24px rgba(0, 0, 0, 0.45)` shadow.
-- **Simulation Viewport:** Depth comes from 2.5D top-down directional sunlight, offset ground drop shadows under weapon balls and pillars, persistent floor crack decals, and layered stone walls.
+- **Simulation Viewport:** Strictly flat 2D top-down orthographic layering (no 3D perspective or arena tribunes): flat directional ground drop shadows under weapon balls and hazards, thin 2D persistent floor crack decals, and crisp ink-outlined stone walls.
 
 ## Shapes
 - **Architectural Sharpness:** `4px` (`sm`) radius on buttons, inputs, badges, and sliders; `6px` (`md`) on Seed Hunter cards and code editor boxes; `0px` (`none`) on main docking pane dividers.
@@ -173,6 +173,34 @@ Industrial-grade dark desktop workbench framing a warm, tactile, non-neon *Ancie
 - **Seed Hunter Card (`seed-card`):** `160px` width thumbnail preview, single-line metadata (`Seed #48209 · 1m 58s · CLUTCH`), and an amber `2px` border + `BEST DRAMA` tag on the active/winning seed.
 - **Live Telemetry Strip:** Single-row monospace bar pinned above the canvas showing `PLAYING SEED`, `TIME`, `RUNNERS`, `CLUTCH SCORE`, and `TARGET FPS`.
 - **Rhai Code Editor:** Dark surface (`#16191E`), `12px` monospace, syntax highlighting muted to match the warm-slate palette (no fluorescent neon syntax colors), plus an inline validation status footer.
+
+## Export Video Visual Layouts (Flat 2D Top-Down Orthographic)
+All video exports rendered by `sim-render` use a **strictly flat 2D top-down orthographic procedural vector** style adhering 100% to the non-neon *Ancient Stone Colosseum* YAML tokens above (zero 3D perspective, zero stadium stands/tribunes, zero neon glow).
+
+- **Visual Reference Targets:**
+  - 9:16 Shorts Target: [`docs/references/shorts_9x16_target.jpeg`](docs/references/shorts_9x16_target.jpeg)
+  - 16:9 Tournament Target: [`docs/references/tournament_16x9_target.jpeg`](docs/references/tournament_16x9_target.jpeg)
+
+### YouTube Shorts (9:16 — `1080x1920`)
+Vertical layout stacked from top to bottom on the matte dark slate canvas (`#16191E`):
+1. **Top Safe Margin (~10–12%):** Clean dark margin reserving space above the title for platform chrome.
+2. **Matchup Header:** Bold uppercase matchup title (e.g., `DEMON KATANA VS DRAGON SLAYER`) centered in `#E6E8EC`.
+3. **Side-by-Side Contestant HUD Cards (2 cards):** Flat dark-slate (`#1E2229` / `#242932`) cards with `1px` `#313742` border, a vertical left color accent strip per fighter, weapon icon matching `assets/icons/*.svg`, fighter name, compact passive status readout (`DMG` / `SPD` / `PARRY` in monospace `tabular-nums`), HP bar, and an `ULT` gauge bar that is **rendered only when `ultimates_enabled == true`** (completely hidden when `false`).
+4. **Center Circular Arena:** Flat 2D top-down circular colosseum ring (`#C9B99F` / `#A8977E` stone floor, `#6E6150` shadow rim, `#1B1917` ink outline) featuring thin 2D persistent floor cracks, 2 recessed `StoneSpawnPit` markers, and the central `RotatingIronCog` (`#4A4E54` / `#7B818A`).
+5. **Fighter & Weapon Silhouettes:** Circular fighter bodies featuring sharp white eye silhouettes styled after the `@kurok2d` avatar, high-contrast archetype-specific weapon blades, and semi-transparent 2D procedural *arc slash trails* during swings.
+6. **Impact Callouts:** Bold comic callouts (`PARRY!`, `ULTIMATE!`, `KO!`) and floating damage numbers (e.g., `-18`) drawn with thick `#1B1917` ink outlines and deterministic anti-overlap placement.
+7. **Compact Stats Pill:** Single dark-slate pill (`TIME | PARRY | HITS` with `tabular-nums`) anchored directly below the arena ring.
+8. **Bottom YouTube Shorts UI Safe Zone (~22%):** Unobstructed empty dark margin (`#16191E`) reserved for YouTube Shorts captions, channel handle, and action buttons.
+
+### YouTube Long Video Tournament (16:9 — `1920x1080`)
+Two-column flat layout on `#16191E` built for 8-weapon bracket episodes (Milestone 5.5):
+- **Left Column (~70% width):**
+  - Round title header at top (e.g., `KUROK 2D TOURNAMENT — SEMIFINAL`).
+  - 2 flat dark-slate contestant HUD cards positioned with clean vertical clearance above the circular arena rim (same card anatomy as 9:16, including conditional `ULT` bar).
+  - Centered flat 2D top-down circular colosseum arena with identical procedural vector rendering, `@kurok2d` eye silhouettes, weapon blades, slash trails, and anti-overlap callouts.
+- **Right Column (~30% width — Flat Dark-Slate Sidebar):**
+  - **Top Panel — 8-Weapon Tournament Bracket:** Structured single-elimination tree displaying weapon icons (`assets/icons/*.svg`) and names; the active match is highlighted with Forged Amber (`#D99B4E`) border/accent and a crisp `LIVE` badge.
+  - **Bottom Panel — Match Telemetry Box:** Monospace (`tabular-nums`) summary block displaying `SEED`, `TIME`, `PARRIES`, `HITS`, and `ULTIMATES: ON/OFF`.
 
 ## Do's and Don'ts
 - **Do** keep all studio chrome low-saturation so the colosseum viewport remains the visual focal point.

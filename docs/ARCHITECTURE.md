@@ -35,11 +35,59 @@ Dependencies strictly flow downward. Cyclic dependencies or upward imports are f
 4. All randomness flows through a single seeded PRNG (`rand_chacha::ChaCha8Rng::seed_from_u64(seed)`).
 
 ## 4. Data Flow Between Crates
-- **Core -> Render/UI:** `sim-core` emits an immutable `RenderSnapshot` per tick containing flat arrays of body transforms, weapon blade poses, HP/stack counters, active decals, and discrete `SimEvent`s (`Parry`, `Impact`, `Eliminated`, `ComicText`, `PlaySfx`).
+- **Core -> Render/UI:** `sim-core` emits an immutable `RenderSnapshot` per tick containing flat arrays of body transforms, weapon blade poses, HP/stack counters, passive display tags, ultimate gauge/active-tick state (when enabled), active decals, and discrete `SimEvent`s (`Parry`, `Impact`, `Eliminated`, `ComicText`, `PlaySfx`, `UltimateActivated`, `UltimateEnded`).
 - **UI Preview vs. Final Export:**
   - *Interactive Preview:* `sim-studio` consumes lightweight `RenderSnapshot` frames for snappy playback and scrubber seeking.
   - *Final Export:* `sim-render` drives `sim-core` headless offscreen via `wgpu`, reads back aligned `RGBA8` texture rows (stripping `COPY_BYTES_PER_ROW_ALIGNMENT` padding), and pipes raw bytes into `ffmpeg` stdin.
+  - *Visual Invariant (`DESIGN.md`):* All HUD elements and skill FX strictly use the non-neon *Ancient Stone Colosseum* palette; when ultimate mode is OFF for a contestant, `sim-render` hides the ultimate gauge bar completely.
 
 ## 5. Rhai Sandbox Model
 - Single `rhai::Engine` configured with `set_max_operations(5_000)`, `set_max_call_levels(8)`, and `set_max_expr_depths(16, 8)`.
-- Scripts mutate a bounded `ActionBuffer` (never direct `rapier2d` handles); `sim-core` validates, clamps, and applies buffered actions in deterministic entity-ID order at the end of the substep.
+- Supported weapon lifecycle hooks: `on_weapon_impact`, `on_parry`, `on_wall_bounce`, `on_tick`, plus Milestone 5 ultimate hooks `on_ultimate` and `on_ultimate_end`.
+- Scripts mutate a bounded `ActionBuffer` (never direct `rapier2d` handles); `sim-core` validates, clamps finite values, and applies buffered actions in deterministic entity-ID order at the end of the substep.
+
+## 6. Weapon Passive & Toggleable Ultimate Skill System (Milestone 5)
+
+### 6.1 Schema Contracts & Backward Compatibility
+All Milestone 5 schema additions use `#[serde(default)]` so existing Phase 1 arena/weapon JSON files remain 100% valid without migration:
+- **`MatchRules` (on `MatchConfig`):**
+  - `#[serde(default)] pub ultimates_enabled: bool` — global match toggle, defaults to `false`.
+- **`ContestantConfig`:**
+  - `#[serde(default)] pub ultimate_override: Option<bool>` — per-contestant override for asymmetric **Boss Mode** (e.g., 1 Boss with `Some(true)` vs. challengers with `None`/`Some(false)`). Effective flag: `contestant.ultimate_override.unwrap_or(match_config.rules.ultimates_enabled)`.
+- **`WeaponConfig`:**
+  - **Passive Skill (Mandatory):** Every weapon defines 1 permanent passive skill (concise display metadata for the Shorts HUD—name + short tag—backed by standard Rhai hooks; `#[serde(default)]` fallback preserves legacy JSON compatibility).
+  - **Ultimate Skill (Optional):** `#[serde(default)] pub ultimate: Option<UltimateSkillSpec>` specifying display name, short HUD label, `duration_ticks: u32`, and deterministic gauge parameters, paired with Rhai hooks `on_ultimate` and `on_ultimate_end`.
+
+### 6.2 Deterministic Ultimate Gauge & Lifecycle (`sim-core`)
+- **State:** Per-runner `ultimate_gauge: f32` clamped to `0.0..=100.0` and `ultimate_active_ticks: u32`, updated strictly in canonical entity-ID order (zero `HashMap` iteration).
+- **Charge Sources:** When a contestant's effective ultimate flag is `true` and `ultimate_active_ticks == 0`, the gauge increases deterministically on **Parry**, **Impact** (dealt), and **Damage Taken**. When `false`, gauge stays `0.0` and ultimate hooks never execute.
+- **Trigger & Expiry:**
+  1. On `ultimate_gauge >= 100.0`, reset `ultimate_gauge = 0.0`, set `ultimate_active_ticks = duration_ticks`, emit `SimEvent::UltimateActivated`, and invoke Rhai `on_ultimate` (bounded by `5_000` ops + `ActionBuffer` sanitization).
+  2. Each fixed tick decrements `ultimate_active_ticks`. On reaching `0` (or upon runner elimination), emit `SimEvent::UltimateEnded` and invoke Rhai `on_ultimate_end` under the same sandbox limits.
+
+### 6.3 Starter 8-Weapon Roster & Deterministic Projectiles
+Milestone 5 expands the canonical starter roster to **8 weapons** (mapped 1:1 to `assets/icons/*.svg` for HUD cards and 8-slot tournament brackets):
+- **Melee (6):**
+  1. `Demon Katana` (`assets/icons/katana.svg`)
+  2. `Dragon Slayer` (`assets/icons/piercing-sword.svg`)
+  3. `Colosseum Gladius` (`assets/icons/gladius.svg`)
+  4. `Executioner Axe` (`assets/icons/battle-axe.svg`)
+  5. `Primal Spear` (`assets/icons/stone-spear.svg`)
+  6. `Aegis Shield` (`assets/icons/rosa-shield.svg`)
+- **Ranged / Projectile (2):**
+  7. `Titan Bow` (`assets/icons/heavy-arrow.svg`)
+  8. `Arcane Wand` (`assets/icons/crystal-wand.svg`)
+- **Projectile Determinism (`sim-core`):** Ranged weapons spawn lightweight, bounded deterministic projectile entities stored in `BTreeMap` by monotonic ID, stepped in canonical ID order at `FIXED_DT`, sanitized against non-finite velocities, and included in `RenderSnapshot` and canonical SHA-256 hashing.
+
+### 6.4 Seed Hunter, CLI & Studio Integration
+- **Seed Hunter (`sim-core::hunter`):** Tracks ultimate activations per seed and awards a bounded **comeback ultimate** bonus to `clutch_score` (clamped `0.0..=100.0`) when a low-HP contestant activates an ultimate and swings match momentum or wins.
+- **CLI (`sim-cli`):** Adds `--ultimates on|off` to `hunt` and `render` to override `MatchRules.ultimates_enabled` at invocation time.
+- **Desktop Studio (`sim-studio`, Phase 2):** Exposes a global Ultimates toggle switch in the workbench controls alongside optional per-contestant Boss Mode overrides in the Weapon Roster panel.
+
+## 7. Delivery Roadmap
+1. **M1–M4 (Completed):** Deterministic `sim-core` physics & prefab port-snapping, weapon-ball combat & Rhai sandbox, parallel headless Seed Hunter, and offscreen WGPU cel-shaded 60 FPS FFmpeg MP4 export.
+2. **M4.5 (Next):** Shorts Safe-Zone HUD, anime weapon Slash Trail, and `--bgm` NCS background music mixing.
+3. **M5:** Weapon Passive & Toggleable Ultimate Skill System (`MatchRules`, `ultimate_override`, Ultimate Gauge, `on_ultimate` / `on_ultimate_end`, `SimEvent::UltimateActivated` / `UltimateEnded`, `--ultimates on|off`) + 8-Weapon Starter Roster (6 Melee + 2 Ranged with deterministic projectile support in `sim-core`).
+4. **M5.5:** Long Video 16:9 Tournament Mode & Bracket Renderer (2-column 70/30 layout, 8-weapon bracket sidebar with `assets/icons/*.svg`, active match gold highlight + `LIVE` badge, and live telemetry box).
+5. **Phase 2:** `sim-studio` Dioxus Desktop 4-zone studio workbench (live preview, AI Arena Architect, Rhai editor, Ultimates toggle switch, Seed Hunter dock, export pipeline).
+6. **Phase 3:** `sim-mcp` server for closed-loop AI validation, headless playtesting, and snapshot inspection.
