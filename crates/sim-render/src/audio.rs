@@ -1,49 +1,123 @@
-//! Deterministic 48 kHz stereo PCM SFX synthesizer driven exclusively by `SimEvent` logs.
+//! Deterministic 48 kHz stereo SFX track driven exclusively by `SimEvent` logs.
 //!
-//! Zero external WAV files and zero audio hardware dependencies: every clash, impact, wall bounce,
-//! hazard hit, and KO boom is synthesized deterministically at exact sample offset
-//! `frame_index * SAMPLES_PER_TICK` (`800` samples per 60 Hz frame = zero A/V drift).
+//! Every sound is synthesized procedurally by [`crate::procedural_sfx`] (zero external WAV
+//! files) at exact sample offset `frame_index * SAMPLES_PER_TICK` (`800` samples per 60 Hz frame
+//! = zero A/V drift). This module maps simulation events to weapon-specific recipes and owns the
+//! mixer safeguards: 30 ms event cooldown, parry combo pitch scaling, and ultimate auto-ducking.
+//! [`AudioTrack::write_wav`] runs the result through the [`MasterBus`] (60 Hz HPF + soft clip).
 
-use std::f32::consts::TAU;
+// Sample positions are bounded by the match length (< 2^24 frames), so `usize`<->`f32`
+// conversions are exact.
+#![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use sim_core::{ProjectileKind, SimEvent};
+use sim_core::{
+    ContestantConfig, ProjectileKind, SimEvent, WeaponArchetype, starter_weapon_catalog,
+};
 
 use crate::error::RenderError;
+use crate::procedural_sfx::{
+    Ducker, EVENT_COOLDOWN_SAMPLES, EventCooldown, MAGIC_CAST_COOLDOWN_SAMPLES, MasterBus,
+    ParryCombo, SfxKind, SfxParams, db_to_gain, event_seed, impact_sfx_for, synthesize,
+};
 
 /// Output audio sample rate in Hz (`48_000 / 60 = 800` exact samples per video frame).
-pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_SAMPLE_RATE: u32 = crate::procedural_sfx::SFX_SAMPLE_RATE;
 /// Exact number of stereo audio sample frames per 60 FPS simulation tick.
 pub const SAMPLES_PER_TICK: usize = 800;
+
+/// Damage at or above which a heavy weapon hit is treated as critical.
+pub const HEAVY_CRIT_DAMAGE: f32 = 18.0;
+/// Relative level of the extra `ShieldBlock` layer on parries involving a shield.
+const SHIELD_PARRY_LAYER_GAIN: f32 = 0.45;
+
+/// Which mixer bus a voice is routed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bus {
+    /// Regular SFX (subject to ultimate ducking).
+    Sfx,
+    /// Ultimate trigger voices (never ducked).
+    Ultimate,
+}
+
+/// One scheduled procedural voice.
+#[derive(Debug, Clone, Copy)]
+struct Voice {
+    kind: SfxKind,
+    params: SfxParams,
+    gain: f32,
+    pan: f32,
+    seed: u64,
+    bus: Bus,
+}
 
 /// Deterministic offline stereo audio buffer synchronized to 60 FPS video frames.
 #[derive(Debug, Clone)]
 pub struct AudioTrack {
     total_frames: usize,
-    /// Interleaved stereo floating-point samples `[L0, R0, L1, R1, ...]`.
+    match_seed: u64,
+    /// Pre-master interleaved stereo mix `[L0, R0, L1, R1, ...]` (`sfx * duck + ultimate`).
     samples: Vec<f32>,
-    /// Last frame index where a `Parry` occurred (for deterministic combo pitch rise).
-    last_parry_frame: Option<u64>,
-    /// Current consecutive parry combo step (`0..=8`).
-    parry_combo: u32,
+    /// Raw (un-ducked) regular SFX bus.
+    sfx_bus: Vec<f32>,
+    /// Ultimate bus (never ducked).
+    ult_bus: Vec<f32>,
+    weapons: BTreeMap<String, WeaponArchetype>,
+    combo: ParryCombo,
+    cooldown: EventCooldown,
+    ducker: Ducker,
 }
 
-const PARRY_COMBO_WINDOW_FRAMES: u64 = 120;
-
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 impl AudioTrack {
-    /// Allocates a silent stereo buffer sized for exact `video_frame_count` 60 FPS frames.
+    /// Allocates a silent track for `video_frame_count` frames with match seed `0`.
+    ///
+    /// Contestant IDs are mapped to weapons via the starter roster catalog.
     #[must_use]
     pub fn new(video_frame_count: u64) -> Self {
+        Self::with_seed(video_frame_count, 0)
+    }
+
+    /// Allocates a silent track using `match_seed` for deterministic micro-variation.
+    #[must_use]
+    pub fn with_seed(video_frame_count: u64, match_seed: u64) -> Self {
         let total_frames = usize::try_from(video_frame_count)
             .unwrap_or(0)
             .saturating_mul(SAMPLES_PER_TICK);
+        let len = total_frames.saturating_mul(2);
+        let weapons = starter_weapon_catalog()
+            .into_iter()
+            .map(|w| (w.id, w.archetype))
+            .collect();
         Self {
             total_frames,
-            samples: vec![0.0_f32; total_frames.saturating_mul(2)],
-            last_parry_frame: None,
-            parry_combo: 0,
+            match_seed,
+            samples: vec![0.0; len],
+            sfx_bus: vec![0.0; len],
+            ult_bus: vec![0.0; len],
+            weapons,
+            combo: ParryCombo::default(),
+            cooldown: EventCooldown::default(),
+            ducker: Ducker::default(),
         }
+    }
+
+    /// Allocates a track for a concrete match: contestant IDs resolve to their configured
+    /// weapon archetypes (overriding the starter catalog defaults).
+    #[must_use]
+    pub fn for_match(
+        video_frame_count: u64,
+        match_seed: u64,
+        contestants: &[ContestantConfig],
+    ) -> Self {
+        let mut track = Self::with_seed(video_frame_count, match_seed);
+        for contestant in contestants {
+            track
+                .weapons
+                .insert(contestant.id.clone(), contestant.weapon.archetype);
+        }
+        track
     }
 
     /// Returns the total number of stereo sample frames (`video_frames * 800`).
@@ -52,10 +126,22 @@ impl AudioTrack {
         self.total_frames
     }
 
-    /// Returns the raw interleaved stereo floating-point samples (`[L, R, ...]`).
+    /// Returns the deterministic match seed used for micro-variation.
+    #[must_use]
+    pub const fn match_seed(&self) -> u64 {
+        self.match_seed
+    }
+
+    /// Returns the raw pre-master interleaved stereo samples (`[L, R, ...]`).
     #[must_use]
     pub fn samples(&self) -> &[f32] {
         &self.samples
+    }
+
+    /// Returns the mastered samples (60 Hz HPF + soft clip, peak `<= -1.0 dBFS`).
+    #[must_use]
+    pub fn mastered_samples(&self) -> Vec<f32> {
+        MasterBus::new().process_interleaved(&self.samples)
     }
 
     /// Mixes all discrete events from a single rendered frame at exact sample offset.
@@ -65,342 +151,290 @@ impl AudioTrack {
         events: &[SimEvent],
         arena_half_width: f32,
     ) {
-        let start_frame = usize::try_from(frame_index)
+        let start = usize::try_from(frame_index)
             .unwrap_or(usize::MAX)
             .saturating_mul(SAMPLES_PER_TICK);
-        if start_frame >= self.total_frames {
+        if start >= self.total_frames {
             return;
         }
-        let inv_half_w = if arena_half_width > 0.1 {
+        let inv_half_w = if arena_half_width.is_finite() && arena_half_width > 0.1 {
             1.0 / arena_half_width
         } else {
             0.1
         };
 
-        for event in events {
-            match event {
-                SimEvent::Parry {
-                    position,
-                    impact_speed,
-                    ..
-                } => {
-                    if let Some(prev) = self.last_parry_frame
-                        && frame_index.saturating_sub(prev) <= PARRY_COMBO_WINDOW_FRAMES
-                    {
-                        self.parry_combo = self.parry_combo.saturating_add(1).min(8);
-                    } else {
-                        self.parry_combo = 0;
-                    }
-                    self.last_parry_frame = Some(frame_index);
-                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
-                    let gain = (0.45 + (*impact_speed / 25.0).clamp(0.0, 0.45)).min(0.85);
-                    self.mix_parry_clang(start_frame, gain, pan, self.parry_combo);
+        // Register duck windows first so same-frame SFX are already ducked under the ultimate.
+        if events
+            .iter()
+            .any(|e| matches!(e, SimEvent::UltimateActivated { .. }))
+            && self.ducker.add(start)
+        {
+            self.refresh_mix(start, start.saturating_add(Ducker::WINDOW_SAMPLES));
+        }
+
+        for (event_id, event) in events.iter().enumerate() {
+            let seed = event_seed(self.match_seed, frame_index, event_id as u64);
+            let mut voices: Vec<Voice> = Vec::with_capacity(2);
+            self.voices_for_event(event, start, seed, inv_half_w, &mut voices);
+            for voice in voices {
+                self.play(start, voice);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn voices_for_event(
+        &mut self,
+        event: &SimEvent,
+        start: usize,
+        seed: u64,
+        inv_half_w: f32,
+        out: &mut Vec<Voice>,
+    ) {
+        let pan_of = |p: [f32; 2], limit: f32| sanitize(p[0] * inv_half_w).clamp(-limit, limit);
+        let sfx = |kind, gain, pan| Voice {
+            kind,
+            params: SfxParams::default(),
+            gain,
+            pan,
+            seed,
+            bus: Bus::Sfx,
+        };
+        match event {
+            SimEvent::Parry {
+                first_id,
+                second_id,
+                position,
+                impact_speed,
+                ..
+            } => {
+                let source = format!("{first_id}|{second_id}");
+                if !self.allow_event(SfxKind::Parry, &source, start) {
+                    return;
                 }
-                SimEvent::Impact {
-                    damage, position, ..
-                } => {
-                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
-                    let gain = (0.50 + (*damage / 35.0).clamp(0.0, 0.40)).min(0.90);
-                    self.mix_impact_thud(start_frame, gain, pan);
+                let pitch = self.combo.register(start);
+                let pan = pan_of(*position, 0.75);
+                let gain = (sanitize(*impact_speed) / 25.0).clamp(0.0, 0.35) + 0.5;
+                out.push(Voice {
+                    params: SfxParams {
+                        pitch,
+                        intensity: 0.0,
+                    },
+                    ..sfx(SfxKind::Parry, gain, pan)
+                });
+                let shield_involved = [first_id, second_id]
+                    .iter()
+                    .any(|id| self.archetype(id) == Some(WeaponArchetype::Shield));
+                if shield_involved {
+                    out.push(Voice {
+                        seed: seed ^ 0x5A1E_1D00_u64,
+                        ..sfx(SfxKind::ShieldBlock, gain * SHIELD_PARRY_LAYER_GAIN, pan)
+                    });
                 }
-                SimEvent::WallBounce {
-                    position, speed, ..
-                } => {
-                    if *speed >= 1.5 {
-                        let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
-                        let gain = ((*speed / 18.0) * 0.20).clamp(0.06, 0.22);
-                        self.mix_wall_tap(start_frame, gain, pan);
-                    }
+            }
+            SimEvent::Impact {
+                attacker_id,
+                damage,
+                position,
+                ..
+            } => {
+                let archetype = self.archetype(attacker_id);
+                let kind = impact_sfx_for(archetype);
+                if !self.allow_event(kind, attacker_id, start) {
+                    return;
                 }
-                SimEvent::HazardHit { position, .. } => {
-                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
-                    self.mix_hazard_grind(start_frame, 0.55, pan);
+                let damage = sanitize(*damage).max(0.0);
+                let pan = pan_of(*position, 0.75);
+                let mut gain = (damage / 40.0).clamp(0.0, 0.3) + 0.55;
+                let mut params = SfxParams::default();
+                if kind == SfxKind::HitHeavy && damage >= HEAVY_CRIT_DAMAGE {
+                    gain *= db_to_gain(2.0);
+                    params.intensity = ((damage - 14.0) / 14.0).clamp(0.3, 1.0);
                 }
-                SimEvent::Eliminated { position, .. } => {
-                    let pan = (position[0] * inv_half_w).clamp(-0.5, 0.5);
-                    self.mix_ko_boom(start_frame, 0.95, pan);
+                out.push(Voice {
+                    params,
+                    ..sfx(kind, gain, pan)
+                });
+            }
+            SimEvent::WallBounce {
+                runner_id,
+                position,
+                speed,
+                ..
+            } => {
+                let bounce_speed = sanitize(*speed);
+                if bounce_speed >= 1.5 && self.allow_event(SfxKind::WallTap, runner_id, start) {
+                    let gain = ((bounce_speed / 18.0) * 0.2).clamp(0.06, 0.2);
+                    out.push(sfx(SfxKind::WallTap, gain, pan_of(*position, 0.75)));
                 }
-                SimEvent::UltimateActivated { position, .. } => {
-                    let pan = (position[0] * inv_half_w).clamp(-0.6, 0.6);
-                    self.mix_ultimate_gong(start_frame, 0.85, pan);
+            }
+            SimEvent::HazardHit {
+                runner_id,
+                position,
+                ..
+            } => {
+                if self.allow_event(SfxKind::HazardGrind, runner_id, start) {
+                    out.push(sfx(SfxKind::HazardGrind, 0.5, pan_of(*position, 0.75)));
                 }
-                SimEvent::UltimateEnded { .. } => {}
-                SimEvent::ProjectileSpawned {
-                    projectile_kind,
-                    position,
-                    ..
-                } => {
-                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
-                    match projectile_kind {
-                        ProjectileKind::Arrow => self.mix_bow_twang(start_frame, 0.42, pan),
-                        ProjectileKind::ArcaneOrb => self.mix_arcane_cast(start_frame, 0.36, pan),
-                    }
+            }
+            SimEvent::Eliminated {
+                runner_id,
+                position,
+                ..
+            } => {
+                if self.allow_event(SfxKind::KoFinish, runner_id, start) {
+                    out.push(sfx(SfxKind::KoFinish, 1.0, pan_of(*position, 0.5)));
                 }
-                SimEvent::ProjectileHit {
-                    projectile_kind,
-                    damage,
-                    position,
-                    ..
-                } => {
-                    let pan = (position[0] * inv_half_w).clamp(-0.75, 0.75);
-                    let gain = (0.38 + (*damage / 30.0).clamp(0.0, 0.35)).min(0.75);
-                    match projectile_kind {
-                        ProjectileKind::Arrow => self.mix_arrow_hit(start_frame, gain, pan),
-                        ProjectileKind::ArcaneOrb => self.mix_arcane_hit(start_frame, gain, pan),
-                    }
+            }
+            SimEvent::UltimateActivated {
+                runner_id,
+                position,
+                ..
+            } => {
+                if self.allow_event(SfxKind::UltimateTrigger, runner_id, start) {
+                    out.push(Voice {
+                        bus: Bus::Ultimate,
+                        ..sfx(SfxKind::UltimateTrigger, 0.9, pan_of(*position, 0.6))
+                    });
+                }
+            }
+            SimEvent::UltimateEnded { .. } => {}
+            SimEvent::ProjectileSpawned {
+                owner_id,
+                projectile_kind,
+                position,
+                ..
+            } => {
+                let (kind, gain) = match projectile_kind {
+                    ProjectileKind::Arrow => (SfxKind::BowRelease, 0.45),
+                    ProjectileKind::ArcaneOrb => (SfxKind::MagicCast, 0.4),
+                };
+                if self.allow_event(kind, owner_id, start) {
+                    out.push(sfx(kind, gain, pan_of(*position, 0.75)));
+                }
+            }
+            SimEvent::ProjectileHit {
+                owner_id,
+                projectile_kind,
+                damage,
+                position,
+                ..
+            } => {
+                let gain = (sanitize(*damage).max(0.0) / 30.0).clamp(0.0, 0.3) + 0.4;
+                let (kind, pitch) = match projectile_kind {
+                    ProjectileKind::Arrow => (SfxKind::PierceThrust, 1.08),
+                    ProjectileKind::ArcaneOrb => (SfxKind::MagicCast, 0.82),
+                };
+                let source = format!("{owner_id}#hit");
+                if self.allow_event(kind, &source, start) {
+                    out.push(Voice {
+                        params: SfxParams {
+                            pitch,
+                            intensity: 0.0,
+                        },
+                        ..sfx(kind, gain, pan_of(*position, 0.75))
+                    });
                 }
             }
         }
     }
 
-    /// Writes the soft-limited 16-bit stereo 48 kHz WAV file to `path`.
+    /// Applies the per-event cooldown (`100 ms` for `MagicCast`, `30 ms` for all other events).
+    fn allow_event(&mut self, kind: SfxKind, source: &str, start: usize) -> bool {
+        let cooldown = match kind {
+            SfxKind::MagicCast => MAGIC_CAST_COOLDOWN_SAMPLES,
+            _ => EVENT_COOLDOWN_SAMPLES,
+        };
+        self.cooldown
+            .allow_with_cooldown(kind, source, start, cooldown)
+    }
+
+    fn archetype(&self, contestant_id: &str) -> Option<WeaponArchetype> {
+        self.weapons.get(contestant_id).copied()
+    }
+
+    fn play(&mut self, start: usize, voice: Voice) {
+        let mono = synthesize(voice.kind, voice.params, voice.seed);
+        let (gl, gr) = stereo_gains(voice.gain, voice.pan);
+        let end = start.saturating_add(mono.len()).min(self.total_frames);
+        let ducked = voice.bus == Bus::Sfx && self.ducker.overlaps(start, end);
+        for (offset, &s) in mono.iter().enumerate() {
+            let pos = start + offset;
+            if pos >= self.total_frames {
+                break;
+            }
+            let (l, r) = (s * gl, s * gr);
+            let duck = if ducked {
+                self.ducker.gain_at(pos)
+            } else {
+                1.0
+            };
+            match voice.bus {
+                Bus::Sfx => add_stereo(&mut self.sfx_bus, pos, l, r),
+                Bus::Ultimate => add_stereo(&mut self.ult_bus, pos, l, r),
+            }
+            let mix_gain = if voice.bus == Bus::Sfx { duck } else { 1.0 };
+            add_stereo(&mut self.samples, pos, l * mix_gain, r * mix_gain);
+        }
+    }
+
+    /// Recomputes `samples = sfx * duck + ultimate` for frames `from..to`.
+    fn refresh_mix(&mut self, from: usize, to: usize) {
+        let to = to.min(self.total_frames);
+        for pos in from..to {
+            let duck = self.ducker.gain_at(pos);
+            let base = pos * 2;
+            for ch in base..base + 2 {
+                let sfx = self.sfx_bus.get(ch).copied().unwrap_or(0.0);
+                let ult = self.ult_bus.get(ch).copied().unwrap_or(0.0);
+                if let Some(slot) = self.samples.get_mut(ch) {
+                    *slot = sfx.mul_add(duck, ult);
+                }
+            }
+        }
+    }
+
+    /// Writes the mastered 16-bit stereo 48 kHz WAV file to `path`.
     ///
     /// # Errors
     /// Returns [`RenderError::AudioEncode`] if WAV creation or writing fails.
     pub fn write_wav(&self, path: &Path) -> Result<(), RenderError> {
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: AUDIO_SAMPLE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer =
-            hound::WavWriter::create(path, spec).map_err(|err| RenderError::AudioEncode {
-                path: path.to_path_buf(),
-                reason: err.to_string(),
-            })?;
-
-        for &sample in &self.samples {
-            // Soft limiter (`tanh`) prevents harsh clipping during dense multi-parry exchanges.
-            let limited = sample.tanh().clamp(-1.0, 1.0);
-            #[allow(clippy::cast_possible_truncation)]
-            let pcm = (limited * f32::from(i16::MAX)).round() as i16;
-            writer
-                .write_sample(pcm)
-                .map_err(|err| RenderError::AudioEncode {
-                    path: path.to_path_buf(),
-                    reason: err.to_string(),
-                })?;
-        }
-
-        writer.finalize().map_err(|err| RenderError::AudioEncode {
-            path: path.to_path_buf(),
-            reason: err.to_string(),
-        })?;
-        Ok(())
+        write_pcm16_wav(path, &self.mastered_samples())
     }
+}
 
-    fn mix_parry_clang(&mut self, start_frame: usize, gain: f32, pan: f32, combo: u32) {
-        // Metallic dual-inharmonic steel ring rising smoothly with consecutive parry combos,
-        // layered with a crisp transient click and thin high-frequency blade scrape.
-        let len = (AUDIO_SAMPLE_RATE as usize * 220) / 1000;
-        let scrape_len = (AUDIO_SAMPLE_RATE as usize * 90) / 1000;
-        let pitch_mult = 1.0 + (combo.min(8) as f32) * 0.045;
-        let (gl, gr) = stereo_gains(gain, pan);
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let env = (-t * 18.0).exp();
-            let ring = (TAU * (1480.0 * pitch_mult) * t).sin() * 0.44
-                + (TAU * (2210.0 * pitch_mult) * t).sin() * 0.34
-                + (TAU * (3570.0 * pitch_mult) * t).sin() * 0.22;
-            let click = if i < 96 {
-                deterministic_noise(i as u32 ^ 0x51A7 ^ combo.wrapping_mul(17))
-                    * (1.0 - (i as f32 / 96.0))
-                    * 0.42
-            } else {
-                0.0
-            };
-            let scrape = if i < scrape_len {
-                let scrape_env = (-t * 36.0).exp();
-                let carrier = (TAU * (4600.0 * pitch_mult) * t).sin() * 0.55
-                    + (TAU * (6150.0 * pitch_mult) * t).sin() * 0.45;
-                let grit = 0.5 + 0.5 * deterministic_noise(i as u32 ^ 0x7B31);
-                carrier * grit * scrape_env * 0.14
-            } else {
-                0.0
-            };
-            let s = (ring * env + click + scrape) * 0.74;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
+/// Writes interleaved stereo `f32` samples (already in `[-1, 1]`) as 16-bit 48 kHz WAV.
+fn write_pcm16_wav(path: &Path, samples: &[f32]) -> Result<(), RenderError> {
+    let encode_err = |err: hound::Error| RenderError::AudioEncode {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    };
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: AUDIO_SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).map_err(encode_err)?;
+    for &sample in samples {
+        let pcm = (sanitize(sample).clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+        writer.write_sample(pcm).map_err(encode_err)?;
     }
+    writer.finalize().map_err(encode_err)
+}
 
-    fn mix_impact_thud(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Heavy downward pitch sweep (170 Hz -> 48 Hz) + short crunch transient.
-        let len = (AUDIO_SAMPLE_RATE as usize * 190) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-        let mut phase = 0.0_f32;
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let freq = 48.0 + 122.0 * (-t * 28.0).exp();
-            phase += TAU * freq / (AUDIO_SAMPLE_RATE as f32);
-            let env = (-t * 16.0).exp();
-            let crunch = deterministic_noise(i as u32 ^ 0x9E37) * (-t * 55.0).exp() * 0.38;
-            let s = (phase.sin() * 0.85 + crunch) * env;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
+fn add_stereo(buf: &mut [f32], frame_idx: usize, left: f32, right: f32) {
+    let base = frame_idx.saturating_mul(2);
+    if let Some(slot) = buf.get_mut(base) {
+        *slot += left;
     }
-
-    fn mix_wall_tap(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Short, dry stone impact knock (~190 Hz damped thump + brief rock grit, ~38ms).
-        let len = (AUDIO_SAMPLE_RATE as usize * 38) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let env = (-t * 115.0).exp();
-            let stone_body = (TAU * 190.0 * t).sin() * 0.50 + (TAU * 340.0 * t).sin() * 0.15;
-            let grit = deterministic_noise(i as u32 ^ 0x2468) * (-t * 165.0).exp() * 0.45;
-            let s = stone_body * env + grit;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
+    if let Some(slot) = buf.get_mut(base + 1) {
+        *slot += right;
     }
+}
 
-    fn mix_hazard_grind(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Metallic iron cog scrape (~420 Hz FM + grit).
-        let len = (AUDIO_SAMPLE_RATE as usize * 150) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let env = (-t * 20.0).exp();
-            let mod_sig = (TAU * 95.0 * t).sin() * 2.5;
-            let fm = (TAU * 420.0 * t + mod_sig).sin();
-            let grit = deterministic_noise(i as u32 ^ 0xC065) * 0.30;
-            let s = (fm * 0.70 + grit) * env;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
-    }
-
-    fn mix_ko_boom(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Deep dramatic sub-bass KO impact (110 Hz -> 32 Hz) + metallic shimmer + stone rumble.
-        let len = (AUDIO_SAMPLE_RATE as usize * 650) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-        let mut phase = 0.0_f32;
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let freq = 32.0 + 78.0 * (-t * 10.0).exp();
-            phase += TAU * freq / (AUDIO_SAMPLE_RATE as f32);
-            let sub_env = (-t * 4.5).exp();
-            let rumble = deterministic_noise(i as u32 ^ 0xDEAD) * (-t * 9.0).exp() * 0.32;
-            let chime = (TAU * 880.0 * t).sin() * (-t * 12.0).exp() * 0.25;
-            let s = phase.sin() * sub_env * 0.85 + rumble + chime;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
-    }
-
-    fn mix_ultimate_gong(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Warm forged-bronze colosseum gong (~380ms) layered with a crisp metallic accent chime.
-        let len = (AUDIO_SAMPLE_RATE as usize * 380) / 1000;
-        let attack_samples = (AUDIO_SAMPLE_RATE as usize * 8) / 1000;
-        let chime_len = (AUDIO_SAMPLE_RATE as usize * 120) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let attack = if i < attack_samples {
-                (i as f32) / (attack_samples.max(1) as f32)
-            } else {
-                1.0
-            };
-            let body_env = attack * (-t * 6.5).exp();
-            let bronze = (TAU * 138.0 * t).sin() * 0.48
-                + (TAU * 214.0 * t).sin() * 0.28
-                + (TAU * 352.0 * t).sin() * 0.16
-                + (TAU * 528.0 * t).sin() * 0.08;
-            let chime = if i < chime_len {
-                let chime_env = (-t * 24.0).exp();
-                let ring = (TAU * 1320.0 * t).sin() * 0.55 + (TAU * 1980.0 * t).sin() * 0.45;
-                ring * chime_env * 0.30
-            } else {
-                0.0
-            };
-            let strike = if i < 160 {
-                deterministic_noise(i as u32 ^ 0xA17E) * (1.0 - (i as f32 / 160.0)) * 0.24
-            } else {
-                0.0
-            };
-            let s = (bronze * body_env * 0.88 + chime + strike) * 0.85;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
-    }
-
-    fn mix_bow_twang(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Crisp taut bowstring twang (245 Hz -> 145 Hz) + brief feathered air whoosh (~110 ms).
-        let len = (AUDIO_SAMPLE_RATE as usize * 110) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-        let mut phase = 0.0_f32;
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let freq = 145.0 + 100.0 * (-t * 28.0).exp();
-            phase += TAU * freq / (AUDIO_SAMPLE_RATE as f32);
-            let env = (-t * 24.0).exp();
-            let string_sig = phase.sin() * 0.65 + (phase * 2.0).sin() * 0.25;
-            let whoosh = deterministic_noise(i as u32 ^ 0xB077) * (-t * 48.0).exp() * 0.22;
-            let s = (string_sig * env + whoosh) * 0.78;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
-    }
-
-    fn mix_arcane_cast(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Soft crystalline arcane chime triad (660 Hz / 990 Hz / 1320 Hz, ~140 ms).
-        let len = (AUDIO_SAMPLE_RATE as usize * 140) / 1000;
-        let attack = (AUDIO_SAMPLE_RATE as usize * 6) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let att = if i < attack {
-                (i as f32) / (attack.max(1) as f32)
-            } else {
-                1.0
-            };
-            let env = att * (-t * 19.0).exp();
-            let chime = (TAU * 660.0 * t).sin() * 0.48
-                + (TAU * 990.0 * t).sin() * 0.32
-                + (TAU * 1320.0 * t).sin() * 0.20;
-            let s = chime * env * 0.72;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
-    }
-
-    fn mix_arrow_hit(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Sharp piercer thunk (~95 ms, crisp wood/stone thwack + short transient).
-        let len = (AUDIO_SAMPLE_RATE as usize * 95) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-        let mut phase = 0.0_f32;
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let freq = 95.0 + 185.0 * (-t * 45.0).exp();
-            phase += TAU * freq / (AUDIO_SAMPLE_RATE as f32);
-            let env = (-t * 32.0).exp();
-            let snap = deterministic_noise(i as u32 ^ 0xA880) * (-t * 85.0).exp() * 0.36;
-            let s = (phase.sin() * 0.75 + snap) * env;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
-    }
-
-    fn mix_arcane_hit(&mut self, start_frame: usize, gain: f32, pan: f32) {
-        // Crystalline shatter-pop (~120 ms, decaying glassy chime + light punch).
-        let len = (AUDIO_SAMPLE_RATE as usize * 120) / 1000;
-        let (gl, gr) = stereo_gains(gain, pan);
-        for i in 0..len {
-            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
-            let env = (-t * 24.0).exp();
-            let glass = (TAU * 1180.0 * t).sin() * 0.42
-                + (TAU * 1760.0 * t).sin() * 0.30
-                + (TAU * 220.0 * t).sin() * 0.28;
-            let pop = deterministic_noise(i as u32 ^ 0xC815) * (-t * 70.0).exp() * 0.25;
-            let s = (glass * 0.80 + pop) * env;
-            self.add_stereo(start_frame + i, s * gl, s * gr);
-        }
-    }
-
-    fn add_stereo(&mut self, frame_idx: usize, left: f32, right: f32) {
-        let base = frame_idx.saturating_mul(2);
-        if let Some(slot) = self.samples.get_mut(base) {
-            *slot += left;
-        }
-        if let Some(slot) = self.samples.get_mut(base + 1) {
-            *slot += right;
-        }
-    }
+fn sanitize(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
 }
 
 fn stereo_gains(gain: f32, pan: f32) -> (f32, f32) {
@@ -408,13 +442,309 @@ fn stereo_gains(gain: f32, pan: f32) -> (f32, f32) {
     (gain * (1.0 - p).sqrt(), gain * p.sqrt())
 }
 
-/// Pure deterministic hash-based white noise in `[-1.0, 1.0]` (zero PRNG state needed).
-#[allow(clippy::cast_precision_loss)]
-fn deterministic_noise(n: u32) -> f32 {
-    let mut x = n.wrapping_mul(0x27D4_EB2D);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x85EB_CA6B);
-    x ^= x >> 13;
-    let unit = (x as f32) / (u32::MAX as f32);
-    unit * 2.0 - 1.0
+/// Labeled cue inside an SFX preview track.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SfxCue {
+    /// Human-readable description of the demo segment.
+    pub label: String,
+    /// Segment start time in seconds.
+    pub start_secs: f32,
+}
+
+/// Rendered SFX demo reel (see [`render_sfx_preview`]).
+#[derive(Debug, Clone)]
+pub struct SfxPreview {
+    /// The mixed (pre-master) track; call [`AudioTrack::write_wav`] to master and save it.
+    pub track: AudioTrack,
+    /// Segment cues in playback order.
+    pub cues: Vec<SfxCue>,
+}
+
+/// Silence between preview segments (`0.4 s` = 24 frames).
+const PREVIEW_GAP_FRAMES: u64 = 24;
+
+/// Renders a deterministic demo reel of every procedural SFX (0.4 s gaps), driven through the
+/// real `SimEvent` mapping, ending with a 6x rapid parry combo (0.25 s apart) that exercises
+/// combo pitch scaling (`1.00x -> 1.20x`).
+#[must_use]
+pub fn render_sfx_preview(seed: u64) -> SfxPreview {
+    let segments = preview_segments();
+    let mut cues = Vec::with_capacity(segments.len());
+    let mut timeline: BTreeMap<u64, Vec<SimEvent>> = BTreeMap::new();
+    let mut cursor: u64 = PREVIEW_GAP_FRAMES / 2;
+    for (label, events, tail_kind) in segments {
+        let last_offset = events.iter().map(|(o, _)| *o).max().unwrap_or(0);
+        for (offset, event) in events {
+            timeline
+                .entry(cursor + offset)
+                .or_default()
+                .push(with_tick(event, cursor + offset));
+        }
+        cues.push(SfxCue {
+            label: label.to_owned(),
+            start_secs: cursor as f32 / 60.0,
+        });
+        let tail_frames = (u64::from(tail_kind.duration_ms()) * 60).div_ceil(1000);
+        cursor += last_offset + tail_frames + PREVIEW_GAP_FRAMES;
+    }
+    let mut track = AudioTrack::with_seed(cursor, seed);
+    for (frame, events) in &timeline {
+        track.mix_frame_events(*frame, events, 6.0);
+    }
+    SfxPreview { track, cues }
+}
+
+type PreviewSegment = (&'static str, Vec<(u64, SimEvent)>, SfxKind);
+
+#[allow(clippy::too_many_lines)]
+fn preview_segments() -> Vec<PreviewSegment> {
+    let parry = |a: &str, b: &str, x: f32| SimEvent::Parry {
+        tick: 0,
+        first_id: a.to_owned(),
+        second_id: b.to_owned(),
+        position: [x, 0.0],
+        impact_speed: 12.0,
+    };
+    let impact = |attacker: &str, damage: f32| SimEvent::Impact {
+        tick: 0,
+        attacker_id: attacker.to_owned(),
+        defender_id: String::from("dummy"),
+        damage,
+        position: [0.0, 0.0],
+    };
+    let spawn = |owner: &str, kind| SimEvent::ProjectileSpawned {
+        tick: 0,
+        projectile_id: 1,
+        owner_id: owner.to_owned(),
+        projectile_kind: kind,
+        position: [0.0, 0.0],
+        velocity: [10.0, 0.0],
+    };
+    let hit = |owner: &str, kind| SimEvent::ProjectileHit {
+        tick: 0,
+        projectile_id: 1,
+        owner_id: owner.to_owned(),
+        target_id: String::from("dummy"),
+        projectile_kind: kind,
+        damage: 8.0,
+        position: [0.0, 0.0],
+    };
+    let ultimate = || SimEvent::UltimateActivated {
+        tick: 0,
+        runner_id: String::from("dragon_slayer"),
+        ultimate_name: String::from("Colossus Cleave"),
+        duration_ticks: 180,
+        position: [0.0, 0.0],
+    };
+    let combo: Vec<(u64, SimEvent)> = (0..6_u64)
+        .map(|k| {
+            let x = if k % 2 == 0 { -1.5 } else { 1.5 };
+            (k * 15, parry("demon_katana", "colosseum_gladius", x))
+        })
+        .collect();
+    vec![
+        (
+            "Parry (Demon Katana vs Colosseum Gladius)",
+            vec![(0, parry("colosseum_gladius", "demon_katana", 0.0))],
+            SfxKind::Parry,
+        ),
+        (
+            "SlashLight (Demon Katana)",
+            vec![(0, impact("demon_katana", 9.0))],
+            SfxKind::SlashLight,
+        ),
+        (
+            "SlashLight (Colosseum Gladius)",
+            vec![(0, impact("colosseum_gladius", 10.0))],
+            SfxKind::SlashLight,
+        ),
+        (
+            "HitHeavy (Executioner Axe)",
+            vec![(0, impact("executioner_axe", 13.0))],
+            SfxKind::HitHeavy,
+        ),
+        (
+            "HitHeavy CRIT (Dragon Slayer, 28 dmg)",
+            vec![(0, impact("dragon_slayer", 28.0))],
+            SfxKind::HitHeavy,
+        ),
+        (
+            "PierceThrust (Primal Spear)",
+            vec![(0, impact("primal_spear", 10.0))],
+            SfxKind::PierceThrust,
+        ),
+        (
+            "BowRelease (Titan Bow)",
+            vec![(0, spawn("titan_bow", ProjectileKind::Arrow))],
+            SfxKind::BowRelease,
+        ),
+        (
+            "Arrow hit (PierceThrust variant)",
+            vec![(0, hit("titan_bow", ProjectileKind::Arrow))],
+            SfxKind::PierceThrust,
+        ),
+        (
+            "MagicCast (Arcane Wand)",
+            vec![(0, spawn("arcane_wand", ProjectileKind::ArcaneOrb))],
+            SfxKind::MagicCast,
+        ),
+        (
+            "Arcane orb hit (MagicCast variant)",
+            vec![(0, hit("arcane_wand", ProjectileKind::ArcaneOrb))],
+            SfxKind::MagicCast,
+        ),
+        (
+            "ShieldBlock (Aegis Shield bash)",
+            vec![(0, impact("aegis_shield", 8.0))],
+            SfxKind::ShieldBlock,
+        ),
+        (
+            "Parry + ShieldBlock layer (Aegis Shield vs Demon Katana)",
+            vec![(0, parry("aegis_shield", "demon_katana", 0.0))],
+            SfxKind::ShieldBlock,
+        ),
+        (
+            "WallTap (wall bounce)",
+            vec![(
+                0,
+                SimEvent::WallBounce {
+                    tick: 0,
+                    runner_id: String::from("demon_katana"),
+                    position: [-5.5, 0.0],
+                    speed: 14.0,
+                },
+            )],
+            SfxKind::WallTap,
+        ),
+        (
+            "HazardGrind (iron cog)",
+            vec![(
+                0,
+                SimEvent::HazardHit {
+                    tick: 0,
+                    runner_id: String::from("demon_katana"),
+                    prefab_id: String::from("cog"),
+                    damage: 5.0,
+                    position: [0.0, 0.0],
+                },
+            )],
+            SfxKind::HazardGrind,
+        ),
+        (
+            "UltimateTrigger",
+            vec![(0, ultimate())],
+            SfxKind::UltimateTrigger,
+        ),
+        (
+            "UltimateTrigger + slash ducked -6 dB",
+            vec![(0, ultimate()), (6, impact("demon_katana", 9.0))],
+            SfxKind::UltimateTrigger,
+        ),
+        (
+            "KoFinish",
+            vec![(
+                0,
+                SimEvent::Eliminated {
+                    tick: 0,
+                    runner_id: String::from("executioner_axe"),
+                    killer_id: Some(String::from("demon_katana")),
+                    position: [0.0, 0.0],
+                },
+            )],
+            SfxKind::KoFinish,
+        ),
+        (
+            "Cooldown: duplicate parry 16 ms later is ignored",
+            vec![
+                (0, parry("dragon_slayer", "primal_spear", 0.0)),
+                (1, parry("dragon_slayer", "primal_spear", 0.0)),
+            ],
+            SfxKind::Parry,
+        ),
+        (
+            "6x rapid parry combo (0.25 s apart, 1.00x -> 1.20x pitch)",
+            combo,
+            SfxKind::Parry,
+        ),
+    ]
+}
+
+fn with_tick(mut event: SimEvent, frame: u64) -> SimEvent {
+    match &mut event {
+        SimEvent::Impact { tick, .. }
+        | SimEvent::Parry { tick, .. }
+        | SimEvent::WallBounce { tick, .. }
+        | SimEvent::HazardHit { tick, .. }
+        | SimEvent::Eliminated { tick, .. }
+        | SimEvent::UltimateActivated { tick, .. }
+        | SimEvent::UltimateEnded { tick, .. }
+        | SimEvent::ProjectileSpawned { tick, .. }
+        | SimEvent::ProjectileHit { tick, .. } => *tick = frame,
+    }
+    event
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arcane_spawn(tick: u64, id: u64) -> SimEvent {
+        SimEvent::ProjectileSpawned {
+            tick,
+            projectile_id: id,
+            owner_id: String::from("arcane_wand"),
+            projectile_kind: ProjectileKind::ArcaneOrb,
+            position: [0.0, 0.0],
+            velocity: [10.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn magic_cast_uses_100ms_cooldown_and_sits_below_parry() {
+        let mut single = AudioTrack::with_seed(20, 77);
+        single.mix_frame_events(0, &[arcane_spawn(0, 1)], 6.0);
+
+        // Rapid volley within < 100 ms (frames 1..=5 = 16.7..83.3 ms) is suppressed.
+        let mut barrage = AudioTrack::with_seed(20, 77);
+        barrage.mix_frame_events(0, &[arcane_spawn(0, 1)], 6.0);
+        for frame in 1..=5_u64 {
+            barrage.mix_frame_events(frame, &[arcane_spawn(frame, frame + 1)], 6.0);
+        }
+        assert_eq!(single.samples(), barrage.samples());
+
+        // Frame 6 (100 ms = 4_800 samples) is allowed again.
+        let mut allowed = barrage;
+        allowed.mix_frame_events(6, &[arcane_spawn(6, 7)], 6.0);
+        assert_ne!(single.samples(), allowed.samples());
+
+        // MagicCast sits well below Parry so weapon clashes dominate the mix.
+        let mut parry = AudioTrack::with_seed(20, 77);
+        parry.mix_frame_events(
+            0,
+            &[SimEvent::Parry {
+                tick: 0,
+                first_id: String::from("arcane_wand"),
+                second_id: String::from("primal_spear"),
+                position: [0.0, 0.0],
+                impact_speed: 12.0,
+            }],
+            6.0,
+        );
+        let magic_peak = single
+            .samples()
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        let parry_peak = parry
+            .samples()
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            magic_peak > 0.05 && magic_peak < parry_peak * 0.45,
+            "MagicCast peak ({magic_peak}) should sit cleanly below Parry ({parry_peak})"
+        );
+    }
 }

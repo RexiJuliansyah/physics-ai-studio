@@ -13,7 +13,7 @@ use sim_core::{
 };
 use sim_render::{
     AspectRatio, DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, ExportOptions, RenderConfig,
-    export_match_to_mp4,
+    export_match_to_mp4, render_sfx_preview,
 };
 
 /// Binary CLI toggle value (`on` or `off`) for overriding boolean match rules.
@@ -128,6 +128,15 @@ enum Commands {
         #[arg(long = "ultimates", value_enum)]
         ultimates: Option<ToggleArg>,
     },
+    /// Render a demo `.wav` of every procedural SFX (0.4 s gaps) incl. a 6x rapid parry combo.
+    SfxPreview {
+        /// Destination `.wav` output file path.
+        #[arg(long = "out", default_value = "sfx_preview.wav")]
+        out: PathBuf,
+        /// Deterministic seed driving per-event micro-variation.
+        #[arg(long = "seed", default_value_t = 48_209)]
+        seed: u64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -192,7 +201,41 @@ fn main() -> Result<()> {
             bgm_volume,
             ultimates,
         ),
+        Commands::SfxPreview { out, seed } => run_sfx_preview(&out, seed),
     }
+}
+
+fn run_sfx_preview(out_path: &Path, seed: u64) -> Result<()> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create output directory for {}",
+                out_path.display()
+            )
+        })?;
+    }
+    let started = Instant::now();
+    let preview = render_sfx_preview(seed);
+    preview
+        .track
+        .write_wav(out_path)
+        .with_context(|| format!("failed to write SFX preview to {}", out_path.display()))?;
+    for cue in &preview.cues {
+        println!("{:>6.2}s  {}", cue.start_secs, cue.label);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let duration = preview.track.total_sample_frames() as f64 / 48_000.0;
+    println!(
+        "SFX_PREVIEW out={} seed={} cues={} duration={:.2}s elapsed={:.2}s",
+        out_path.display(),
+        seed,
+        preview.cues.len(),
+        duration,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 fn print_starter_weapons() {

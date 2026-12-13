@@ -1,0 +1,1063 @@
+//! 100% procedural DSP SFX synthesis (zero external `.wav` assets).
+//!
+//! Every sound is generated from first principles — exponential envelopes, RBJ biquad filters,
+//! seeded white noise, exponential pitch sweeps, inharmonic modal banks, and light FM — at the
+//! exact 48 kHz sample rate of the 60 FPS video pipeline (`800` samples per tick).
+//!
+//! # Determinism
+//! Each voice is rendered from a [`SfxRng`] (`SplitMix64`) seeded via [`event_seed`]
+//! (`match_seed ^ event_tick ^ event_id`). The same seed always yields bit-identical samples,
+//! while different events receive a subtle [`MicroVariation`] (`±3 %` pitch, `±1.5 dB` gain) so
+//! dense parry exchanges never sound robotic.
+//!
+//! # Master bus
+//! [`MasterBus`] applies a `60 Hz` Butterworth high-pass (phone-speaker clarity) followed by a
+//! `tanh` soft clipper whose ceiling is exactly `-1.0 dBFS`, so the output can never digitally
+//! clip no matter how many impacts overlap.
+
+// DSP math intentionally converts between sample indices (`usize`) and seconds (`f32`); all
+// indices are bounded by short voice lengths (< 1 s = 48 000 samples), so precision is exact.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+
+use std::collections::BTreeMap;
+use std::f32::consts::{PI, TAU};
+
+use sim_core::WeaponArchetype;
+
+/// Synthesis sample rate in Hz (identical to the video pipeline's audio track).
+pub const SFX_SAMPLE_RATE: u32 = 48_000;
+const SR: f32 = 48_000.0;
+
+/// Maximum relative pitch jitter per event (`±3 %`).
+pub const PITCH_JITTER: f32 = 0.03;
+/// Maximum gain jitter per event in decibels (`±1.5 dB`).
+pub const GAIN_JITTER_DB: f32 = 1.5;
+
+/// Parries closer than this (seconds) stack the combo pitch.
+pub const PARRY_COMBO_WINDOW_SECS: f32 = 0.5;
+/// Parries further apart than this (seconds) reset the combo pitch to `1.0x`.
+pub const PARRY_COMBO_RESET_SECS: f32 = 0.6;
+/// Pitch increase per combo stack (`+4 %`).
+pub const PARRY_COMBO_STEP: f32 = 0.04;
+/// Maximum combo pitch multiplier.
+pub const PARRY_COMBO_MAX_PITCH: f32 = 1.35;
+
+/// Identical events re-triggered within this many samples (`30 ms`) are ignored.
+pub const EVENT_COOLDOWN_SAMPLES: usize = (SFX_SAMPLE_RATE as usize * 30) / 1000;
+/// Longer re-trigger cooldown for [`SfxKind::MagicCast`] (`100 ms`) so rapid orb volleys
+/// stay subtle and never stack over weapon duels.
+pub const MAGIC_CAST_COOLDOWN_SAMPLES: usize = (SFX_SAMPLE_RATE as usize * 100) / 1000;
+/// Output gain trim for [`SfxKind::MagicCast`] in decibels (`-5.5 dB`, ~`0.53x` amplitude).
+pub const MAGIC_CAST_GAIN_DB: f32 = -5.5;
+
+/// Gain reduction applied to non-ultimate SFX while an ultimate is dominant (`-6 dB`).
+pub const DUCK_GAIN_DB: f32 = -6.0;
+/// Duration of the full-depth duck after an ultimate triggers (`200 ms`).
+pub const DUCK_HOLD_SAMPLES: usize = (SFX_SAMPLE_RATE as usize * 200) / 1000;
+const DUCK_ATTACK_SAMPLES: usize = (SFX_SAMPLE_RATE as usize * 5) / 1000;
+const DUCK_RELEASE_SAMPLES: usize = (SFX_SAMPLE_RATE as usize * 20) / 1000;
+
+/// Master high-pass cutoff in Hz (removes sub-rumble that phone speakers turn into mud).
+pub const MASTER_HPF_HZ: f32 = 60.0;
+/// Soft-clipper drive applied before `tanh`.
+pub const MASTER_DRIVE: f32 = 1.3;
+/// Master output ceiling (`-1.0 dBFS` = `10^(-1/20)`).
+pub const MASTER_CEILING: f32 = 0.891_250_96;
+
+/// Procedurally synthesized sound-effect recipes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SfxKind {
+    /// Metallic blade clash: band-passed noise click + inharmonic modal ring.
+    Parry,
+    /// Light blade slash (Demon Katana, Colosseum Gladius).
+    SlashLight,
+    /// Heavy cleaving hit (Executioner Axe, Dragon Slayer).
+    HitHeavy,
+    /// Spear thrust / arrow pierce (Primal Spear, Titan Bow arrows).
+    PierceThrust,
+    /// Bowstring twang + arrow whoosh (Titan Bow).
+    BowRelease,
+    /// Crystalline FM cast (Arcane Wand).
+    MagicCast,
+    /// Resonant shield clang + thud (Aegis Shield).
+    ShieldBlock,
+    /// Sub-bass drop + noise riser when an ultimate activates.
+    UltimateTrigger,
+    /// Deep KO impact with a long metallic crash tail.
+    KoFinish,
+    /// Short dry stone knock for arena wall bounces.
+    WallTap,
+    /// Iron cog scrape for arena hazard contacts.
+    HazardGrind,
+}
+
+impl SfxKind {
+    /// Every recipe, in preview order.
+    pub const ALL: [Self; 11] = [
+        Self::Parry,
+        Self::SlashLight,
+        Self::HitHeavy,
+        Self::PierceThrust,
+        Self::BowRelease,
+        Self::MagicCast,
+        Self::ShieldBlock,
+        Self::UltimateTrigger,
+        Self::KoFinish,
+        Self::WallTap,
+        Self::HazardGrind,
+    ];
+
+    /// Rendered voice length in milliseconds (includes the decay tail).
+    #[must_use]
+    pub const fn duration_ms(self) -> u32 {
+        match self {
+            Self::Parry => 220,
+            Self::SlashLight => 90,
+            Self::HitHeavy => 160,
+            Self::PierceThrust | Self::WallTap => 80,
+            Self::BowRelease => 110,
+            Self::MagicCast => 75,
+            Self::HazardGrind => 150,
+            Self::ShieldBlock => 190,
+            Self::UltimateTrigger => 340,
+            Self::KoFinish => 950,
+        }
+    }
+
+    /// Rendered voice length in samples at [`SFX_SAMPLE_RATE`].
+    #[must_use]
+    pub const fn len_samples(self) -> usize {
+        (SFX_SAMPLE_RATE as usize * self.duration_ms() as usize) / 1000
+    }
+
+    /// Re-trigger cooldown in samples (`100 ms` for [`Self::MagicCast`], `30 ms` for all others).
+    #[must_use]
+    pub const fn cooldown_samples(self) -> usize {
+        match self {
+            Self::MagicCast => MAGIC_CAST_COOLDOWN_SAMPLES,
+            _ => EVENT_COOLDOWN_SAMPLES,
+        }
+    }
+
+    /// Per-recipe output gain trim applied after peak normalization.
+    #[must_use]
+    pub fn output_gain(self) -> f32 {
+        match self {
+            Self::MagicCast => db_to_gain(MAGIC_CAST_GAIN_DB),
+            _ => 1.0,
+        }
+    }
+
+    /// Stable human-readable recipe name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Parry => "Parry",
+            Self::SlashLight => "SlashLight",
+            Self::HitHeavy => "HitHeavy",
+            Self::PierceThrust => "PierceThrust",
+            Self::BowRelease => "BowRelease",
+            Self::MagicCast => "MagicCast",
+            Self::ShieldBlock => "ShieldBlock",
+            Self::UltimateTrigger => "UltimateTrigger",
+            Self::KoFinish => "KoFinish",
+            Self::WallTap => "WallTap",
+            Self::HazardGrind => "HazardGrind",
+        }
+    }
+}
+
+/// Maps the attacker's weapon archetype to its melee impact recipe.
+///
+/// Unknown attackers (custom IDs not in the roster) fall back to [`SfxKind::SlashLight`].
+#[must_use]
+pub const fn impact_sfx_for(archetype: Option<WeaponArchetype>) -> SfxKind {
+    match archetype {
+        Some(WeaponArchetype::HeavyCrush | WeaponArchetype::BattleAxe) => SfxKind::HitHeavy,
+        Some(WeaponArchetype::Spear) => SfxKind::PierceThrust,
+        Some(WeaponArchetype::Shield) => SfxKind::ShieldBlock,
+        Some(
+            WeaponArchetype::RapidSlash
+            | WeaponArchetype::ChargeParry
+            | WeaponArchetype::Bow
+            | WeaponArchetype::Wand,
+        )
+        | None => SfxKind::SlashLight,
+    }
+}
+
+/// Per-voice synthesis parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SfxParams {
+    /// Base pitch multiplier (e.g. parry combo scaling); micro-jitter is applied on top.
+    pub pitch: f32,
+    /// Extra weight in `0.0..=1.0` (critical/heavy hits get more low-end body).
+    pub intensity: f32,
+}
+
+impl Default for SfxParams {
+    fn default() -> Self {
+        Self {
+            pitch: 1.0,
+            intensity: 0.0,
+        }
+    }
+}
+
+impl SfxParams {
+    fn sanitized(self) -> Self {
+        let pitch = if self.pitch.is_finite() {
+            self.pitch.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        let intensity = if self.intensity.is_finite() {
+            self.intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self { pitch, intensity }
+    }
+}
+
+/// Deterministic `SplitMix64` PRNG used for noise and micro-variation.
+#[derive(Debug, Clone)]
+pub struct SfxRng {
+    state: u64,
+}
+
+impl SfxRng {
+    /// Creates a generator from a 64-bit seed.
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// Returns the next raw 64-bit value.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Returns a uniform value in `[0.0, 1.0)`.
+    pub fn next_unit(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / 16_777_216.0
+    }
+
+    /// Returns a uniform value in `[-1.0, 1.0)` (white noise sample).
+    pub fn next_bipolar(&mut self) -> f32 {
+        self.next_unit().mul_add(2.0, -1.0)
+    }
+}
+
+/// Derives the per-event seed `match_seed ^ event_tick ^ event_id`.
+///
+/// `event_id` is rotated into the high word first so `(tick, id)` pairs such as `(2, 1)` and
+/// `(3, 0)` never collide.
+#[must_use]
+pub const fn event_seed(match_seed: u64, event_tick: u64, event_id: u64) -> u64 {
+    match_seed ^ event_tick ^ event_id.rotate_left(32)
+}
+
+/// Converts decibels to a linear amplitude factor.
+#[must_use]
+pub fn db_to_gain(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+/// Deterministic per-event pitch and gain micro-variation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MicroVariation {
+    /// Pitch multiplier in `[0.97, 1.03]`.
+    pub pitch_mult: f32,
+    /// Linear gain multiplier in `[-1.5 dB, +1.5 dB]`.
+    pub gain_mult: f32,
+}
+
+impl MicroVariation {
+    /// Draws a variation from `rng` (consumes exactly two values).
+    pub fn from_rng(rng: &mut SfxRng) -> Self {
+        let pitch_mult = rng.next_bipolar().mul_add(PITCH_JITTER, 1.0);
+        let gain_mult = db_to_gain(rng.next_bipolar() * GAIN_JITTER_DB);
+        Self {
+            pitch_mult,
+            gain_mult,
+        }
+    }
+}
+
+/// RBJ-cookbook biquad filter (transposed direct form II).
+#[derive(Debug, Clone, Copy)]
+pub struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn omega(fc: f32, q: f32) -> (f32, f32) {
+        let fc = if fc.is_finite() {
+            fc.clamp(10.0, SR * 0.45)
+        } else {
+            1_000.0
+        };
+        let q = if q.is_finite() { q.max(0.1) } else { 0.707 };
+        let w0 = TAU * fc / SR;
+        (w0.cos(), w0.sin() / (2.0 * q))
+    }
+
+    fn from_coeffs(b: [f32; 3], a: [f32; 3]) -> Self {
+        let [b0, b1, b2] = b;
+        let [a0, a1, a2] = a;
+        let inv = if a0.abs() > f32::EPSILON {
+            1.0 / a0
+        } else {
+            1.0
+        };
+        Self {
+            b0: b0 * inv,
+            b1: b1 * inv,
+            b2: b2 * inv,
+            a1: a1 * inv,
+            a2: a2 * inv,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// Second-order low-pass.
+    #[must_use]
+    pub fn lowpass(fc: f32, q: f32) -> Self {
+        let (cos, alpha) = Self::omega(fc, q);
+        Self::from_coeffs(
+            [(1.0 - cos) * 0.5, 1.0 - cos, (1.0 - cos) * 0.5],
+            [1.0 + alpha, -2.0 * cos, 1.0 - alpha],
+        )
+    }
+
+    /// Second-order high-pass.
+    #[must_use]
+    pub fn highpass(fc: f32, q: f32) -> Self {
+        let (cos, alpha) = Self::omega(fc, q);
+        Self::from_coeffs(
+            [
+                f32::midpoint(1.0, cos),
+                -(1.0 + cos),
+                f32::midpoint(1.0, cos),
+            ],
+            [1.0 + alpha, -2.0 * cos, 1.0 - alpha],
+        )
+    }
+
+    /// Band-pass with constant `0 dB` peak gain.
+    #[must_use]
+    pub fn bandpass(fc: f32, q: f32) -> Self {
+        let (cos, alpha) = Self::omega(fc, q);
+        Self::from_coeffs([alpha, 0.0, -alpha], [1.0 + alpha, -2.0 * cos, 1.0 - alpha])
+    }
+
+    /// Band-pass spanning `lo..hi` Hz (geometric center, `Q = fc / bandwidth`).
+    #[must_use]
+    pub fn band(lo: f32, hi: f32) -> Self {
+        let center = (lo * hi).max(1.0).sqrt();
+        let width = (hi - lo).abs().max(1.0);
+        Self::bandpass(center, center / width)
+    }
+
+    /// Re-tunes as a band-pass while preserving filter state (for sweeps).
+    pub fn retune_bandpass(&mut self, fc: f32, q: f32) {
+        let fresh = Self::bandpass(fc, q);
+        self.b0 = fresh.b0;
+        self.b1 = fresh.b1;
+        self.b2 = fresh.b2;
+        self.a1 = fresh.a1;
+        self.a2 = fresh.a2;
+    }
+
+    /// Filters one sample.
+    pub fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0.mul_add(x, self.z1);
+        self.z1 = self.b1.mul_add(x, (-self.a1).mul_add(y, self.z2));
+        self.z2 = self.b2.mul_add(x, -self.a2 * y);
+        if y.is_finite() {
+            y
+        } else {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            0.0
+        }
+    }
+}
+
+/// Exponential decay reaching `-60 dB` at `dur` seconds and silence afterwards.
+fn decay(t: f32, dur: f32) -> f32 {
+    if t >= dur || dur <= 0.0 {
+        0.0
+    } else {
+        (-t * 6.9 / dur).exp()
+    }
+}
+
+/// Linear attack ramp over `att` seconds.
+fn attack(t: f32, att: f32) -> f32 {
+    if att <= 0.0 || t >= att { 1.0 } else { t / att }
+}
+
+/// Exponential pitch glide from `start` to `end` Hz that settles within `dur` seconds.
+fn glide(t: f32, start: f32, end: f32, dur: f32) -> f32 {
+    (start - end).mul_add((-t * 5.0 / dur.max(1e-3)).exp(), end)
+}
+
+/// Gentle `tanh` saturation that adds odd harmonics so sub-bass reads on phone speakers.
+fn saturate(x: f32, drive: f32) -> f32 {
+    (x * drive).tanh() / drive.tanh()
+}
+
+/// Phase accumulator for swept oscillators.
+#[derive(Debug, Clone, Copy, Default)]
+struct Osc {
+    phase: f32,
+}
+
+impl Osc {
+    fn tick(&mut self, freq: f32) -> f32 {
+        let out = self.phase.sin();
+        self.phase = (self.phase + TAU * freq / SR).rem_euclid(TAU);
+        out
+    }
+}
+
+fn time_at(i: usize) -> f32 {
+    i as f32 / SR
+}
+
+fn secs(n: usize) -> f32 {
+    n as f32 / SR
+}
+
+/// Synthesizes one deterministic mono voice for `kind`.
+///
+/// The returned buffer has length [`SfxKind::len_samples`], a peak of `gain_mult` (micro
+/// variation, about `0.84..=1.19`), and an anti-click fade-out on its final 4 ms.
+#[must_use]
+pub fn synthesize(kind: SfxKind, params: SfxParams, seed: u64) -> Vec<f32> {
+    let params = params.sanitized();
+    let mut rng = SfxRng::new(seed);
+    let variation = MicroVariation::from_rng(&mut rng);
+    let pitch = params.pitch * variation.pitch_mult;
+    let n = kind.len_samples();
+    let mut buf = match kind {
+        SfxKind::Parry => parry(n, pitch, &mut rng),
+        SfxKind::SlashLight => slash_light(n, pitch, params.intensity, &mut rng),
+        SfxKind::HitHeavy => hit_heavy(n, pitch, params.intensity, &mut rng),
+        SfxKind::PierceThrust => pierce_thrust(n, pitch, &mut rng),
+        SfxKind::BowRelease => bow_release(n, pitch, &mut rng),
+        SfxKind::MagicCast => magic_cast(n, pitch),
+        SfxKind::ShieldBlock => shield_block(n, pitch, &mut rng),
+        SfxKind::UltimateTrigger => ultimate_trigger(n, pitch, &mut rng),
+        SfxKind::KoFinish => ko_finish(n, pitch, &mut rng),
+        SfxKind::WallTap => wall_tap(n, pitch, &mut rng),
+        SfxKind::HazardGrind => hazard_grind(n, pitch, &mut rng),
+    };
+    finalize(&mut buf, variation.gain_mult * kind.output_gain());
+    buf
+}
+
+/// Anti-click fade-out, peak normalization to `1.0`, then gain jitter.
+fn finalize(buf: &mut [f32], gain: f32) {
+    let len = buf.len();
+    let fade = ((SFX_SAMPLE_RATE as usize * 4) / 1000).min(len / 4).max(1);
+    for (k, s) in buf.iter_mut().rev().take(fade).enumerate() {
+        *s *= k as f32 / fade as f32;
+    }
+    let peak = buf
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite())
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    let scale = if peak > 1e-6 { gain / peak } else { 0.0 };
+    for s in buf.iter_mut() {
+        *s = if s.is_finite() { *s * scale } else { 0.0 };
+    }
+}
+
+fn parry(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Transient 0–15 ms: boosted 2.5–6 kHz band-pass noise (+2.8 dB) for sharp steel-scrape bite.
+    // Ring 0–180 ms: inharmonic modal partials (1.0, 2.76, 5.40, 8.93) of ~1050 Hz, with drier
+    // upper-partial decay so the tail stays crisp instead of bell-like.
+    const RATIOS: [f32; 4] = [1.0, 2.76, 5.40, 8.93];
+    const AMPS: [f32; 4] = [1.0, 0.55, 0.35, 0.2];
+    const DECAYS: [f32; 4] = [0.18, 0.13, 0.064, 0.041];
+    let f0 = 1_050.0 * pitch;
+    let mut freqs = [0.0_f32; 4];
+    for (f, ratio) in freqs.iter_mut().zip(RATIOS) {
+        // ±0.4 % per-partial detune keeps each clash alive.
+        *f = f0 * ratio * rng.next_bipolar().mul_add(0.004, 1.0);
+    }
+    let mut click_bp = Biquad::band(2_500.0, 6_000.0);
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let click = if t < 0.015 {
+                click_bp.process(rng.next_bipolar()) * decay(t, 0.015) * 4.45
+            } else {
+                0.0
+            };
+            let modal: f32 = freqs
+                .iter()
+                .zip(AMPS)
+                .zip(DECAYS)
+                .map(|((f, a), d)| (TAU * f * t).sin() * a * decay(t, d))
+                .sum();
+            click + modal * 0.5
+        })
+        .collect()
+}
+
+fn slash_light(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Tighter body punch (180 -> 75 Hz, -3.5 dB) so it contrasts with HitHeavy, led by a sharp
+    // >4 kHz high-pass wind-slice (52 ms).
+    let mut osc = Osc::default();
+    let mut hp1 = Biquad::highpass(4_200.0, 0.707);
+    let mut hp2 = Biquad::highpass(4_200.0, 0.707);
+    let body_gain = 0.2f32.mul_add(intensity, 0.6);
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let body = saturate(osc.tick(glide(t, 180.0 * pitch, 75.0 * pitch, 0.06)), 2.0)
+                * decay(t, 0.06)
+                * body_gain;
+            let slice = hp2.process(hp1.process(rng.next_bipolar()))
+                * attack(t, 0.001)
+                * decay(t, 0.052)
+                * 1.3;
+            body + slice
+        })
+        .collect()
+}
+
+fn hit_heavy(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Deeper body 150 -> 35 Hz (110 ms) + 800 Hz–2 kHz crunch (50 ms); crits push low-end.
+    let mut osc = Osc::default();
+    let mut crunch_bp = Biquad::band(800.0, 2_000.0);
+    let body_gain = 0.5f32.mul_add(intensity, 1.0);
+    let drive = 2.5 + intensity;
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let body = saturate(osc.tick(glide(t, 150.0 * pitch, 35.0 * pitch, 0.11)), drive)
+                * attack(t, 0.0015)
+                * decay(t, 0.11)
+                * body_gain;
+            let crunch = crunch_bp.process(rng.next_bipolar()) * decay(t, 0.05) * 3.0;
+            body + crunch
+        })
+        .collect()
+}
+
+fn pierce_thrust(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Sharp 3.5–7.5 kHz point bite (25 ms) + >4.5 kHz high-pass thrust air (48 ms) over a lean
+    // 240 -> 95 Hz body sweep (-3.8 dB) so thrust feels needle-sharp rather than kick-like.
+    let mut osc = Osc::default();
+    let mut bp = Biquad::band(3_500.0, 7_500.0);
+    let mut hp1 = Biquad::highpass(4_500.0, 0.707);
+    let mut hp2 = Biquad::highpass(4_500.0, 0.707);
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let noise = rng.next_bipolar();
+            let tip = bp.process(noise) * decay(t, 0.025) * 1.8;
+            let air = hp2.process(hp1.process(noise)) * attack(t, 0.001) * decay(t, 0.048) * 1.25;
+            let body = saturate(osc.tick(glide(t, 240.0 * pitch, 95.0 * pitch, 0.055)), 1.8)
+                * decay(t, 0.055)
+                * 0.58;
+            tip + air + body
+        })
+        .collect()
+}
+
+fn bow_release(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Damped string 220 -> 140 Hz (80 ms) + boosted band-pass arrow whoosh (+2.5 dB, 55 ms).
+    const WHOOSH_SECS: f32 = 0.055;
+    let mut osc = Osc::default();
+    let mut bp = Biquad::bandpass(1_500.0, 2.0);
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let phase = osc.phase;
+            let fundamental = osc.tick(glide(t, 220.0 * pitch, 140.0 * pitch, 0.08));
+            let string = fundamental + 0.3 * (2.0 * phase).sin() + 0.12 * (3.0 * phase).sin();
+            let twang = string * attack(t, 0.0005) * decay(t, 0.08) * 0.9;
+            let whoosh = if t < WHOOSH_SECS {
+                if i % 16 == 0 {
+                    let progress = t / WHOOSH_SECS;
+                    bp.retune_bandpass(1_500.0 * 4.0_f32.powf(progress) * pitch, 2.0);
+                }
+                bp.process(rng.next_bipolar()) * (PI * t / WHOOSH_SECS).sin() * 3.35
+            } else {
+                0.0
+            };
+            twang + whoosh
+        })
+        .collect()
+}
+
+fn magic_cast(n: usize, pitch: f32) -> Vec<f32> {
+    // Soft crystalline FM sparkle: carriers 880 / 1320 / 2640 Hz, ratio 1:2.5, gentle index
+    // (0.88) and short 62 ms decay so rapid projectile volleys sit cleanly behind weapon duels.
+    const CARRIERS: [(f32, f32); 3] = [(880.0, 1.0), (1_320.0, 0.7), (2_640.0, 0.25)];
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let index = 0.88 * decay(t, 0.032);
+            let tone: f32 = CARRIERS
+                .iter()
+                .map(|&(fc, amp)| {
+                    let fc = fc * pitch;
+                    let modulator = (TAU * fc * 2.5 * t).sin() * index;
+                    (TAU * fc * t + modulator).sin() * amp
+                })
+                .sum();
+            tone * attack(t, 0.003) * decay(t, 0.062)
+        })
+        .collect()
+}
+
+fn shield_block(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Resonant clang (320 & 510 Hz + inharmonic 827 Hz, 160 ms) + thud 120 -> 55 Hz (80 ms).
+    const MODES: [(f32, f32, f32); 3] =
+        [(320.0, 1.0, 0.16), (510.0, 0.8, 0.14), (827.0, 0.35, 0.09)];
+    let mut osc = Osc::default();
+    let mut click_bp = Biquad::band(1_500.0, 4_000.0);
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let clang: f32 = MODES
+                .iter()
+                .map(|&(f, a, d)| (TAU * f * pitch * t).sin() * a * decay(t, d))
+                .sum();
+            let thud = saturate(osc.tick(glide(t, 120.0 * pitch, 55.0 * pitch, 0.08)), 2.2)
+                * decay(t, 0.08)
+                * 0.9;
+            let click = if t < 0.006 {
+                click_bp.process(rng.next_bipolar()) * decay(t, 0.006) * 1.5
+            } else {
+                0.0
+            };
+            clang * 0.55 + thud + click
+        })
+        .collect()
+}
+
+fn ultimate_trigger(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Sub drop 110 -> 35 Hz (300 ms) + short 120 ms noise riser (600 Hz -> 5 kHz).
+    let mut osc = Osc::default();
+    let mut bp = Biquad::bandpass(600.0, 1.5);
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let sub = saturate(osc.tick(glide(t, 110.0 * pitch, 35.0 * pitch, 0.3)), 3.0)
+                * attack(t, 0.004)
+                * decay(t, 0.3);
+            let riser = if t < 0.128 {
+                if i % 16 == 0 {
+                    let progress = (t / 0.12).min(1.0);
+                    bp.retune_bandpass(600.0 * (5_000.0_f32 / 600.0).powf(progress), 1.5);
+                }
+                let rise = (t / 0.12).min(1.0).powi(2);
+                let cut = if t > 0.12 {
+                    1.0 - (t - 0.12) / 0.008
+                } else {
+                    1.0
+                };
+                bp.process(rng.next_bipolar()) * rise * cut.max(0.0) * 2.0
+            } else {
+                0.0
+            };
+            sub + riser
+        })
+        .collect()
+}
+
+fn ko_finish(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Deep sub impact 90 -> 28 Hz (450 ms) + long, smoothly decaying metallic crash tail.
+    const PARTIALS: [(f32, f32, f32); 6] = [
+        (1.0, 0.6, 0.85),
+        (1.47, 0.5, 0.75),
+        (2.09, 0.4, 0.65),
+        (2.56, 0.3, 0.55),
+        (3.18, 0.25, 0.48),
+        (4.12, 0.2, 0.4),
+    ];
+    let mut osc = Osc::default();
+    let mut crash_bp = Biquad::band(2_500.0, 9_000.0);
+    let base = 620.0 * pitch;
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let sub = saturate(osc.tick(glide(t, 90.0 * pitch, 28.0 * pitch, 0.45)), 3.0)
+                * attack(t, 0.003)
+                * decay(t, 0.45);
+            let wash = crash_bp.process(rng.next_bipolar()) * decay(t, 0.9) * 1.6;
+            let metal: f32 = PARTIALS
+                .iter()
+                .map(|&(r, a, d)| (TAU * base * r * t).sin() * a * decay(t, d))
+                .sum();
+            let crash = (wash + metal * 0.35) * attack(t, 0.002) * 0.5;
+            sub + crash
+        })
+        .collect()
+}
+
+fn wall_tap(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Short dry stone knock (~190 Hz damped thump + brief grit).
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let body =
+                (TAU * 190.0 * pitch * t).sin() * 0.5 + (TAU * 340.0 * pitch * t).sin() * 0.15;
+            let grit = rng.next_bipolar() * (-t * 165.0).exp() * 0.45;
+            body * (-t * 115.0).exp() + grit
+        })
+        .collect()
+}
+
+fn hazard_grind(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Metallic iron cog scrape (~420 Hz FM + grit).
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let modulator = (TAU * 95.0 * t).sin() * 2.5;
+            let fm = (TAU * 420.0 * pitch * t + modulator).sin();
+            let grit = rng.next_bipolar() * 0.3;
+            (fm * 0.7 + grit) * (-t * 20.0).exp()
+        })
+        .collect()
+}
+
+/// Combo pitch multiplier for `stacks` consecutive quick parries (`1.0 + 0.04n`, max `1.35`).
+#[must_use]
+pub fn combo_pitch_for_stacks(stacks: u32) -> f32 {
+    (PARRY_COMBO_STEP * stacks.min(64) as f32 + 1.0).min(PARRY_COMBO_MAX_PITCH)
+}
+
+/// Tracks parry timing for combo pitch scaling.
+#[derive(Debug, Clone, Default)]
+pub struct ParryCombo {
+    last_sample: Option<usize>,
+    stacks: u32,
+}
+
+impl ParryCombo {
+    /// Registers a parry at absolute sample position `pos` and returns its pitch multiplier.
+    ///
+    /// `< 0.5 s` since the previous parry adds a stack, `> 0.6 s` resets, and the gap in between
+    /// holds the current pitch.
+    pub fn register(&mut self, pos: usize) -> f32 {
+        match self.last_sample {
+            Some(prev) => {
+                let gap = secs(pos.abs_diff(prev));
+                if gap < PARRY_COMBO_WINDOW_SECS {
+                    self.stacks = self.stacks.saturating_add(1).min(16);
+                } else if gap > PARRY_COMBO_RESET_SECS {
+                    self.stacks = 0;
+                }
+            }
+            None => self.stacks = 0,
+        }
+        self.last_sample = Some(pos);
+        combo_pitch_for_stacks(self.stacks)
+    }
+
+    /// Current number of combo stacks.
+    #[must_use]
+    pub const fn stacks(&self) -> u32 {
+        self.stacks
+    }
+}
+
+/// Per-`(kind, source)` re-trigger guard against phase stacking (`100 ms` for `MagicCast`,
+/// `30 ms` for all other events).
+#[derive(Debug, Clone, Default)]
+pub struct EventCooldown {
+    last: BTreeMap<(SfxKind, String), usize>,
+}
+
+impl EventCooldown {
+    /// Returns `true` (and records `pos`) when the event may play; `false` if it is a duplicate
+    /// within [`SfxKind::cooldown_samples`] and must be ignored.
+    pub fn allow(&mut self, kind: SfxKind, source: &str, pos: usize) -> bool {
+        self.allow_with_cooldown(kind, source, pos, kind.cooldown_samples())
+    }
+
+    /// Like [`Self::allow`], with an explicit cooldown window in samples.
+    pub fn allow_with_cooldown(
+        &mut self,
+        kind: SfxKind,
+        source: &str,
+        pos: usize,
+        cooldown_samples: usize,
+    ) -> bool {
+        let key = (kind, source.to_owned());
+        if let Some(&prev) = self.last.get(&key)
+            && pos.abs_diff(prev) < cooldown_samples
+        {
+            return false;
+        }
+        self.last.insert(key, pos);
+        true
+    }
+}
+
+/// Ultimate-triggered sidechain ducker for non-ultimate SFX (`-6 dB` for `200 ms`).
+#[derive(Debug, Clone, Default)]
+pub struct Ducker {
+    starts: Vec<usize>,
+}
+
+impl Ducker {
+    /// Total span affected by one duck window (attack + hold + release).
+    pub const WINDOW_SAMPLES: usize = DUCK_HOLD_SAMPLES + DUCK_RELEASE_SAMPLES;
+
+    /// Registers a duck window at `start`; returns `false` if one already starts there.
+    pub fn add(&mut self, start: usize) -> bool {
+        if self.starts.contains(&start) {
+            return false;
+        }
+        self.starts.push(start);
+        true
+    }
+
+    /// Returns `true` if any window overlaps `start..end`.
+    #[must_use]
+    pub fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.starts
+            .iter()
+            .any(|&s| s < end && start < s.saturating_add(Self::WINDOW_SAMPLES))
+    }
+
+    /// Linear gain applied to non-ultimate SFX at absolute sample `pos`.
+    #[must_use]
+    pub fn gain_at(&self, pos: usize) -> f32 {
+        let depth = db_to_gain(DUCK_GAIN_DB);
+        self.starts
+            .iter()
+            .filter(|&&s| pos >= s && pos - s < Self::WINDOW_SAMPLES)
+            .map(|&s| {
+                let k = pos - s;
+                let amount = if k < DUCK_ATTACK_SAMPLES {
+                    k as f32 / DUCK_ATTACK_SAMPLES as f32
+                } else if k < DUCK_HOLD_SAMPLES {
+                    1.0
+                } else {
+                    1.0 - (k - DUCK_HOLD_SAMPLES) as f32 / DUCK_RELEASE_SAMPLES as f32
+                };
+                (depth - 1.0).mul_add(amount, 1.0)
+            })
+            .fold(1.0_f32, f32::min)
+    }
+}
+
+/// Master chain: `60 Hz` high-pass -> `tanh` soft clip with a `-1.0 dBFS` ceiling.
+#[derive(Debug, Clone)]
+pub struct MasterBus {
+    hpf_l: Biquad,
+    hpf_r: Biquad,
+}
+
+impl Default for MasterBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MasterBus {
+    /// Creates a fresh master chain (Butterworth `Q = 0.707` high-pass).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hpf_l: Biquad::highpass(MASTER_HPF_HZ, std::f32::consts::FRAC_1_SQRT_2),
+            hpf_r: Biquad::highpass(MASTER_HPF_HZ, std::f32::consts::FRAC_1_SQRT_2),
+        }
+    }
+
+    /// Processes one stereo frame.
+    pub fn process_frame(&mut self, left: f32, right: f32) -> (f32, f32) {
+        (
+            soft_clip(self.hpf_l.process(sanitize(left))),
+            soft_clip(self.hpf_r.process(sanitize(right))),
+        )
+    }
+
+    /// Processes an interleaved stereo buffer `[L, R, ...]` into a new mastered buffer.
+    pub fn process_interleaved(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(samples.len());
+        for [l, r] in samples.as_chunks::<2>().0 {
+            let (ol, or) = self.process_frame(*l, *r);
+            out.push(ol);
+            out.push(or);
+        }
+        out
+    }
+}
+
+fn sanitize(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// `MASTER_CEILING * tanh(x * MASTER_DRIVE)`: dense loudness, never above `-1.0 dBFS`.
+#[must_use]
+pub fn soft_clip(x: f32) -> f32 {
+    MASTER_CEILING * (sanitize(x) * MASTER_DRIVE).tanh()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_recipe_is_deterministic_finite_and_audible() {
+        for kind in SfxKind::ALL {
+            let a = synthesize(kind, SfxParams::default(), 42);
+            let b = synthesize(kind, SfxParams::default(), 42);
+            assert_eq!(
+                a,
+                b,
+                "{} must be bit-identical for equal seeds",
+                kind.label()
+            );
+            assert_eq!(a.len(), kind.len_samples());
+            let peak = a.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+            assert!(a.iter().all(|s| s.is_finite()));
+            let trim = kind.output_gain();
+            assert!(
+                (0.8 * trim..=1.2 * trim).contains(&peak),
+                "{} peak {peak} outside micro-variation range (trim={trim})",
+                kind.label()
+            );
+        }
+    }
+
+    #[test]
+    fn different_seeds_produce_micro_variation_within_bounds() {
+        let a = synthesize(SfxKind::Parry, SfxParams::default(), 1);
+        let b = synthesize(SfxKind::Parry, SfxParams::default(), 2);
+        assert_ne!(a, b);
+        for seed in 0..500 {
+            let v = MicroVariation::from_rng(&mut SfxRng::new(seed));
+            assert!((0.97..=1.03).contains(&v.pitch_mult));
+            assert!((db_to_gain(-1.5)..=db_to_gain(1.5)).contains(&v.gain_mult));
+        }
+    }
+
+    #[test]
+    fn combo_pitch_stacks_caps_and_resets() {
+        let tick = 800;
+        let mut combo = ParryCombo::default();
+        let mut last = combo.register(0);
+        assert!((last - 1.0).abs() < 1e-6);
+        for k in 1..=12 {
+            let p = combo.register(k * 15 * tick); // 0.25 s apart
+            assert!(p >= last);
+            last = p;
+        }
+        assert!((last - PARRY_COMBO_MAX_PITCH).abs() < 1e-6);
+        // 0.55 s gap holds, 0.7 s gap resets.
+        let pos = 12 * 15 * tick;
+        let held = combo.register(pos + 33 * tick);
+        assert!((held - PARRY_COMBO_MAX_PITCH).abs() < 1e-6);
+        let reset = combo.register(pos + 33 * tick + 42 * tick);
+        assert!((reset - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cooldown_ignores_duplicates_within_30ms_and_100ms_for_magic_cast() {
+        let mut cd = EventCooldown::default();
+        assert!(cd.allow(SfxKind::Parry, "a|b", 0));
+        assert!(!cd.allow(SfxKind::Parry, "a|b", 800));
+        assert!(cd.allow(SfxKind::Parry, "c|d", 800));
+        assert!(cd.allow(SfxKind::SlashLight, "a|b", 800));
+        assert!(cd.allow(SfxKind::Parry, "a|b", 1_600));
+
+        // MagicCast enforces a 100 ms (4_800 sample) cooldown so Arcane Barrage does not stack.
+        assert!(cd.allow(SfxKind::MagicCast, "arcane_wand", 0));
+        assert!(!cd.allow(SfxKind::MagicCast, "arcane_wand", 1_600));
+        assert!(!cd.allow(SfxKind::MagicCast, "arcane_wand", 4_799));
+        assert!(cd.allow(SfxKind::MagicCast, "arcane_wand", 4_800));
+    }
+
+    #[test]
+    fn ducker_reaches_minus_6db_and_releases() {
+        let mut duck = Ducker::default();
+        duck.add(1_000);
+        assert!((duck.gain_at(999) - 1.0).abs() < 1e-6);
+        assert!((duck.gain_at(1_000 + DUCK_HOLD_SAMPLES / 2) - db_to_gain(-6.0)).abs() < 1e-4);
+        assert!((duck.gain_at(1_000 + Ducker::WINDOW_SAMPLES) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn master_bus_never_exceeds_minus_1_dbfs_and_removes_dc() {
+        let mut bus = MasterBus::new();
+        let mut rng = SfxRng::new(7);
+        let loud: Vec<f32> = (0..96_000).map(|_| rng.next_bipolar() * 8.0).collect();
+        let out = bus.process_interleaved(&loud);
+        assert!(
+            out.iter()
+                .all(|s| s.is_finite() && s.abs() <= MASTER_CEILING)
+        );
+        assert!((soft_clip(f32::NAN)).abs() < f32::EPSILON);
+
+        let mut bus = MasterBus::new();
+        let dc = vec![0.5_f32; 96_000];
+        let out = bus.process_interleaved(&dc);
+        let tail = out
+            .iter()
+            .rev()
+            .take(200)
+            .copied()
+            .map(f32::abs)
+            .fold(0.0, f32::max);
+        assert!(tail < 1e-3, "60 Hz HPF must strip DC, tail={tail}");
+    }
+
+    #[test]
+    fn impact_mapping_follows_weapon_archetypes() {
+        assert_eq!(
+            impact_sfx_for(Some(WeaponArchetype::RapidSlash)),
+            SfxKind::SlashLight
+        );
+        assert_eq!(
+            impact_sfx_for(Some(WeaponArchetype::ChargeParry)),
+            SfxKind::SlashLight
+        );
+        assert_eq!(
+            impact_sfx_for(Some(WeaponArchetype::BattleAxe)),
+            SfxKind::HitHeavy
+        );
+        assert_eq!(
+            impact_sfx_for(Some(WeaponArchetype::HeavyCrush)),
+            SfxKind::HitHeavy
+        );
+        assert_eq!(
+            impact_sfx_for(Some(WeaponArchetype::Spear)),
+            SfxKind::PierceThrust
+        );
+        assert_eq!(
+            impact_sfx_for(Some(WeaponArchetype::Shield)),
+            SfxKind::ShieldBlock
+        );
+        assert_eq!(impact_sfx_for(None), SfxKind::SlashLight);
+    }
+}

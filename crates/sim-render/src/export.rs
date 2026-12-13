@@ -300,7 +300,7 @@ fn prepare_timeline_and_audio(
     }
 
     let audio_guard = if options.enable_audio {
-        let mut track = AudioTrack::new(total_frames);
+        let mut track = AudioTrack::for_match(total_frames, seed, &config.contestants);
         let half_w = config.arena.width_meters * 0.5;
         for (frame_idx, events) in &event_timeline {
             track.mix_frame_events(*frame_idx, events, half_w);

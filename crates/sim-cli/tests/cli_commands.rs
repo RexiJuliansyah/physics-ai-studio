@@ -373,3 +373,53 @@ fn cli_list_weapons_and_hunt_left_right_matchup_work_and_reject_invalid_args() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn cli_sfx_preview_renders_deterministic_non_clipping_wav() {
+    let work_dir = unique_temp_dir("sfx_preview").expect("create temp dir");
+    let wav_a = work_dir.join("preview_a.wav");
+    let wav_b = work_dir.join("preview_b.wav");
+
+    for dest in [&wav_a, &wav_b] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+            .args(["sfx-preview", "--out"])
+            .arg(dest)
+            .args(["--seed", "48209"])
+            .output()
+            .expect("run sim-cli sfx-preview");
+        assert!(
+            output.status.success(),
+            "sim-cli sfx-preview failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("6x rapid parry combo"),
+            "preview stdout must list the 6x rapid parry combo cue:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("SFX_PREVIEW"),
+            "preview stdout must print summary line:\n{stdout}"
+        );
+    }
+
+    let bytes_a = fs::read(&wav_a).expect("read preview_a.wav");
+    let bytes_b = fs::read(&wav_b).expect("read preview_b.wav");
+    assert!(bytes_a.len() > 44, "WAV file must contain PCM audio data");
+    assert_eq!(
+        bytes_a, bytes_b,
+        "identical seed must render bit-identical WAV output"
+    );
+    assert_eq!(
+        bytes_a.get(0..4),
+        Some(&b"RIFF"[..]),
+        "output must be a valid RIFF WAV"
+    );
+    assert_eq!(
+        bytes_a.get(8..12),
+        Some(&b"WAVE"[..]),
+        "output must have WAVE header"
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

@@ -12,11 +12,15 @@ pub mod fx;
 pub mod gpu;
 pub mod mesh;
 pub mod palette;
+pub mod procedural_sfx;
 pub mod scene;
 
 use sim_core::RenderSnapshot;
 
-pub use audio::{AUDIO_SAMPLE_RATE, AudioTrack, SAMPLES_PER_TICK};
+pub use audio::{
+    AUDIO_SAMPLE_RATE, AudioTrack, HEAVY_CRIT_DAMAGE, SAMPLES_PER_TICK, SfxCue, SfxPreview,
+    render_sfx_preview,
+};
 pub use camera::Camera2D;
 pub use error::RenderError;
 pub use export::{
@@ -24,6 +28,7 @@ pub use export::{
 };
 pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};
+pub use procedural_sfx::{MasterBus, SfxKind, SfxParams};
 
 /// Supported output video aspect ratios (60 FPS MP4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
