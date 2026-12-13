@@ -1,4 +1,5 @@
-//! Direct raw `RGBA8` -> `ffmpeg` stdin 60 FPS MP4 exporter with synchronized WAV SFX muxing.
+//! Direct raw `RGBA8` -> `ffmpeg` stdin 60 FPS MP4 exporter with synchronized WAV SFX,
+//! optional Colosseum announcer voice-bank, BGM auto-ducking, and `-14 LUFS` loudness mixing.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -7,18 +8,34 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use sim_core::{CompiledMatch, FIXED_DT, MatchConfig, SimulationWorld};
+use sim_core::{CompiledMatch, ContestantConfig, FIXED_DT, MatchConfig, SimulationWorld};
 
+use crate::announcer::{AnnouncerSpec, AnnouncerTrack};
 use crate::audio::AudioTrack;
 use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::gpu::OffscreenRenderer;
+use crate::scene::hud_contestant_order;
 use crate::{AspectRatio, RenderConfig};
 
-/// Default post-KO tail duration in 60 Hz ticks (1.5 seconds).
+/// Default post-KO tail duration in 60 Hz ticks (`1.5 s`).
 pub const DEFAULT_POST_KO_TICKS: u64 = 90;
-/// Default background music (BGM) volume multiplier (`0.0..=1.0`).
+/// Automatic post-KO tail duration in 60 Hz ticks (`3.5 s`) when `--voice-bank` is active,
+/// giving the full `"Knockout! [Winner]! Wins!"` callout room to finish cleanly.
+pub const DEFAULT_ANNOUNCER_POST_KO_TICKS: u64 = 210;
+/// Legacy default linear BGM volume multiplier (`0.0..=1.0`).
 pub const DEFAULT_BGM_VOLUME: f32 = 0.25;
+/// Default BGM start offset in seconds (`0.0 s`).
+pub const DEFAULT_BGM_START_SECS: f32 = 0.0;
+/// Default BGM gain in dB (`-17.0 dB` for full orchestra/choir under announcer & parry SFX).
+pub const DEFAULT_BGM_DB: f32 = -17.0;
+/// Default procedural SFX gain in dB during auto-mix (`-1.5 dB`).
+pub const DEFAULT_SFX_DB: f32 = -1.5;
+/// Default announcer voice-bank gain in dB (`0.0 dB`).
+pub const DEFAULT_ANNOUNCER_DB: f32 = 0.0;
+
+/// Smooth BGM fade-out duration at the end of the video (`1.2 s`).
+const BGM_FADE_OUT_SECS: f64 = 1.2;
 
 static TEMP_WAV_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -30,19 +47,35 @@ pub struct ExportOptions {
     /// Optional hard cap on simulation ticks before forcing stop (`None` = `max_duration_secs * 60`).
     pub max_ticks: Option<u64>,
     /// Extra ticks rendered after a KO so the victory moment is not cut abruptly.
+    ///
+    /// When `voice_bank_dir` is set and `post_ko_ticks == DEFAULT_POST_KO_TICKS`, this is
+    /// automatically extended to [`DEFAULT_ANNOUNCER_POST_KO_TICKS`] (`210` ticks = `3.5 s`).
     pub post_ko_ticks: u64,
-    /// Whether to synthesize and mux the deterministic 48 kHz stereo SFX track.
+    /// Whether to synthesize and mux the deterministic 48 kHz stereo procedural SFX track.
     pub enable_audio: bool,
+    /// Optional voice-bank directory containing `48 kHz` stereo `.wav` announcer clips.
+    pub voice_bank_dir: Option<PathBuf>,
     /// Optional background music file path (`.mp3`, `.wav`, `.flac`, `.ogg`, etc.) mixed via FFmpeg.
     pub bgm_path: Option<PathBuf>,
-    /// Background music linear volume multiplier in `0.0..=1.0` (default `0.25`).
-    pub bgm_volume: f32,
+    /// Optional legacy linear BGM volume multiplier in `0.0..=1.0` (overrides `bgm_db` when `Some`).
+    pub bgm_volume: Option<f32>,
+    /// Start offset into the BGM track in seconds (`>= 0.0`, default `0.0`).
+    pub bgm_start_secs: f32,
+    /// BGM gain in dB (default `-17.0`).
+    pub bgm_db: f32,
+    /// Procedural SFX gain in dB when auto-mix is active (default `-1.5`).
+    pub sfx_db: f32,
+    /// Announcer voice-bank gain in dB (default `0.0`).
+    pub announcer_db: f32,
+    /// Whether to apply `-14 LUFS` / `-1.0 dBTP` loudness normalization during auto-mix (default `true`).
+    pub loudnorm: bool,
     /// Destination `.mp4` file path.
     pub out_path: PathBuf,
 }
 
 impl ExportOptions {
-    /// Creates default export options (`enable_audio = true`, `post_ko_ticks = 90`, `bgm_volume = 0.25`).
+    /// Creates default export options (`enable_audio = true`, `post_ko_ticks = 90`,
+    /// `bgm_db = -17.0`, `sfx_db = -1.5`, `announcer_db = 0.0`, `loudnorm = true`).
     #[must_use]
     pub fn new(aspect: AspectRatio, out_path: PathBuf) -> Self {
         Self {
@@ -50,8 +83,14 @@ impl ExportOptions {
             max_ticks: None,
             post_ko_ticks: DEFAULT_POST_KO_TICKS,
             enable_audio: true,
+            voice_bank_dir: None,
             bgm_path: None,
-            bgm_volume: DEFAULT_BGM_VOLUME,
+            bgm_volume: None,
+            bgm_start_secs: DEFAULT_BGM_START_SECS,
+            bgm_db: DEFAULT_BGM_DB,
+            sfx_db: DEFAULT_SFX_DB,
+            announcer_db: DEFAULT_ANNOUNCER_DB,
+            loudnorm: true,
             out_path,
         }
     }
@@ -84,10 +123,10 @@ struct TempFileGuard {
 }
 
 impl TempFileGuard {
-    fn new_unique_wav(seed: u64) -> Self {
+    fn new_unique_wav(prefix: &str, seed: u64) -> Self {
         let seq = TEMP_WAV_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let filename = format!("sim_render_sfx_{pid}_{seed}_{seq}.wav");
+        let filename = format!("sim_render_{prefix}_{pid}_{seed}_{seq}.wav");
         Self {
             path: std::env::temp_dir().join(filename),
         }
@@ -104,8 +143,17 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Results of headless Pass 1: exact frame count, winner metadata, and RAII temp WAV guards.
+struct PreparedTimeline {
+    total_frames: u64,
+    winner_id: Option<String>,
+    sfx_guard: Option<TempFileGuard>,
+    announcer_guard: Option<TempFileGuard>,
+}
+
 /// Runs `sim-core` deterministically, renders cel-shaded `RGBA8` frames offscreen via `wgpu`,
-/// synthesizes synchronized SFX (if enabled), and pipes raw frames directly into `ffmpeg`.
+/// synthesizes synchronized SFX / optional Announcer / optional BGM auto-mix, and pipes raw
+/// frames directly into `ffmpeg`.
 ///
 /// # Errors
 /// Returns [`RenderError`] if validation, WGPU initialization, audio encoding, or `ffmpeg` fails.
@@ -141,9 +189,8 @@ pub fn export_match_to_mp4(
     let compiled = CompiledMatch::try_new(config)?;
 
     // Pass 1 (ultra-fast headless): determine exact `total_frames` (including post-KO tail)
-    // and collect synchronized audio events so WAV length == video length to the exact sample.
-    let (total_frames, winner_id, audio_guard) =
-        prepare_timeline_and_audio(config, &compiled, seed, max_ticks, options)?;
+    // and assemble synchronized SFX + Announcer WAV tracks matching video length to the sample.
+    let prepared = prepare_timeline_and_audio(config, &compiled, seed, max_ticks, options)?;
 
     // Pass 2 (offscreen WGPU -> ffmpeg stdin pipe): step the exact same `total_frames`.
     let render_config = RenderConfig::new(options.aspect);
@@ -154,11 +201,10 @@ pub fn export_match_to_mp4(
         width,
         height,
         render_config.fps,
-        total_frames,
-        audio_guard.as_ref().map(TempFileGuard::path),
-        options.bgm_path.as_deref(),
-        options.bgm_volume,
-        &options.out_path,
+        prepared.total_frames,
+        prepared.sfx_guard.as_ref().map(TempFileGuard::path),
+        prepared.announcer_guard.as_ref().map(TempFileGuard::path),
+        options,
     );
 
     let mut child = ffmpeg_cmd.spawn().map_err(|err| {
@@ -187,7 +233,7 @@ pub fn export_match_to_mp4(
     let mut fx = FxState::default();
     let mut pipe_error: Option<RenderError> = None;
 
-    for _frame_idx in 0..total_frames {
+    for _frame_idx in 0..prepared.total_frames {
         let snapshot = world.step_tick();
         fx.update_with_contestants(&snapshot, &config.contestants);
         match renderer.render_frame(&config.arena, &config.contestants, &snapshot, &fx) {
@@ -216,8 +262,9 @@ pub fn export_match_to_mp4(
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
 
-    // Explicitly drop temp WAV guard after ffmpeg has finished reading it.
-    drop(audio_guard);
+    // Explicitly drop temp WAV guards after ffmpeg has finished reading them.
+    drop(prepared.sfx_guard);
+    drop(prepared.announcer_guard);
 
     if let Some(err) = pipe_error {
         if !status.success() && !stderr_output.trim().is_empty() {
@@ -241,10 +288,12 @@ pub fn export_match_to_mp4(
         seed,
         width,
         height,
-        total_frames,
-        duration_secs: (total_frames as f32) * FIXED_DT,
-        audio_enabled: options.enable_audio || options.bgm_path.is_some(),
-        winner_id,
+        total_frames: prepared.total_frames,
+        duration_secs: (prepared.total_frames as f32) * FIXED_DT,
+        audio_enabled: options.enable_audio
+            || options.bgm_path.is_some()
+            || options.voice_bank_dir.is_some(),
+        winner_id: prepared.winner_id,
     })
 }
 
@@ -254,12 +303,23 @@ fn prepare_timeline_and_audio(
     seed: u64,
     max_ticks: u64,
     options: &ExportOptions,
-) -> Result<(u64, Option<String>, Option<TempFileGuard>), RenderError> {
+) -> Result<PreparedTimeline, RenderError> {
     let mut world = SimulationWorld::from_compiled(compiled, seed)?;
+    let initial_snapshot = world.snapshot();
+    let ordered_ids = hud_contestant_order(&initial_snapshot, &config.contestants);
+
+    let effective_post_ko_ticks =
+        if options.voice_bank_dir.is_some() && options.post_ko_ticks == DEFAULT_POST_KO_TICKS {
+            DEFAULT_ANNOUNCER_POST_KO_TICKS
+        } else {
+            options.post_ko_ticks
+        };
+
     let mut event_timeline: Vec<(u64, Vec<sim_core::SimEvent>)> = Vec::new();
     let mut total_frames: u64 = 0;
     let mut remaining_tail: Option<u64> = None;
     let mut winner_id: Option<String> = None;
+    let mut ko_tick: Option<u64> = None;
 
     for frame_idx in 0..max_ticks {
         let snapshot = world.step_tick();
@@ -276,59 +336,94 @@ fn prepare_timeline_and_audio(
             *tail -= 1;
         } else if snapshot.stats.is_finished {
             winner_id = snapshot.stats.winner_id;
-            if options.post_ko_ticks == 0 {
+            ko_tick = Some(frame_idx);
+            if effective_post_ko_ticks == 0 {
                 break;
             }
-            remaining_tail = Some(options.post_ko_ticks.saturating_sub(1));
+            remaining_tail = Some(effective_post_ko_ticks.saturating_sub(1));
         }
     }
 
     // If the match finished near `max_ticks` and we still have tail ticks requested,
-    // extend `total_frames` cleanly up to `post_ko_ticks` beyond KO so the KO banner plays out.
+    // extend `total_frames` cleanly up to `effective_post_ko_ticks` beyond KO so banners &
+    // announcer callouts play out cleanly.
     if let Some(tail_left) = remaining_tail
         && tail_left > 0
     {
-        for extra in 0..tail_left {
+        for _ in 0..tail_left {
             let frame_idx = total_frames;
             let snapshot = world.step_tick();
             total_frames += 1;
             if options.enable_audio && !snapshot.events.is_empty() {
                 event_timeline.push((frame_idx, snapshot.events));
             }
-            let _ = extra;
         }
     }
 
-    let audio_guard = if options.enable_audio {
+    let sfx_guard = if options.enable_audio {
         let mut track = AudioTrack::for_match(total_frames, seed, &config.contestants);
         let half_w = config.arena.width_meters * 0.5;
         for (frame_idx, events) in &event_timeline {
             track.mix_frame_events(*frame_idx, events, half_w);
         }
-        let guard = TempFileGuard::new_unique_wav(seed);
+        let guard = TempFileGuard::new_unique_wav("sfx", seed);
         track.write_wav(guard.path())?;
         Some(guard)
     } else {
         None
     };
 
-    Ok((total_frames, winner_id, audio_guard))
+    let announcer_guard = if let Some(voice_bank_dir) = &options.voice_bank_dir {
+        let left_id = ordered_ids.first().cloned();
+        let right_id = ordered_ids.get(1).cloned();
+        let spec = AnnouncerSpec {
+            total_frames,
+            left_fallback_id: left_id
+                .as_deref()
+                .and_then(|id| weapon_fallback_id(&config.contestants, id)),
+            right_fallback_id: right_id
+                .as_deref()
+                .and_then(|id| weapon_fallback_id(&config.contestants, id)),
+            winner_fallback_id: winner_id
+                .as_deref()
+                .and_then(|id| weapon_fallback_id(&config.contestants, id)),
+            left_id,
+            right_id,
+            winner_id: winner_id.clone(),
+            ko_tick,
+        };
+        let track = AnnouncerTrack::assemble(voice_bank_dir, &spec);
+        let guard = TempFileGuard::new_unique_wav("announcer", seed);
+        track.write_wav(guard.path())?;
+        Some(guard)
+    } else {
+        None
+    };
+
+    Ok(PreparedTimeline {
+        total_frames,
+        winner_id,
+        sfx_guard,
+        announcer_guard,
+    })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cast_precision_loss
-)]
+fn weapon_fallback_id(contestants: &[ContestantConfig], contestant_id: &str) -> Option<String> {
+    contestants
+        .iter()
+        .find(|c| c.id == contestant_id)
+        .map(|c| c.weapon.id.clone())
+}
+
+#[allow(clippy::cast_precision_loss)]
 fn build_ffmpeg_command(
     width: u32,
     height: u32,
     fps: u32,
     total_frames: u64,
-    audio_wav: Option<&Path>,
-    bgm_path: Option<&Path>,
-    bgm_volume: f32,
-    out_path: &Path,
+    sfx_wav: Option<&Path>,
+    announcer_wav: Option<&Path>,
+    options: &ExportOptions,
 ) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-y")
@@ -346,126 +441,196 @@ fn build_ffmpeg_command(
         .arg("-i")
         .arg("pipe:0");
 
-    let duration_secs = (total_frames as f64) / f64::from(fps.max(1));
-    let fade_dur = duration_secs.min(1.0);
-    let fade_start = (duration_secs - fade_dur).max(0.0);
+    let bgm_path = options.bgm_path.as_deref();
 
-    match (audio_wav, bgm_path) {
-        (Some(wav_path), Some(bgm)) => {
-            // `-vn` strips embedded album cover art in MP3/FLAC BGM tracks so it can never
-            // corrupt the video stream or stall FFmpeg.
-            let filter = format!(
-                "[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS,volume={bgm_volume:.4},afade=t=out:st={fade_start:.6}:d={fade_dur:.6}[bgm];[1:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
-            );
-            cmd.arg("-i")
-                .arg(wav_path)
-                .arg("-vn")
-                .arg("-stream_loop")
-                .arg("-1")
-                .arg("-i")
-                .arg(bgm)
-                .arg("-filter_complex")
-                .arg(filter)
-                .arg("-map")
-                .arg("0:v:0")
-                .arg("-map")
-                .arg("[aout]")
-                .arg("-c:v")
-                .arg("libx264")
-                .arg("-preset")
-                .arg("medium")
-                .arg("-crf")
-                .arg("18")
-                .arg("-pix_fmt")
-                .arg("yuv420p")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-ar")
-                .arg("48000")
-                .arg("-ac")
-                .arg("2")
-                .arg("-b:a")
-                .arg("192k")
-                .arg("-movflags")
-                .arg("+faststart")
-                .arg("-shortest")
-                .arg(out_path);
-        }
-        (None, Some(bgm)) => {
-            let filter = format!(
-                "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS,volume={bgm_volume:.4},afade=t=out:st={fade_start:.6}:d={fade_dur:.6}[aout]"
-            );
-            cmd.arg("-vn")
-                .arg("-stream_loop")
-                .arg("-1")
-                .arg("-i")
-                .arg(bgm)
-                .arg("-filter_complex")
-                .arg(filter)
-                .arg("-map")
-                .arg("0:v:0")
-                .arg("-map")
-                .arg("[aout]")
-                .arg("-c:v")
-                .arg("libx264")
-                .arg("-preset")
-                .arg("medium")
-                .arg("-crf")
-                .arg("18")
-                .arg("-pix_fmt")
-                .arg("yuv420p")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-ar")
-                .arg("48000")
-                .arg("-ac")
-                .arg("2")
-                .arg("-b:a")
-                .arg("192k")
-                .arg("-movflags")
-                .arg("+faststart")
-                .arg("-shortest")
-                .arg(out_path);
-        }
-        (Some(wav_path), None) => {
-            cmd.arg("-i")
-                .arg(wav_path)
-                .arg("-c:v")
-                .arg("libx264")
-                .arg("-preset")
-                .arg("medium")
-                .arg("-crf")
-                .arg("18")
-                .arg("-pix_fmt")
-                .arg("yuv420p")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-b:a")
-                .arg("192k")
-                .arg("-movflags")
-                .arg("+faststart")
-                .arg("-shortest")
-                .arg(out_path);
-        }
-        (None, None) => {
-            cmd.arg("-c:v")
-                .arg("libx264")
-                .arg("-preset")
-                .arg("medium")
-                .arg("-crf")
-                .arg("18")
-                .arg("-pix_fmt")
-                .arg("yuv420p")
-                .arg("-movflags")
-                .arg("+faststart")
-                .arg(out_path);
-        }
+    // Case A (no voice bank & no BGM): identical legacy pipeline for 100% backward compatibility.
+    if announcer_wav.is_none() && bgm_path.is_none() {
+        configure_legacy_ffmpeg_args(&mut cmd, sfx_wav, &options.out_path);
+        return cmd;
     }
+
+    // Case B (auto-mix with voice bank and/or BGM): wire inputs dynamically and build filtergraph.
+    let mut next_input_idx = 1_usize;
+    let sfx_idx = sfx_wav.map(|wav_path| {
+        cmd.arg("-i").arg(wav_path);
+        let idx = next_input_idx;
+        next_input_idx += 1;
+        idx
+    });
+    let announcer_idx = announcer_wav.map(|wav_path| {
+        cmd.arg("-i").arg(wav_path);
+        let idx = next_input_idx;
+        next_input_idx += 1;
+        idx
+    });
+    let bgm_idx = bgm_path.map(|bgm| {
+        // `-vn` strips embedded album cover art in MP3/FLAC BGM tracks so it can never
+        // corrupt the video stream or stall FFmpeg.
+        cmd.arg("-vn").arg("-stream_loop").arg("-1");
+        if options.bgm_start_secs > 0.0 {
+            cmd.arg("-ss").arg(format!("{:.3}", options.bgm_start_secs));
+        }
+        cmd.arg("-i").arg(bgm);
+        let idx = next_input_idx;
+        next_input_idx += 1;
+        idx
+    });
+
+    let duration_secs = (total_frames as f64) / f64::from(fps.max(1));
+    let filter =
+        build_automix_filter_complex(sfx_idx, announcer_idx, bgm_idx, duration_secs, options);
+
+    cmd.arg("-filter_complex")
+        .arg(filter)
+        .arg("-map")
+        .arg("0:v:0")
+        .arg("-map")
+        .arg("[aout]");
+    append_video_encode_args(&mut cmd);
+    cmd.args(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"])
+        .args(["-movflags", "+faststart", "-shortest"])
+        .arg(&options.out_path);
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     cmd
+}
+
+fn configure_legacy_ffmpeg_args(cmd: &mut Command, sfx_wav: Option<&Path>, out_path: &Path) {
+    if let Some(wav_path) = sfx_wav {
+        cmd.arg("-i").arg(wav_path);
+        append_video_encode_args(cmd);
+        cmd.args([
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-shortest",
+        ])
+        .arg(out_path);
+    } else {
+        append_video_encode_args(cmd);
+        cmd.args(["-movflags", "+faststart"]).arg(out_path);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+}
+
+fn append_video_encode_args(cmd: &mut Command) {
+    cmd.args([
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+    ]);
+}
+
+/// Builds the FFmpeg `-filter_complex` graph for Case B auto-mix (per-track gain, BGM trim &
+/// `1.2 s` fade-out, Announcer sidechain auto-ducking on BGM & SFX, `amix`, and `-14 LUFS`
+/// loudnorm + true-peak ceiling).
+fn build_automix_filter_complex(
+    sfx_idx: Option<usize>,
+    announcer_idx: Option<usize>,
+    bgm_idx: Option<usize>,
+    duration_secs: f64,
+    options: &ExportOptions,
+) -> String {
+    let mut stages: Vec<String> = Vec::with_capacity(8);
+
+    if let Some(i) = sfx_idx {
+        stages.push(format!(
+            "[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={:.2}dB[sfx_in]",
+            options.sfx_db
+        ));
+    }
+
+    if let Some(i) = bgm_idx {
+        let fade_dur = duration_secs.min(BGM_FADE_OUT_SECS);
+        let fade_start = (duration_secs - fade_dur).max(0.0);
+        let bgm_gain = options.bgm_volume.map_or_else(
+            || format!("volume={:.2}dB", options.bgm_db),
+            |linear| format!("volume={linear:.4}"),
+        );
+        stages.push(format!(
+            "[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS,{bgm_gain},afade=t=out:st={fade_start:.6}:d={fade_dur:.6}[bgm_in]"
+        ));
+    }
+
+    let duck_bgm = announcer_idx.is_some() && bgm_idx.is_some();
+    let duck_sfx = announcer_idx.is_some() && sfx_idx.is_some();
+
+    if let Some(i) = announcer_idx {
+        let split_count = 1 + usize::from(duck_bgm) + usize::from(duck_sfx);
+        if split_count == 1 {
+            stages.push(format!(
+                "[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={:.2}dB[ann_mix]",
+                options.announcer_db
+            ));
+        } else {
+            let mut split_labels = String::from("[ann_mix]");
+            if duck_bgm {
+                split_labels.push_str("[ann_sc_bgm]");
+            }
+            if duck_sfx {
+                split_labels.push_str("[ann_sc_sfx]");
+            }
+            stages.push(format!(
+                "[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={:.2}dB,asplit={split_count}{split_labels}",
+                options.announcer_db
+            ));
+            if duck_bgm {
+                // Ducks BGM by ~7-8 dB while announcer speaks (RMS ~ -16 dB vs -28 dB threshold).
+                stages.push(String::from(
+                    "[bgm_in][ann_sc_bgm]sidechaincompress=threshold=0.04:ratio=3:attack=15:release=250:knee=2.8:makeup=1[bgm_ducked]",
+                ));
+            }
+            if duck_sfx {
+                // Ducks SFX lightly by ~4-5 dB while announcer speaks for mobile speaker clarity.
+                stages.push(String::from(
+                    "[sfx_in][ann_sc_sfx]sidechaincompress=threshold=0.04:ratio=1.65:attack=10:release=180:knee=2.8:makeup=1[sfx_ducked]",
+                ));
+            }
+        }
+    }
+
+    let mut mix_inputs: Vec<&str> = Vec::with_capacity(3);
+    if sfx_idx.is_some() {
+        mix_inputs.push(if duck_sfx { "[sfx_ducked]" } else { "[sfx_in]" });
+    }
+    if announcer_idx.is_some() {
+        mix_inputs.push("[ann_mix]");
+    }
+    if bgm_idx.is_some() {
+        mix_inputs.push(if duck_bgm { "[bgm_ducked]" } else { "[bgm_in]" });
+    }
+
+    let master_in = if mix_inputs.len() > 1 {
+        stages.push(format!(
+            "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[mixed]",
+            mix_inputs.concat(),
+            mix_inputs.len()
+        ));
+        "[mixed]"
+    } else {
+        mix_inputs.first().copied().unwrap_or("[bgm_in]")
+    };
+
+    if options.loudnorm {
+        // Normalize to mobile standard (-14 LUFS, -1.0 dBTP), resample back to 48 kHz after
+        // loudnorm's internal 192 kHz processing, roll off ultrasonic energy above AAC's 192k
+        // brickwall before limiting, and clamp peaks at -1.9 dB (`level=false`) so AAC MDCT
+        // encoding never overshoots -1.0 dB.
+        stages.push(format!(
+            "{master_in}loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50[aout]"
+        ));
+    } else {
+        stages.push(format!(
+            "{master_in}lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50[aout]"
+        ));
+    }
+
+    stages.join(";")
 }
 
 fn validate_export_options(options: &ExportOptions) -> Result<(), RenderError> {
@@ -484,14 +649,34 @@ fn validate_export_options(options: &ExportOptions) -> Result<(), RenderError> {
             ),
         });
     }
-    if !options.bgm_volume.is_finite() || !(0.0..=1.0).contains(&options.bgm_volume) {
+    if let Some(bgm_volume) = options.bgm_volume
+        && (!bgm_volume.is_finite() || !(0.0..=1.0).contains(&bgm_volume))
+    {
         return Err(RenderError::InvalidConfig {
             field: "bgm_volume",
+            reason: format!("bgm_volume must be finite and within 0.0..=1.0, got {bgm_volume}"),
+        });
+    }
+    if !options.bgm_start_secs.is_finite() || options.bgm_start_secs < 0.0 {
+        return Err(RenderError::InvalidConfig {
+            field: "bgm_start_secs",
             reason: format!(
-                "bgm_volume must be finite and within 0.0..=1.0, got {}",
-                options.bgm_volume
+                "bgm_start_secs must be finite and >= 0.0, got {}",
+                options.bgm_start_secs
             ),
         });
+    }
+    for (field, value) in [
+        ("bgm_db", options.bgm_db),
+        ("sfx_db", options.sfx_db),
+        ("announcer_db", options.announcer_db),
+    ] {
+        if !value.is_finite() {
+            return Err(RenderError::InvalidConfig {
+                field,
+                reason: format!("{field} must be finite, got {value}"),
+            });
+        }
     }
     if let Some(bgm) = &options.bgm_path {
         if bgm.as_os_str().is_empty() {
@@ -513,6 +698,32 @@ fn validate_export_options(options: &ExportOptions) -> Result<(), RenderError> {
             });
         }
     }
+    if let Some(voice_bank) = &options.voice_bank_dir {
+        if voice_bank.as_os_str().is_empty() {
+            return Err(RenderError::InvalidConfig {
+                field: "voice_bank_dir",
+                reason: String::from("voice_bank_dir must not be empty"),
+            });
+        }
+        if !voice_bank.exists() {
+            return Err(RenderError::InvalidConfig {
+                field: "voice_bank_dir",
+                reason: format!(
+                    "voice bank directory `{}` does not exist",
+                    voice_bank.display()
+                ),
+            });
+        }
+        if !voice_bank.is_dir() {
+            return Err(RenderError::InvalidConfig {
+                field: "voice_bank_dir",
+                reason: format!(
+                    "voice bank path `{}` is not a directory",
+                    voice_bank.display()
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -526,5 +737,88 @@ fn default_max_ticks(max_duration_secs: f32) -> u64 {
         1
     } else {
         ticks as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automix_filter_builds_3_track_sidechain_and_loudnorm_graph() {
+        let opts = ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("out.mp4"));
+        let filter = build_automix_filter_complex(Some(1), Some(2), Some(3), 40.0, &opts);
+
+        assert!(filter.contains("volume=-1.50dB[sfx_in]"));
+        assert!(filter.contains("volume=-17.00dB"));
+        assert!(filter.contains("afade=t=out:st=38.800000:d=1.200000[bgm_in]"));
+        assert!(filter.contains("asplit=3[ann_mix][ann_sc_bgm][ann_sc_sfx]"));
+        assert!(filter.contains(
+            "[bgm_in][ann_sc_bgm]sidechaincompress=threshold=0.04:ratio=3:attack=15:release=250"
+        ));
+        assert!(filter.contains(
+            "[sfx_in][ann_sc_sfx]sidechaincompress=threshold=0.04:ratio=1.65:attack=10:release=180"
+        ));
+        assert!(filter.contains(
+            "[sfx_ducked][ann_mix][bgm_ducked]amix=inputs=3:duration=first:dropout_transition=0:normalize=0[mixed]"
+        ));
+        assert!(filter.contains("loudnorm=I=-14:TP=-1.0:LRA=11"));
+    }
+
+    #[test]
+    fn automix_filter_respects_no_loudnorm_and_two_track_combinations() {
+        let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("out.mp4"));
+        opts.loudnorm = false;
+
+        // SFX + BGM only (no announcer -> no asplit / sidechaincompress).
+        let sfx_bgm = build_automix_filter_complex(Some(1), None, Some(2), 10.0, &opts);
+        assert!(!sfx_bgm.contains("sidechaincompress"));
+        assert!(!sfx_bgm.contains("loudnorm"));
+        assert!(sfx_bgm.contains(
+            "[sfx_in][bgm_in]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
+        ));
+        assert!(sfx_bgm.contains(
+            "[mixed]lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50[aout]"
+        ));
+
+        // SFX + Announcer only (no BGM -> asplit=2, ducks SFX only).
+        let sfx_ann = build_automix_filter_complex(Some(1), Some(2), None, 10.0, &opts);
+        assert!(sfx_ann.contains("asplit=2[ann_mix][ann_sc_sfx]"));
+        assert!(sfx_ann.contains("[sfx_in][ann_sc_sfx]sidechaincompress"));
+        assert!(!sfx_ann.contains("ann_sc_bgm"));
+    }
+
+    #[test]
+    fn ffmpeg_command_case_a_preserves_legacy_pipeline_and_case_b_passes_bgm_start() {
+        let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("out.mp4"));
+        let cmd_a =
+            build_ffmpeg_command(1080, 1920, 60, 60, Some(Path::new("sfx.wav")), None, &opts);
+        let args_a: Vec<String> = cmd_a
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !args_a.iter().any(|a| a == "-filter_complex"),
+            "Case A without voice-bank/BGM must not invoke filter_complex"
+        );
+
+        opts.bgm_path = Some(PathBuf::from("assets/bgm/colosseum.mp3"));
+        opts.bgm_start_secs = 27.5;
+        let cmd_b = build_ffmpeg_command(
+            1080,
+            1920,
+            60,
+            60,
+            Some(Path::new("sfx.wav")),
+            Some(Path::new("announcer.wav")),
+            &opts,
+        );
+        let args_b: Vec<String> = cmd_b
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_b.iter().any(|a| a == "-filter_complex"));
+        assert!(args_b.windows(2).any(|w| w == ["-ss", "27.500"]));
+        assert!(args_b.windows(2).any(|w| w == ["-stream_loop", "-1"]));
     }
 }

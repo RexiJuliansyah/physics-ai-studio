@@ -578,3 +578,155 @@ fn cli_render_with_left_right_ranged_matchup_exports_valid_mp4_verified_by_ffpro
     let _ = fs::remove_dir_all(&out_dir);
     Ok(())
 }
+
+#[test]
+fn cli_render_with_voice_bank_and_bgm_automix_exports_valid_mp4()
+-> Result<(), Box<dyn std::error::Error>> {
+    let out_dir =
+        std::env::temp_dir().join(format!("sim_cli_render_automix_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    let voice_dir = out_dir.join("voice_bank");
+    fs::create_dir_all(&voice_dir)?;
+
+    // Seed a tiny synthetic voice bank (48 kHz stereo PCM16 WAVs) + short BGM wav.
+    for clip in ["primal_spear", "versus", "arcane_wand", "ko", "wins"] {
+        write_short_test_wav(&voice_dir.join(format!("{clip}.wav")))?;
+    }
+    let bgm_wav = out_dir.join("bgm.wav");
+    write_short_test_wav(&bgm_wav)?;
+
+    let out_mp4 = out_dir.join("automix_test.mp4");
+    let voice_str = voice_dir.to_str().ok_or("non-utf8 voice dir")?;
+    let bgm_str = bgm_wav.to_str().ok_or("non-utf8 bgm path")?;
+    let out_str = out_mp4.to_str().ok_or("non-utf8 out path")?;
+
+    let render_output = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "primal_spear",
+            "--right",
+            "arcane_wand",
+            "--seed",
+            "48272",
+            "--aspect",
+            "9:16",
+            "--max-ticks",
+            "60",
+            "--voice-bank",
+            voice_str,
+            "--bgm",
+            bgm_str,
+            "--bgm-start",
+            "0.1",
+            "--bgm-db",
+            "-17.0",
+            "--sfx-db",
+            "-1.5",
+            "--announcer-db",
+            "0.0",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        render_output.status.success(),
+        "sim-cli render with auto-mix failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&render_output.stdout),
+        String::from_utf8_lossy(&render_output.stderr)
+    );
+    assert!(out_mp4.exists(), "rendered auto-mix MP4 must exist");
+
+    let probe_output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            out_str,
+        ])
+        .output()?;
+    assert!(probe_output.status.success());
+    let probe_json: Value = serde_json::from_slice(&probe_output.stdout)?;
+    let streams = probe_json
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or("missing streams array in ffprobe output")?;
+    let audio = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"))
+        .ok_or("missing audio stream")?;
+    assert_eq!(audio.get("codec_name").and_then(Value::as_str), Some("aac"));
+    assert_eq!(
+        audio.get("sample_rate").and_then(Value::as_str),
+        Some("48000")
+    );
+    assert_eq!(audio.get("channels").and_then(Value::as_u64), Some(2));
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}
+
+#[test]
+fn cli_render_rejects_invalid_voice_bank_and_bgm_start() -> Result<(), Box<dyn std::error::Error>> {
+    let out_dir =
+        std::env::temp_dir().join(format!("sim_cli_render_automix_err_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir)?;
+
+    let bgm_wav = out_dir.join("bgm.wav");
+    write_short_test_wav(&bgm_wav)?;
+    let out_mp4 = out_dir.join("unused.mp4");
+    let bgm_str = bgm_wav.to_str().ok_or("non-utf8 bgm path")?;
+    let out_str = out_mp4.to_str().ok_or("non-utf8 out path")?;
+
+    let bad_vb = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "primal_spear",
+            "--right",
+            "arcane_wand",
+            "--seed",
+            "48272",
+            "--max-ticks",
+            "10",
+            "--voice-bank",
+            "assets/voice_bank_does_not_exist_automix",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        !bad_vb.status.success(),
+        "non-existent --voice-bank directory must exit non-zero"
+    );
+
+    let neg_start = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "primal_spear",
+            "--right",
+            "arcane_wand",
+            "--seed",
+            "48272",
+            "--max-ticks",
+            "10",
+            "--bgm",
+            bgm_str,
+            "--bgm-start",
+            "-2.0",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        !neg_start.status.success(),
+        "negative --bgm-start must exit non-zero"
+    );
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

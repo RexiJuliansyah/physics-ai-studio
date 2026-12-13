@@ -1,0 +1,651 @@
+//! Colosseum announcer voice-bank track assembler (`48 kHz`, stereo, 16-bit PCM WAV).
+//!
+//! Reads pre-rendered `.wav` announcer clips from a voice-bank directory (via `hound`, zero extra
+//! dependencies) and assembles a single frame-exact `announcer_track.wav` whose duration matches
+//! the 60 FPS video (`total_frames * 800` stereo sample frames):
+//!
+//! 1. **Intro Hook (`t = 0.05 s`):** `[left_id].wav` + `60 ms` + `versus.wav` + `60 ms` + `[right_id].wav`
+//! 2. **KO & Winner (`t = ko_tick / 60.0`):** `ko.wav` + `200 ms` + `[winner_id].wav` + `80 ms` + `wins.wav`
+//!
+//! Missing or unreadable clips emit a warning to `stderr` and are skipped gracefully so rendering
+//! never fails or panics. When the remaining video tail after `ko_tick` is too short for the full
+//! KO callout, inter-clip gaps are tightened first and any remaining overflow is safely truncated
+//! with a `50 ms` fade-out before the end of the video.
+
+use std::path::Path;
+
+use crate::audio::{AUDIO_SAMPLE_RATE, SAMPLES_PER_TICK};
+use crate::error::RenderError;
+
+/// Intro start offset in stereo sample frames (`0.05 s` at `48 kHz`).
+pub const INTRO_START_SAMPLES: usize = 2_400;
+/// Gap between intro clips (`[left]`, `versus`, `[right]`): `60 ms` at `48 kHz`.
+pub const INTRO_GAP_SAMPLES: usize = 2_880;
+/// Gap between `ko.wav` and `[winner_id].wav`: `200 ms` at `48 kHz`.
+pub const KO_TO_WINNER_GAP_SAMPLES: usize = 9_600;
+/// Gap between `[winner_id].wav` and `wins.wav`: `80 ms` at `48 kHz`.
+pub const WINNER_TO_WINS_GAP_SAMPLES: usize = 3_840;
+/// Safety fade-out applied before track end if any clip is truncated: `50 ms` at `48 kHz`.
+pub const TAIL_FADE_OUT_SAMPLES: usize = 2_400;
+
+/// Match metadata specifying which announcer clips to place and at which 60 Hz ticks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncerSpec {
+    /// Exact total number of 60 FPS video frames (`total_sample_frames = total_frames * 800`).
+    pub total_frames: u64,
+    /// Left (west) contestant ID used as primary clip filename (`<id>.wav`).
+    pub left_id: Option<String>,
+    /// Optional fallback weapon ID for the left contestant (e.g. mirror matchups).
+    pub left_fallback_id: Option<String>,
+    /// Right (east) contestant ID used as primary clip filename (`<id>.wav`).
+    pub right_id: Option<String>,
+    /// Optional fallback weapon ID for the right contestant (e.g. mirror matchups).
+    pub right_fallback_id: Option<String>,
+    /// Winning contestant ID, if the match ended in a KO.
+    pub winner_id: Option<String>,
+    /// Optional fallback weapon ID for the winner (e.g. mirror matchups).
+    pub winner_fallback_id: Option<String>,
+    /// Exact 60 Hz frame index when the KO occurred (`ko_time_sec = ko_tick / 60.0`).
+    pub ko_tick: Option<u64>,
+}
+
+/// Frame-exact 48 kHz stereo announcer audio buffer ready to write to WAV.
+#[derive(Debug, Clone)]
+pub struct AnnouncerTrack {
+    total_sample_frames: usize,
+    /// Interleaved stereo samples `[L0, R0, L1, R1, ...]` in `[-1.0, 1.0]`.
+    samples: Vec<f32>,
+    clips_loaded: usize,
+}
+
+impl AnnouncerTrack {
+    /// Loads clips from `voice_bank_dir` and assembles a stereo track whose length equals
+    /// `spec.total_frames * SAMPLES_PER_TICK` (`total_frames * 800` stereo sample frames).
+    ///
+    /// Missing or invalid `.wav` clips emit a warning to `stderr` and are skipped without error.
+    #[must_use]
+    pub fn assemble(voice_bank_dir: &Path, spec: &AnnouncerSpec) -> Self {
+        let total_sample_frames = usize::try_from(spec.total_frames)
+            .unwrap_or(0)
+            .saturating_mul(SAMPLES_PER_TICK);
+        let mut samples = vec![0.0_f32; total_sample_frames.saturating_mul(2)];
+        let mut clips_loaded = 0_usize;
+        let mut truncated = false;
+
+        let (intro_loaded, intro_truncated) =
+            mix_intro_sequence(voice_bank_dir, spec, &mut samples, total_sample_frames);
+        clips_loaded += intro_loaded;
+        truncated |= intro_truncated;
+
+        if let Some(ko_tick) = spec.ko_tick {
+            let (ko_loaded, ko_truncated) = mix_ko_sequence(
+                voice_bank_dir,
+                spec,
+                ko_tick,
+                &mut samples,
+                total_sample_frames,
+            );
+            clips_loaded += ko_loaded;
+            truncated |= ko_truncated;
+        }
+
+        if truncated && total_sample_frames > 0 {
+            apply_tail_fade_out(&mut samples, total_sample_frames, TAIL_FADE_OUT_SAMPLES);
+        }
+
+        Self {
+            total_sample_frames,
+            samples,
+            clips_loaded,
+        }
+    }
+
+    /// Returns the exact number of stereo sample frames (`video_frames * 800`).
+    #[must_use]
+    pub const fn total_sample_frames(&self) -> usize {
+        self.total_sample_frames
+    }
+
+    /// Returns the interleaved stereo samples (`[L0, R0, L1, R1, ...]`).
+    #[must_use]
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    /// Returns how many voice-bank `.wav` clips were successfully loaded and scheduled.
+    #[must_use]
+    pub const fn clips_loaded(&self) -> usize {
+        self.clips_loaded
+    }
+
+    /// Writes this track as a `48 kHz`, 2-channel, 16-bit PCM `.wav` file.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::AudioEncode`] if WAV creation or sample encoding fails.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn write_wav(&self, path: &Path) -> Result<(), RenderError> {
+        let encode_err = |err: hound::Error| RenderError::AudioEncode {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        };
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).map_err(encode_err)?;
+        for &sample in &self.samples {
+            let clean = if sample.is_finite() { sample } else { 0.0 };
+            let pcm = (clean.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+            writer.write_sample(pcm).map_err(encode_err)?;
+        }
+        writer.finalize().map_err(encode_err)
+    }
+}
+
+/// Mixes the intro hook (`[left] + 60ms + versus + 60ms + [right]`) starting at `t = 0.05s`.
+fn mix_intro_sequence(
+    voice_bank_dir: &Path,
+    spec: &AnnouncerSpec,
+    samples: &mut [f32],
+    total_sample_frames: usize,
+) -> (usize, bool) {
+    let mut intro_clips: Vec<Vec<f32>> = Vec::with_capacity(3);
+    if let Some(left_id) = spec.left_id.as_deref()
+        && let Some(clip) = load_clip(voice_bank_dir, left_id, spec.left_fallback_id.as_deref())
+    {
+        intro_clips.push(clip);
+    }
+    if let Some(clip) = load_clip(voice_bank_dir, "versus", None) {
+        intro_clips.push(clip);
+    }
+    if let Some(right_id) = spec.right_id.as_deref()
+        && let Some(clip) = load_clip(voice_bank_dir, right_id, spec.right_fallback_id.as_deref())
+    {
+        intro_clips.push(clip);
+    }
+
+    let mut truncated = false;
+    let mut cursor = INTRO_START_SAMPLES;
+    for (idx, clip) in intro_clips.iter().enumerate() {
+        if cursor >= total_sample_frames {
+            truncated = true;
+            break;
+        }
+        let clip_frames = clip.len() / 2;
+        if mix_clip(samples, total_sample_frames, cursor, clip) {
+            truncated = true;
+        }
+        cursor = cursor.saturating_add(clip_frames);
+        if idx + 1 < intro_clips.len() {
+            cursor = cursor.saturating_add(INTRO_GAP_SAMPLES);
+        }
+    }
+    (intro_clips.len(), truncated)
+}
+
+/// Mixes the KO & winner announcement (`ko + 200ms + [winner] + 80ms + wins`) starting at `ko_tick`.
+fn mix_ko_sequence(
+    voice_bank_dir: &Path,
+    spec: &AnnouncerSpec,
+    ko_tick: u64,
+    samples: &mut [f32],
+    total_sample_frames: usize,
+) -> (usize, bool) {
+    let ko_start = usize::try_from(ko_tick)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(SAMPLES_PER_TICK);
+    let mut ko_items: Vec<(Vec<f32>, usize)> = Vec::with_capacity(3);
+
+    if let Some(ko_clip) = load_clip(voice_bank_dir, "ko", None) {
+        ko_items.push((ko_clip, KO_TO_WINNER_GAP_SAMPLES));
+    }
+    if let Some(winner_id) = spec.winner_id.as_deref()
+        && let Some(winner_clip) = load_clip(
+            voice_bank_dir,
+            winner_id,
+            spec.winner_fallback_id.as_deref(),
+        )
+    {
+        ko_items.push((winner_clip, WINNER_TO_WINS_GAP_SAMPLES));
+    }
+    if let Some(wins_clip) = load_clip(voice_bank_dir, "wins", None) {
+        ko_items.push((wins_clip, 0));
+    }
+
+    if ko_items.is_empty() {
+        return (0, false);
+    }
+    if let Some(last) = ko_items.last_mut() {
+        last.1 = 0;
+    }
+    if ko_items.len() == 2
+        && spec.winner_id.is_none()
+        && let Some(first) = ko_items.first_mut()
+    {
+        first.1 = WINNER_TO_WINS_GAP_SAMPLES;
+    }
+
+    let available = total_sample_frames.saturating_sub(ko_start);
+    if available == 0 {
+        return (ko_items.len(), false);
+    }
+
+    let clip_frames_sum: usize = ko_items.iter().map(|(clip, _)| clip.len() / 2).sum();
+    let gap_frames_sum: usize = ko_items.iter().map(|(_, gap)| *gap).sum();
+
+    // Tighten inter-clip gaps proportionally first when the post-KO window is short.
+    if clip_frames_sum.saturating_add(gap_frames_sum) > available {
+        if clip_frames_sum <= available && gap_frames_sum > 0 {
+            let gap_budget = available - clip_frames_sum;
+            for (_, gap) in &mut ko_items {
+                *gap = (*gap).saturating_mul(gap_budget) / gap_frames_sum;
+            }
+        } else {
+            for (_, gap) in &mut ko_items {
+                *gap = 0;
+            }
+        }
+    }
+
+    let mut truncated = false;
+    let mut cursor = ko_start;
+    for (clip, gap) in &ko_items {
+        if cursor >= total_sample_frames {
+            truncated = true;
+            break;
+        }
+        let clip_frames = clip.len() / 2;
+        if mix_clip(samples, total_sample_frames, cursor, clip) {
+            truncated = true;
+        }
+        cursor = cursor.saturating_add(clip_frames).saturating_add(*gap);
+    }
+
+    (ko_items.len(), truncated)
+}
+
+/// Mixes interleaved stereo `clip` into `dst` starting at stereo frame offset `start_frame`.
+///
+/// Returns `true` if `clip` extended past `total_sample_frames` and had to be truncated.
+fn mix_clip(dst: &mut [f32], total_sample_frames: usize, start_frame: usize, clip: &[f32]) -> bool {
+    let clip_frames = clip.len() / 2;
+    if start_frame >= total_sample_frames {
+        return clip_frames > 0;
+    }
+    let available = total_sample_frames - start_frame;
+    let copy_frames = clip_frames.min(available);
+    let truncated = clip_frames > available;
+
+    for offset in 0..copy_frames {
+        let src_idx = offset.saturating_mul(2);
+        let dst_idx = start_frame.saturating_add(offset).saturating_mul(2);
+        if let (Some(&l_src), Some(&r_src)) = (clip.get(src_idx), clip.get(src_idx + 1)) {
+            if let Some(l_dst) = dst.get_mut(dst_idx) {
+                *l_dst = (*l_dst + l_src).clamp(-1.0, 1.0);
+            }
+            if let Some(r_dst) = dst.get_mut(dst_idx + 1) {
+                *r_dst = (*r_dst + r_src).clamp(-1.0, 1.0);
+            }
+        }
+    }
+    truncated
+}
+
+/// Applies a smooth linear fade-out across the last `fade_frames` stereo frames of `samples`.
+#[allow(clippy::cast_precision_loss)]
+fn apply_tail_fade_out(samples: &mut [f32], total_sample_frames: usize, fade_frames: usize) {
+    let len = fade_frames.min(total_sample_frames);
+    if len == 0 {
+        return;
+    }
+    let start_frame = total_sample_frames - len;
+    let denom = len as f32;
+    for i in 0..len {
+        let remaining = len.saturating_sub(i + 1) as f32;
+        let gain = (remaining / denom).clamp(0.0, 1.0);
+        let idx = start_frame.saturating_add(i).saturating_mul(2);
+        if let Some(l) = samples.get_mut(idx) {
+            *l *= gain;
+        }
+        if let Some(r) = samples.get_mut(idx + 1) {
+            *r *= gain;
+        }
+    }
+}
+
+/// Resolves `<primary_id>.wav` (or `<fallback_id>.wav`) inside `voice_bank_dir`.
+fn resolve_clip_path(
+    voice_bank_dir: &Path,
+    primary_id: &str,
+    fallback_id: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let primary_path = voice_bank_dir.join(format!("{primary_id}.wav"));
+    if primary_path.is_file() {
+        return Some(primary_path);
+    }
+    if let Some(fallback) = fallback_id
+        && fallback != primary_id
+    {
+        let fallback_path = voice_bank_dir.join(format!("{fallback}.wav"));
+        if fallback_path.is_file() {
+            return Some(fallback_path);
+        }
+        eprintln!(
+            "warning: announcer clip `{primary_id}.wav` (fallback `{fallback}.wav`) not found in `{}`; skipping",
+            voice_bank_dir.display()
+        );
+        return None;
+    }
+    eprintln!(
+        "warning: announcer clip `{primary_id}.wav` not found in `{}`; skipping",
+        voice_bank_dir.display()
+    );
+    None
+}
+
+/// Reads a `48 kHz` `.wav` clip from `voice_bank_dir`, returning interleaved stereo `f32` samples.
+///
+/// Logs a warning to `stderr` and returns `None` on missing or incompatible files.
+fn load_clip(
+    voice_bank_dir: &Path,
+    primary_id: &str,
+    fallback_id: Option<&str>,
+) -> Option<Vec<f32>> {
+    let chosen_path = resolve_clip_path(voice_bank_dir, primary_id, fallback_id)?;
+    let reader = match hound::WavReader::open(&chosen_path) {
+        Ok(reader) => reader,
+        Err(err) => {
+            eprintln!(
+                "warning: failed to open announcer clip `{}`: {err}; skipping",
+                chosen_path.display()
+            );
+            return None;
+        }
+    };
+
+    let spec = reader.spec();
+    if spec.sample_rate != AUDIO_SAMPLE_RATE {
+        eprintln!(
+            "warning: announcer clip `{}` has sample rate {} Hz (expected {} Hz); skipping",
+            chosen_path.display(),
+            spec.sample_rate,
+            AUDIO_SAMPLE_RATE
+        );
+        return None;
+    }
+    if spec.channels != 1 && spec.channels != 2 {
+        eprintln!(
+            "warning: announcer clip `{}` has unsupported channel count {} (expected 1 or 2); skipping",
+            chosen_path.display(),
+            spec.channels
+        );
+        return None;
+    }
+
+    let raw_samples = decode_wav_samples(reader, spec, &chosen_path)?;
+    if spec.channels == 1 {
+        let mut stereo = Vec::with_capacity(raw_samples.len().saturating_mul(2));
+        for s in raw_samples {
+            stereo.push(s);
+            stereo.push(s);
+        }
+        Some(stereo)
+    } else {
+        let mut stereo = raw_samples;
+        stereo.truncate(stereo.len() & !1);
+        Some(stereo)
+    }
+}
+
+/// Decodes PCM16 or float32 samples from an open `hound::WavReader` into normalized `f32`.
+fn decode_wav_samples(
+    reader: hound::WavReader<std::io::BufReader<std::fs::File>>,
+    spec: hound::WavSpec,
+    path: &Path,
+) -> Option<Vec<f32>> {
+    let capacity = usize::try_from(reader.len()).unwrap_or(0);
+    match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) => {
+            let mut buf = Vec::with_capacity(capacity);
+            for sample in reader.into_samples::<i16>() {
+                match sample {
+                    Ok(v) => buf.push(f32::from(v) / 32_768.0),
+                    Err(err) => {
+                        eprintln!(
+                            "warning: failed reading PCM16 sample from `{}`: {err}; skipping",
+                            path.display()
+                        );
+                        return None;
+                    }
+                }
+            }
+            Some(buf)
+        }
+        (hound::SampleFormat::Float, 32) => {
+            let mut buf = Vec::with_capacity(capacity);
+            for sample in reader.into_samples::<f32>() {
+                match sample {
+                    Ok(v) => buf.push(if v.is_finite() {
+                        v.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }),
+                    Err(err) => {
+                        eprintln!(
+                            "warning: failed reading float32 sample from `{}`: {err}; skipping",
+                            path.display()
+                        );
+                        return None;
+                    }
+                }
+            }
+            Some(buf)
+        }
+        (fmt, bits) => {
+            eprintln!(
+                "warning: announcer clip `{}` has unsupported format {fmt:?} {bits}-bit (expected 16-bit PCM); skipping",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_voice_bank_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sim_render_announcer_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn write_test_clip(
+        dir: &Path,
+        name: &str,
+        duration_ms: usize,
+        amplitude: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let frames = (AUDIO_SAMPLE_RATE as usize) * duration_ms / 1000;
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let path = dir.join(format!("{name}.wav"));
+        let mut writer = hound::WavWriter::create(&path, spec)?;
+        for i in 0..frames {
+            let t = (i as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let s = ((std::f32::consts::TAU * 440.0 * t).sin() * amplitude * f32::from(i16::MAX))
+                .round() as i16;
+            writer.write_sample(s)?;
+            writer.write_sample(s)?;
+        }
+        writer.finalize()?;
+        Ok(())
+    }
+
+    fn window_peak(samples: &[f32], start_frame: usize, end_frame: usize) -> f32 {
+        let from = start_frame.saturating_mul(2);
+        let to = end_frame.saturating_mul(2).min(samples.len());
+        samples
+            .get(from..to)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max)
+    }
+
+    #[test]
+    fn announcer_track_matches_exact_video_duration_and_places_intro_and_ko_cues()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_voice_bank_dir("timing")?;
+        write_test_clip(&dir, "primal_spear", 300, 0.5)?;
+        write_test_clip(&dir, "versus", 200, 0.5)?;
+        write_test_clip(&dir, "arcane_wand", 300, 0.5)?;
+        write_test_clip(&dir, "ko", 250, 0.6)?;
+        write_test_clip(&dir, "wins", 200, 0.6)?;
+
+        let total_frames = 360_u64; // 6.00 s
+        let ko_tick = 240_u64; // 4.00 s
+        let spec = AnnouncerSpec {
+            total_frames,
+            left_id: Some(String::from("primal_spear")),
+            left_fallback_id: None,
+            right_id: Some(String::from("arcane_wand")),
+            right_fallback_id: None,
+            winner_id: Some(String::from("primal_spear")),
+            winner_fallback_id: None,
+            ko_tick: Some(ko_tick),
+        };
+
+        let track = AnnouncerTrack::assemble(&dir, &spec);
+        let expected_sample_frames = usize::try_from(total_frames)? * SAMPLES_PER_TICK;
+        assert_eq!(track.total_sample_frames(), expected_sample_frames);
+        assert_eq!(track.samples().len(), expected_sample_frames * 2);
+        assert_eq!(track.clips_loaded(), 6);
+
+        // Before t = 0.05s (2400 samples) must be silent.
+        assert_eq!(
+            window_peak(track.samples(), 0, INTRO_START_SAMPLES),
+            0.0,
+            "pre-intro lead-in must be silent"
+        );
+        // Intro hook active right after t = 0.05s.
+        let intro_peak = window_peak(
+            track.samples(),
+            INTRO_START_SAMPLES,
+            INTRO_START_SAMPLES + 14_400,
+        );
+        assert!(
+            intro_peak > 0.3,
+            "expected audible intro clip at t = 0.05s, peak={intro_peak}"
+        );
+
+        // Mid-match window (2.0s .. 3.9s) must be silent.
+        assert_eq!(
+            window_peak(track.samples(), 96_000, 187_200),
+            0.0,
+            "mid-match region between Intro and KO must be silent"
+        );
+
+        // KO & Winner must begin right at ko_tick (4.00 s = 192_000 samples).
+        let ko_sample = usize::try_from(ko_tick)? * SAMPLES_PER_TICK;
+        assert_eq!(
+            window_peak(track.samples(), ko_sample - 400, ko_sample),
+            0.0,
+            "samples immediately before ko_tick must be silent"
+        );
+        let ko_peak = window_peak(track.samples(), ko_sample, ko_sample + 12_000);
+        assert!(
+            ko_peak > 0.4,
+            "expected audible KO clip right at ko_tick, peak={ko_peak}"
+        );
+
+        // Verify written WAV header and exact sample frame count via `hound`.
+        let wav_path = dir.join("announcer_track.wav");
+        track.write_wav(&wav_path)?;
+        let reader = hound::WavReader::open(&wav_path)?;
+        assert_eq!(reader.spec().sample_rate, AUDIO_SAMPLE_RATE);
+        assert_eq!(reader.spec().channels, 2);
+        assert_eq!(reader.spec().bits_per_sample, 16);
+        assert_eq!(usize::try_from(reader.duration())?, expected_sample_frames);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn announcer_skips_missing_clips_and_fades_safely_when_ko_near_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_voice_bank_dir("fallback_and_tail")?;
+        // Deliberately omit `unknown_left.wav` and `versus.wav` to verify graceful skip.
+        write_test_clip(&dir, "arcane_wand", 400, 0.5)?;
+        write_test_clip(&dir, "ko", 600, 0.7)?;
+        write_test_clip(&dir, "wins", 500, 0.7)?;
+
+        // KO happens only 0.40s (24 ticks) before the end of a 2.00s video (total KO clips = 1.50s).
+        let total_frames = 120_u64;
+        let ko_tick = 96_u64;
+        let spec = AnnouncerSpec {
+            total_frames,
+            left_id: Some(String::from("unknown_left")),
+            left_fallback_id: None,
+            right_id: Some(String::from("arcane_wand")),
+            right_fallback_id: None,
+            winner_id: Some(String::from("arcane_wand")),
+            winner_fallback_id: None,
+            ko_tick: Some(ko_tick),
+        };
+
+        let track = AnnouncerTrack::assemble(&dir, &spec);
+        let expected_sample_frames = usize::try_from(total_frames)? * SAMPLES_PER_TICK;
+        assert_eq!(track.total_sample_frames(), expected_sample_frames);
+        assert_eq!(track.samples().len(), expected_sample_frames * 2);
+        // Only arcane_wand (intro), ko, arcane_wand (winner), wins exist -> 4 loaded clips.
+        assert_eq!(track.clips_loaded(), 4);
+
+        // Final sample must fade cleanly to 0.0 (no abrupt cut / click).
+        let last_l = track
+            .samples()
+            .get(track.samples().len().saturating_sub(2))
+            .copied()
+            .unwrap_or(1.0);
+        let last_r = track.samples().last().copied().unwrap_or(1.0);
+        assert!(
+            last_l.abs() < 1e-4 && last_r.abs() < 1e-4,
+            "truncated tail must fade smoothly to silence at track end, got ({last_l}, {last_r})"
+        );
+
+        // Also test an empty voice bank directory -> pure silence, zero panics.
+        let empty_dir = temp_voice_bank_dir("empty")?;
+        let silent = AnnouncerTrack::assemble(&empty_dir, &spec);
+        assert_eq!(silent.clips_loaded(), 0);
+        assert_eq!(silent.total_sample_frames(), expected_sample_frames);
+        assert_eq!(
+            window_peak(silent.samples(), 0, expected_sample_frames),
+            0.0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty_dir);
+        Ok(())
+    }
+}

@@ -4,6 +4,7 @@
 //! inside [`camera`], and all colors strictly follow the grounded *Ancient Stone Colosseum*
 //! palette in `DESIGN.md`.
 
+pub mod announcer;
 pub mod audio;
 pub mod camera;
 pub mod error;
@@ -17,6 +18,10 @@ pub mod scene;
 
 use sim_core::RenderSnapshot;
 
+pub use announcer::{
+    AnnouncerSpec, AnnouncerTrack, INTRO_GAP_SAMPLES, INTRO_START_SAMPLES,
+    KO_TO_WINNER_GAP_SAMPLES, TAIL_FADE_OUT_SAMPLES, WINNER_TO_WINS_GAP_SAMPLES,
+};
 pub use audio::{
     AUDIO_SAMPLE_RATE, AudioTrack, HEAVY_CRIT_DAMAGE, SAMPLES_PER_TICK, SfxCue, SfxPreview,
     render_sfx_preview,
@@ -24,7 +29,9 @@ pub use audio::{
 pub use camera::Camera2D;
 pub use error::RenderError;
 pub use export::{
-    DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, ExportOptions, ExportSummary, export_match_to_mp4,
+    DEFAULT_ANNOUNCER_DB, DEFAULT_ANNOUNCER_POST_KO_TICKS, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
+    DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, ExportSummary,
+    export_match_to_mp4,
 };
 pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};

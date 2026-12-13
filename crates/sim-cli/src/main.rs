@@ -12,8 +12,9 @@ use sim_core::{
     weapon_config_schema,
 };
 use sim_render::{
-    AspectRatio, DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, ExportOptions, RenderConfig,
-    export_match_to_mp4, render_sfx_preview,
+    AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
+    DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, RenderConfig, export_match_to_mp4,
+    render_sfx_preview,
 };
 
 /// Binary CLI toggle value (`on` or `off`) for overriding boolean match rules.
@@ -118,12 +119,30 @@ enum Commands {
         /// Disable deterministic synthesized SFX audio muxing.
         #[arg(long = "no-audio", default_value_t = false)]
         no_audio: bool,
+        /// Optional voice-bank directory (`48 kHz` stereo `.wav` announcer clips).
+        #[arg(long = "voice-bank")]
+        voice_bank: Option<PathBuf>,
         /// Optional background music file (`.mp3`, `.wav`, `.flac`, `.ogg`) mixed via FFmpeg.
         #[arg(long = "bgm")]
         bgm: Option<PathBuf>,
-        /// Background music volume multiplier in `0.0..=1.0` (default `0.25`).
-        #[arg(long = "bgm-volume", default_value_t = DEFAULT_BGM_VOLUME, allow_hyphen_values = true)]
-        bgm_volume: f32,
+        /// Legacy linear background music volume multiplier in `0.0..=1.0` (overrides `--bgm-db`).
+        #[arg(long = "bgm-volume", allow_hyphen_values = true)]
+        bgm_volume: Option<f32>,
+        /// Start offset into the BGM track in seconds (default `0.0`).
+        #[arg(long = "bgm-start", default_value_t = DEFAULT_BGM_START_SECS, allow_hyphen_values = true)]
+        bgm_start: f32,
+        /// BGM gain in dB (default `-17.0`).
+        #[arg(long = "bgm-db", default_value_t = DEFAULT_BGM_DB, allow_hyphen_values = true)]
+        bgm_db: f32,
+        /// Procedural SFX gain in dB when auto-mix is active (default `-1.5`).
+        #[arg(long = "sfx-db", default_value_t = DEFAULT_SFX_DB, allow_hyphen_values = true)]
+        sfx_db: f32,
+        /// Announcer voice-bank gain in dB (default `0.0`).
+        #[arg(long = "announcer-db", default_value_t = DEFAULT_ANNOUNCER_DB, allow_hyphen_values = true)]
+        announcer_db: f32,
+        /// Disable `-14 LUFS` / `-1.0 dBTP` loudness normalization during auto-mix.
+        #[arg(long = "no-loudnorm", default_value_t = false)]
+        no_loudnorm: bool,
         /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
         #[arg(long = "ultimates", value_enum)]
         ultimates: Option<ToggleArg>,
@@ -185,22 +204,34 @@ fn main() -> Result<()> {
             aspect,
             max_ticks,
             no_audio,
+            voice_bank,
             bgm,
             bgm_volume,
+            bgm_start,
+            bgm_db,
+            sfx_db,
+            announcer_db,
+            no_loudnorm,
             ultimates,
-        } => run_render(
-            match_path.as_deref(),
-            left.as_deref(),
-            right.as_deref(),
+        } => run_render(&RenderArgs {
+            match_path,
+            left,
+            right,
             seed,
-            &out,
-            &aspect,
+            out,
+            aspect,
             max_ticks,
-            !no_audio,
-            bgm.as_deref(),
+            enable_audio: !no_audio,
+            voice_bank,
+            bgm,
             bgm_volume,
+            bgm_start,
+            bgm_db,
+            sfx_db,
+            announcer_db,
+            loudnorm: !no_loudnorm,
             ultimates,
-        ),
+        }),
         Commands::SfxPreview { out, seed } => run_sfx_preview(&out, seed),
     }
 }
@@ -436,39 +467,57 @@ fn run_hunt(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_render(
-    match_path: Option<&Path>,
-    left: Option<&str>,
-    right: Option<&str>,
+struct RenderArgs {
+    match_path: Option<PathBuf>,
+    left: Option<String>,
+    right: Option<String>,
     seed: u64,
-    out_path: &Path,
-    aspect_str: &str,
+    out: PathBuf,
+    aspect: String,
     max_ticks: Option<u64>,
     enable_audio: bool,
-    bgm_path: Option<&Path>,
-    bgm_volume: f32,
+    voice_bank: Option<PathBuf>,
+    bgm: Option<PathBuf>,
+    bgm_volume: Option<f32>,
+    bgm_start: f32,
+    bgm_db: f32,
+    sfx_db: f32,
+    announcer_db: f32,
+    loudnorm: bool,
     ultimates: Option<ToggleArg>,
-) -> Result<()> {
-    let aspect = AspectRatio::parse_str(aspect_str)
-        .with_context(|| format!("invalid --aspect argument `{aspect_str}`"))?;
-    let (mut config, source_label) = resolve_match_config(match_path, left, right, seed)?;
-    if let Some(toggle) = ultimates {
+}
+
+fn run_render(args: &RenderArgs) -> Result<()> {
+    let aspect = AspectRatio::parse_str(&args.aspect)
+        .with_context(|| format!("invalid --aspect argument `{}`", args.aspect))?;
+    let (mut config, source_label) = resolve_match_config(
+        args.match_path.as_deref(),
+        args.left.as_deref(),
+        args.right.as_deref(),
+        args.seed,
+    )?;
+    if let Some(toggle) = args.ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
     }
 
     let options = ExportOptions {
         aspect,
-        max_ticks,
+        max_ticks: args.max_ticks,
         post_ko_ticks: DEFAULT_POST_KO_TICKS,
-        enable_audio,
-        bgm_path: bgm_path.map(Path::to_path_buf),
-        bgm_volume,
-        out_path: out_path.to_path_buf(),
+        enable_audio: args.enable_audio,
+        voice_bank_dir: args.voice_bank.clone(),
+        bgm_path: args.bgm.clone(),
+        bgm_volume: args.bgm_volume,
+        bgm_start_secs: args.bgm_start,
+        bgm_db: args.bgm_db,
+        sfx_db: args.sfx_db,
+        announcer_db: args.announcer_db,
+        loudnorm: args.loudnorm,
+        out_path: args.out.clone(),
     };
 
     let started = Instant::now();
-    let summary = export_match_to_mp4(&config, seed, &options)
+    let summary = export_match_to_mp4(&config, args.seed, &options)
         .with_context(|| format!("render failed for {source_label}"))?;
     let elapsed = started.elapsed();
 

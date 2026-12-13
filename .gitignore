@@ -16,3 +16,7 @@ Thumbs.db
 out/
 assets/audio/bgm/*.mp3
 assets/audio/bgm/*.wav
+
+# Local TTS virtualenv and temporary voice generation files
+.venv-tts/
+assets/voice_bank/_tmp_*.wav
