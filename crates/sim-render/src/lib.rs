@@ -15,6 +15,7 @@ pub mod mesh;
 pub mod palette;
 pub mod procedural_sfx;
 pub mod scene;
+pub mod tournament_scenes;
 
 use sim_core::RenderSnapshot;
 
@@ -38,6 +39,15 @@ pub use export::{
 pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};
 pub use procedural_sfx::{MasterBus, SfxKind, SfxParams};
+pub use tournament_scenes::{
+    BRACKET_INTRO_FRAMES, BRACKET_TRANSITION_FRAMES, BracketSceneMode, BracketSceneSpec,
+    CHAMPION_PODIUM_FRAMES, ChampionSceneSpec, SPOTLIGHT_BASE_FRAMES, SPOTLIGHT_TAIL_PAD_FRAMES,
+    SpotlightSceneSpec, TOURNAMENT_CHAMPION_BGM_START_SECS, TOURNAMENT_INTRO_BGM_START_SECS,
+    TOURNAMENT_MATCH_BGM_START_SECS, TOURNAMENT_SPOTLIGHT_BGM_START_SECS,
+    TOURNAMENT_TRANSITION_BGM_START_SECS, build_bracket_scene_mesh, build_champion_scene_mesh,
+    build_spotlight_scene_mesh, export_bracket_scene_to_mp4, export_champion_scene_to_mp4,
+    export_spotlight_scene_to_mp4, resolve_spotlight_frames,
+};
 
 /// Supported output video aspect ratios (60 FPS MP4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

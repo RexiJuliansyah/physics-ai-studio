@@ -1,18 +1,25 @@
 //! Tests for Milestone 5.5 16:9 tournament scenes, sequence announcer, and concat-safe FFmpeg pipe.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sim_core::build_duel_match;
+use sim_core::{
+    GrandFinalFormat, MatchRecord, TournamentBracket, TournamentRound, TournamentStats,
+    build_duel_match,
+};
 use sim_render::{
-    AUDIO_SAMPLE_RATE, AnnouncerSpec, AnnouncerTrack, AspectRatio, ExportOptions,
-    MatchIntroAnnouncer, OffscreenRenderer, RenderConfig, SAMPLES_PER_TICK, SceneAudioOptions,
-    concat_segments_to_mp4, export_custom_scene_to_mp4, export_match_to_mp4_with_renderer,
+    AUDIO_SAMPLE_RATE, AnnouncerSpec, AnnouncerTrack, AspectRatio, BRACKET_INTRO_FRAMES,
+    BRACKET_TRANSITION_FRAMES, BracketSceneMode, BracketSceneSpec, CHAMPION_PODIUM_FRAMES,
+    ChampionSceneSpec, ExportOptions, MatchIntroAnnouncer, OffscreenRenderer, RenderConfig,
+    SAMPLES_PER_TICK, SPOTLIGHT_BASE_FRAMES, SceneAudioOptions, SpotlightSceneSpec,
+    build_bracket_scene_mesh, build_champion_scene_mesh, build_spotlight_scene_mesh,
+    concat_segments_to_mp4, export_bracket_scene_to_mp4, export_champion_scene_to_mp4,
+    export_custom_scene_to_mp4, export_match_to_mp4_with_renderer, export_spotlight_scene_to_mp4,
     palette::{ON_PRIMARY, PRIMARY, SURFACE_ELEVATED},
-    probe_media_duration_secs,
+    probe_media_duration_secs, resolve_spotlight_frames,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -278,6 +285,367 @@ fn concat_segments_joins_custom_scene_and_match_with_stream_copy()
     assert!(
         (total_dur - 1.0).abs() < 0.2,
         "concatenated 30f+30f video should be ~1.0s, got {total_dur}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn sample_bo3_bracket() -> TournamentBracket {
+    let mk = |round, label: &str, l: &str, r: &str, w: &str, dur: f32, score| MatchRecord {
+        round,
+        match_label: label.to_owned(),
+        left_id: l.to_owned(),
+        right_id: r.to_owned(),
+        winner_id: w.to_owned(),
+        seed: 48_209,
+        duration_secs: dur,
+        parries: 14,
+        hits: 22,
+        ultimates: 3,
+        winner_hp_pct: 18.5,
+        series_score: score,
+        clutch_score: 84.0,
+        attempts_evaluated: 48,
+        final_state_hash: "0".repeat(64),
+    };
+    let matches = vec![
+        mk(
+            TournamentRound::Quarterfinal,
+            "QF1",
+            "demon_katana",
+            "dragon_slayer",
+            "demon_katana",
+            38.2,
+            None,
+        ),
+        mk(
+            TournamentRound::Quarterfinal,
+            "QF2",
+            "executioner_axe",
+            "primal_spear",
+            "primal_spear",
+            41.0,
+            None,
+        ),
+        mk(
+            TournamentRound::Quarterfinal,
+            "QF3",
+            "aegis_shield",
+            "colosseum_gladius",
+            "colosseum_gladius",
+            36.5,
+            None,
+        ),
+        mk(
+            TournamentRound::Quarterfinal,
+            "QF4",
+            "titan_bow",
+            "arcane_wand",
+            "arcane_wand",
+            39.8,
+            None,
+        ),
+        mk(
+            TournamentRound::Semifinal,
+            "SF1",
+            "demon_katana",
+            "primal_spear",
+            "demon_katana",
+            42.1,
+            None,
+        ),
+        mk(
+            TournamentRound::Semifinal,
+            "SF2",
+            "colosseum_gladius",
+            "arcane_wand",
+            "colosseum_gladius",
+            37.4,
+            None,
+        ),
+        mk(
+            TournamentRound::GrandFinal,
+            "GF-G1",
+            "demon_katana",
+            "colosseum_gladius",
+            "demon_katana",
+            40.0,
+            Some((1, 0)),
+        ),
+        mk(
+            TournamentRound::GrandFinal,
+            "GF-G2",
+            "demon_katana",
+            "colosseum_gladius",
+            "colosseum_gladius",
+            35.4,
+            Some((1, 1)),
+        ),
+        mk(
+            TournamentRound::GrandFinal,
+            "GF-G3",
+            "demon_katana",
+            "colosseum_gladius",
+            "demon_katana",
+            44.2,
+            Some((2, 1)),
+        ),
+    ];
+    TournamentBracket {
+        title: "Season 1 Championship".to_owned(),
+        tournament_seed: 202_601,
+        ultimates: true,
+        grand_final_format: GrandFinalFormat::Bo3,
+        entrants: [
+            "demon_katana".to_owned(),
+            "dragon_slayer".to_owned(),
+            "executioner_axe".to_owned(),
+            "primal_spear".to_owned(),
+            "aegis_shield".to_owned(),
+            "colosseum_gladius".to_owned(),
+            "titan_bow".to_owned(),
+            "arcane_wand".to_owned(),
+        ],
+        config_hash: "a".repeat(64),
+        matches,
+        champion_id: "demon_katana".to_owned(),
+        runner_up_id: "colosseum_gladius".to_owned(),
+        grand_final_score: Some((2, 1)),
+        stats: TournamentStats {
+            total_matches: 9,
+            total_parries: 126,
+            total_hits: 198,
+            total_ultimates: 27,
+            fastest_ko_secs: 35.4,
+            fastest_ko_match_label: "GF-G2".to_owned(),
+            fastest_ko_winner_id: "colosseum_gladius".to_owned(),
+        },
+    }
+}
+
+fn distinct_rgb_count(rgba: &[u8]) -> usize {
+    let mut colors: BTreeSet<(u8, u8, u8)> = BTreeSet::new();
+    for &[r, g, b, _] in rgba.as_chunks::<4>().0.iter().step_by(43) {
+        colors.insert((r, g, b));
+    }
+    colors.len()
+}
+
+#[test]
+fn all_three_tournament_scenes_render_non_blank_animated_and_deterministic_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bracket = sample_bo3_bracket();
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))?;
+    let expected_len = 1920 * 1080 * 4;
+
+    // 1. BracketScene Intro & Transition (QF1 + GF-G1 + GF-G3)
+    for (mode, total) in [
+        (BracketSceneMode::Intro, BRACKET_INTRO_FRAMES),
+        (
+            BracketSceneMode::Transition {
+                completed_match_index: 0,
+            },
+            BRACKET_TRANSITION_FRAMES,
+        ),
+        (
+            BracketSceneMode::Transition {
+                completed_match_index: 6,
+            },
+            BRACKET_TRANSITION_FRAMES,
+        ),
+        (
+            BracketSceneMode::Transition {
+                completed_match_index: 8,
+            },
+            BRACKET_TRANSITION_FRAMES,
+        ),
+    ] {
+        let spec = BracketSceneSpec {
+            bracket: &bracket,
+            mode,
+        };
+        let f_start = renderer
+            .render_custom_frame(|mesh, cam| {
+                build_bracket_scene_mesh(mesh, cam, &spec, 0, total);
+            })?
+            .to_vec();
+        let f_mid = renderer
+            .render_custom_frame(|mesh, cam| {
+                build_bracket_scene_mesh(mesh, cam, &spec, total / 2, total);
+            })?
+            .to_vec();
+        let f_mid_repeat = renderer
+            .render_custom_frame(|mesh, cam| {
+                build_bracket_scene_mesh(mesh, cam, &spec, total / 2, total);
+            })?
+            .to_vec();
+        assert_eq!(f_start.len(), expected_len);
+        assert_eq!(f_mid, f_mid_repeat, "scene rendering must be deterministic");
+        assert_ne!(f_start, f_mid, "bracket scene must animate across frames");
+        assert!(
+            distinct_rgb_count(&f_mid) >= 8,
+            "bracket scene must have rich colosseum palette diversity"
+        );
+    }
+
+    // 2. SpotlightScene (QF1 & GF-G2 with prior BO3 score 1-0)
+    let gf_g2 = bracket.matches.get(7).ok_or("missing GF-G2")?;
+    let spot_spec = SpotlightSceneSpec {
+        title: &bracket.title,
+        record: gf_g2,
+        ultimates: true,
+        grand_final_format: GrandFinalFormat::Bo3,
+        prior_series_score: Some((1, 0)),
+    };
+    let s0 = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_spotlight_scene_mesh(mesh, cam, &spot_spec, 0, SPOTLIGHT_BASE_FRAMES);
+        })?
+        .to_vec();
+    let s_mid = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_spotlight_scene_mesh(mesh, cam, &spot_spec, 90, SPOTLIGHT_BASE_FRAMES);
+        })?
+        .to_vec();
+    assert_eq!(s_mid.len(), expected_len);
+    assert_ne!(s0, s_mid, "spotlight scene must animate entrance");
+    assert!(distinct_rgb_count(&s_mid) >= 8);
+
+    // 3. ChampionScene
+    let champ_spec = ChampionSceneSpec { bracket: &bracket };
+    let c0 = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_champion_scene_mesh(mesh, cam, &champ_spec, 0, CHAMPION_PODIUM_FRAMES);
+        })?
+        .to_vec();
+    let c_mid = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_champion_scene_mesh(mesh, cam, &champ_spec, 150, CHAMPION_PODIUM_FRAMES);
+        })?
+        .to_vec();
+    assert_eq!(c_mid.len(), expected_len);
+    assert_ne!(c0, c_mid, "champion scene must animate podium particles/aura");
+    assert!(distinct_rgb_count(&c_mid) >= 8);
+
+    Ok(())
+}
+
+#[test]
+fn spotlight_auto_extends_duration_when_voice_bank_exceeds_three_seconds()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        resolve_spotlight_frames(
+            None,
+            TournamentRound::Quarterfinal,
+            "demon_katana",
+            "dragon_slayer",
+        ),
+        SPOTLIGHT_BASE_FRAMES
+    );
+
+    let dir = unique_temp_dir("spotlight_extend")?;
+    write_tone_wav(&dir, "quarterfinal", 1_160, 0.5)?;
+    write_tone_wav(&dir, "colosseum_gladius", 1_560, 0.5)?;
+    write_tone_wav(&dir, "versus", 730, 0.5)?;
+    write_tone_wav(&dir, "executioner_axe", 1_480, 0.5)?;
+
+    let frames = resolve_spotlight_frames(
+        Some(&dir),
+        TournamentRound::Quarterfinal,
+        "colosseum_gladius",
+        "executioner_axe",
+    );
+    // Total clips = 4.93s + gaps (~0.20s) + lead-in (0.05s) + tail pad (0.40s) ≈ 5.58s ≈ 335 frames.
+    assert!(
+        frames >= 320,
+        "spotlight frames must auto-extend past 3.0s to fit full 4-clip voice-bank, got {frames}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn tournament_scene_exporters_produce_concat_compatible_16x9_mp4s()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("full_scene_concat")?;
+    let vb_dir = dir.join("vb");
+    fs::create_dir_all(&vb_dir)?;
+    write_tone_wav(&vb_dir, "quarterfinal", 300, 0.5)?;
+    write_tone_wav(&vb_dir, "demon_katana", 300, 0.5)?;
+    write_tone_wav(&vb_dir, "versus", 200, 0.5)?;
+    write_tone_wav(&vb_dir, "dragon_slayer", 300, 0.5)?;
+    write_tone_wav(&vb_dir, "champion", 350, 0.6)?;
+
+    let bracket = sample_bo3_bracket();
+    let qf1 = bracket.matches.first().ok_or("missing QF1")?;
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))?;
+    let audio = SceneAudioOptions::default();
+
+    let intro_mp4 = dir.join("00_intro.mp4");
+    let spot_mp4 = dir.join("01_spot.mp4");
+    let champ_mp4 = dir.join("02_champ.mp4");
+    let concat_list = dir.join("concat_list.txt");
+    let final_mp4 = dir.join("final.mp4");
+
+    export_bracket_scene_to_mp4(
+        &mut renderer,
+        &BracketSceneSpec {
+            bracket: &bracket,
+            mode: BracketSceneMode::Intro,
+        },
+        &audio,
+        &intro_mp4,
+    )?;
+    export_spotlight_scene_to_mp4(
+        &mut renderer,
+        &SpotlightSceneSpec {
+            title: &bracket.title,
+            record: qf1,
+            ultimates: true,
+            grand_final_format: GrandFinalFormat::Bo3,
+            prior_series_score: None,
+        },
+        Some(&vb_dir),
+        &audio,
+        &spot_mp4,
+    )?;
+    export_champion_scene_to_mp4(
+        &mut renderer,
+        &ChampionSceneSpec { bracket: &bracket },
+        Some(&vb_dir),
+        &audio,
+        &champ_mp4,
+    )?;
+
+    fs::write(
+        &concat_list,
+        "file '00_intro.mp4'\nfile '01_spot.mp4'\nfile '02_champ.mp4'\n",
+    )?;
+    concat_segments_to_mp4(&concat_list, &final_mp4)?;
+
+    let video = ffprobe_stream_entries(&final_mp4, "v:0")?;
+    let audio_s = ffprobe_stream_entries(&final_mp4, "a:0")?;
+    assert_eq!(video.get("width").map(String::as_str), Some("1920"));
+    assert_eq!(video.get("height").map(String::as_str), Some("1080"));
+    assert_eq!(video.get("r_frame_rate").map(String::as_str), Some("60/1"));
+    assert_eq!(
+        audio_s.get("codec_name").map(String::as_str),
+        Some("aac")
+    );
+    assert_eq!(
+        audio_s.get("sample_rate").map(String::as_str),
+        Some("48000")
+    );
+    assert_eq!(audio_s.get("channels").map(String::as_str), Some("2"));
+
+    let total_dur = probe_media_duration_secs(&final_mp4)?;
+    // Intro (4.0s) + Spotlight (3.0s) + Champion (5.0s) = 12.0s
+    assert!(
+        (total_dur - 12.0).abs() < 0.35,
+        "expected ~12.0s concatenated duration, got {total_dur}"
     );
 
     let _ = fs::remove_dir_all(&dir);
