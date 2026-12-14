@@ -45,8 +45,10 @@ pub use tournament_scenes::{
     SpotlightSceneSpec, TOURNAMENT_CHAMPION_BGM_START_SECS, TOURNAMENT_INTRO_BGM_START_SECS,
     TOURNAMENT_MATCH_BGM_START_SECS, TOURNAMENT_SPOTLIGHT_BGM_START_SECS,
     TOURNAMENT_TRANSITION_BGM_START_SECS, build_bracket_scene_mesh, build_champion_scene_mesh,
-    build_spotlight_scene_mesh, export_bracket_scene_to_mp4, export_champion_scene_to_mp4,
-    export_spotlight_scene_to_mp4, resolve_spotlight_frames,
+    build_spotlight_scene_mesh, export_bracket_scene_to_mp4,
+    export_bracket_scene_to_mp4_with_frames, export_champion_scene_to_mp4,
+    export_champion_scene_to_mp4_with_frames, export_spotlight_scene_to_mp4,
+    export_spotlight_scene_to_mp4_with_frames, resolve_spotlight_frames,
 };
 
 /// Supported output video aspect ratios (60 FPS MP4).

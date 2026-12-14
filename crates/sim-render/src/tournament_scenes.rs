@@ -134,6 +134,20 @@ pub fn export_bracket_scene_to_mp4(
         BracketSceneMode::Intro => BRACKET_INTRO_FRAMES,
         BracketSceneMode::Transition { .. } => BRACKET_TRANSITION_FRAMES,
     };
+    export_bracket_scene_to_mp4_with_frames(renderer, spec, total_frames, audio, out_path)
+}
+
+/// Same as [`export_bracket_scene_to_mp4`] with an explicit frame count override (for fast tests).
+///
+/// # Errors
+/// Returns [`RenderError`] if `total_frames == 0`, GPU rendering, audio encoding, or FFmpeg fails.
+pub fn export_bracket_scene_to_mp4_with_frames(
+    renderer: &mut OffscreenRenderer,
+    spec: &BracketSceneSpec<'_>,
+    total_frames: u64,
+    audio: &SceneAudioOptions,
+    out_path: &Path,
+) -> Result<SceneExportSummary, RenderError> {
     export_custom_scene_to_mp4(
         renderer,
         total_frames,
@@ -163,6 +177,28 @@ pub fn export_spotlight_scene_to_mp4(
         &spec.record.left_id,
         &spec.record.right_id,
     );
+    export_spotlight_scene_to_mp4_with_frames(
+        renderer,
+        spec,
+        total_frames,
+        voice_bank_dir,
+        audio,
+        out_path,
+    )
+}
+
+/// Same as [`export_spotlight_scene_to_mp4`] with an explicit frame count override (for fast tests).
+///
+/// # Errors
+/// Returns [`RenderError`] if `total_frames == 0`, GPU rendering, audio encoding, or FFmpeg fails.
+pub fn export_spotlight_scene_to_mp4_with_frames(
+    renderer: &mut OffscreenRenderer,
+    spec: &SpotlightSceneSpec<'_>,
+    total_frames: u64,
+    voice_bank_dir: Option<&Path>,
+    audio: &SceneAudioOptions,
+    out_path: &Path,
+) -> Result<SceneExportSummary, RenderError> {
     let announcer_track = voice_bank_dir.map(|dir| {
         AnnouncerTrack::assemble_spotlight(
             dir,
@@ -195,12 +231,34 @@ pub fn export_champion_scene_to_mp4(
     audio: &SceneAudioOptions,
     out_path: &Path,
 ) -> Result<SceneExportSummary, RenderError> {
+    export_champion_scene_to_mp4_with_frames(
+        renderer,
+        spec,
+        CHAMPION_PODIUM_FRAMES,
+        voice_bank_dir,
+        audio,
+        out_path,
+    )
+}
+
+/// Same as [`export_champion_scene_to_mp4`] with an explicit frame count override (for fast tests).
+///
+/// # Errors
+/// Returns [`RenderError`] if `total_frames == 0`, GPU rendering, audio encoding, or FFmpeg fails.
+pub fn export_champion_scene_to_mp4_with_frames(
+    renderer: &mut OffscreenRenderer,
+    spec: &ChampionSceneSpec<'_>,
+    total_frames: u64,
+    voice_bank_dir: Option<&Path>,
+    audio: &SceneAudioOptions,
+    out_path: &Path,
+) -> Result<SceneExportSummary, RenderError> {
     let announcer_track = voice_bank_dir.map(|dir| {
-        AnnouncerTrack::assemble_champion(dir, CHAMPION_PODIUM_FRAMES, &spec.bracket.champion_id)
+        AnnouncerTrack::assemble_champion(dir, total_frames, &spec.bracket.champion_id)
     });
     export_custom_scene_to_mp4(
         renderer,
-        CHAMPION_PODIUM_FRAMES,
+        total_frames,
         out_path,
         announcer_track.as_ref(),
         audio,

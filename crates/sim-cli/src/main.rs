@@ -1,4 +1,6 @@
-//! Phase 1 CLI entry point for schema export, match validation, and headless Seed Hunter.
+//! Phase 1 CLI entry point for schema export, match validation, Seed Hunter, render, and tournament mode.
+
+mod tournament;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -156,6 +158,42 @@ enum Commands {
         #[arg(long = "seed", default_value_t = 48_209)]
         seed: u64,
     },
+    /// Run a full 16:9 8-weapon single-elimination tournament (BO3/BO1 Grand Final) into one output folder.
+    Tournament {
+        /// Path to the JSON `TournamentConfig` file.
+        #[arg(long = "config")]
+        config: PathBuf,
+        /// Output directory where all segments, `concat_list.txt`, `chapters.txt`, `results.json`, and `tournament_final.mp4` are written.
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+        /// Optional voice-bank directory (`48 kHz` stereo `.wav` announcer clips).
+        #[arg(long = "voice-bank")]
+        voice_bank: Option<PathBuf>,
+        /// Optional background music file (`.mp3`, `.wav`, `.flac`, `.ogg`) mixed via FFmpeg.
+        #[arg(long = "bgm")]
+        bgm: Option<PathBuf>,
+        /// BGM gain in dB (default `-17.0`).
+        #[arg(long = "bgm-db", default_value_t = DEFAULT_BGM_DB, allow_hyphen_values = true)]
+        bgm_db: f32,
+        /// Procedural SFX gain in dB for match segments (default `-1.5`).
+        #[arg(long = "sfx-db", default_value_t = DEFAULT_SFX_DB, allow_hyphen_values = true)]
+        sfx_db: f32,
+        /// Announcer voice-bank gain in dB (default `0.0`).
+        #[arg(long = "announcer-db", default_value_t = DEFAULT_ANNOUNCER_DB, allow_hyphen_values = true)]
+        announcer_db: f32,
+        /// Disable `-14 LUFS` loudness normalization on match segments.
+        #[arg(long = "no-loudnorm", default_value_t = false)]
+        no_loudnorm: bool,
+        /// Skip valid existing `.mp4` segments (> 0 bytes & ffprobe-verified) after validating `results.json`.
+        #[arg(long = "resume", default_value_t = false)]
+        resume: bool,
+        /// Optional hard cap on simulation ticks per match (useful for fast smoke tests).
+        #[arg(long = "max-ticks")]
+        max_ticks: Option<u64>,
+        /// Optional fixed frame count override for non-match scenes (fast debug test harness).
+        #[arg(long = "scene-frames", hide = true)]
+        scene_frames: Option<u64>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -233,6 +271,31 @@ fn main() -> Result<()> {
             ultimates,
         }),
         Commands::SfxPreview { out, seed } => run_sfx_preview(&out, seed),
+        Commands::Tournament {
+            config,
+            out_dir,
+            voice_bank,
+            bgm,
+            bgm_db,
+            sfx_db,
+            announcer_db,
+            no_loudnorm,
+            resume,
+            max_ticks,
+            scene_frames,
+        } => tournament::run_tournament_cli(&tournament::TournamentCliArgs {
+            config,
+            out_dir,
+            voice_bank,
+            bgm,
+            bgm_db,
+            sfx_db,
+            announcer_db,
+            loudnorm: !no_loudnorm,
+            resume,
+            max_ticks,
+            scene_frames,
+        }),
     }
 }
 
