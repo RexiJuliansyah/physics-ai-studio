@@ -20,13 +20,46 @@ use sim_render::{
     AspectRatio, BracketSceneMode, BracketSceneSpec, ChampionSceneSpec, DEFAULT_POST_KO_TICKS,
     ExportOptions, MatchIntroAnnouncer, OffscreenRenderer, RenderConfig, SceneAudioOptions,
     SpotlightSceneSpec, TOURNAMENT_CHAMPION_BGM_START_SECS, TOURNAMENT_INTRO_BGM_START_SECS,
-    TOURNAMENT_MATCH_BGM_START_SECS, TOURNAMENT_SPOTLIGHT_BGM_START_SECS,
-    TOURNAMENT_TRANSITION_BGM_START_SECS, concat_segments_to_mp4, export_bracket_scene_to_mp4,
-    export_bracket_scene_to_mp4_with_frames, export_champion_scene_to_mp4,
-    export_champion_scene_to_mp4_with_frames, export_match_to_mp4_with_renderer,
-    export_spotlight_scene_to_mp4, export_spotlight_scene_to_mp4_with_frames,
-    probe_media_av_duration_secs, probe_media_duration_secs,
+    TOURNAMENT_MATCH_BGM_START_SECS, TOURNAMENT_SPOTLIGHT_BGM_START_SECS, concat_segments_to_mp4,
+    export_bracket_scene_to_mp4, export_bracket_scene_to_mp4_with_frames,
+    export_champion_scene_to_mp4, export_champion_scene_to_mp4_with_frames,
+    export_match_to_mp4_with_renderer, export_spotlight_scene_to_mp4,
+    export_spotlight_scene_to_mp4_with_frames, probe_media_av_duration_secs,
+    probe_media_duration_secs,
 };
+
+/// Atmospheric BGM start offsets (in seconds) rotated deterministically across
+/// `BracketScene::Transition` segments so transitions keep a consistent Colosseum mood without
+/// repeating the `0.0 s` opening horn sting 8–9 times per tournament.
+pub const TRANSITION_BGM_START_ROTATION_SECS: [f32; 4] = [4.0, 8.0, 12.0, 16.0];
+
+/// Resolves the deterministic BGM start offset (in seconds) for a tournament segment kind,
+/// wrapping safely against `bgm_duration_secs` when a shorter BGM file is provided.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn bgm_start_secs_for_segment(kind: SegmentKind, bgm_duration_secs: Option<f64>) -> f32 {
+    let raw = match kind {
+        SegmentKind::IntroBracket => TOURNAMENT_INTRO_BGM_START_SECS,
+        SegmentKind::Spotlight { .. } => TOURNAMENT_SPOTLIGHT_BGM_START_SECS,
+        SegmentKind::Match { .. } => TOURNAMENT_MATCH_BGM_START_SECS,
+        SegmentKind::Transition { match_index } => {
+            let slot = match_index % TRANSITION_BGM_START_ROTATION_SECS.len();
+            TRANSITION_BGM_START_ROTATION_SECS
+                .get(slot)
+                .copied()
+                .unwrap_or(4.0)
+        }
+        SegmentKind::ChampionPodium => TOURNAMENT_CHAMPION_BGM_START_SECS,
+    };
+    if let Some(dur) = bgm_duration_secs
+        && dur.is_finite()
+        && dur > 0.0
+        && f64::from(raw) >= dur
+    {
+        return (f64::from(raw) % dur) as f32;
+    }
+    raw
+}
 
 /// Parsed CLI options for `sim-cli tournament`.
 #[derive(Debug, Clone)]
@@ -430,6 +463,10 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     write_file_atomic(&results_path, results_json.as_bytes())?;
 
     // Phase 2: Render all ordered 16:9 segments reusing a single WGPU OffscreenRenderer.
+    let bgm_duration_secs = args
+        .bgm
+        .as_deref()
+        .and_then(|bgm| probe_media_duration_secs(bgm).ok());
     let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))
         .context("failed to initialize 16:9 offscreen WGPU renderer")?;
 
@@ -451,8 +488,14 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
         let tmp_path = args.out_dir.join(format!(".tmp_{}", seg.filename));
         let _ = fs::remove_file(&tmp_path);
 
-        let render_result =
-            render_single_segment(&mut renderer, &bracket, seg.kind, args, &tmp_path);
+        let render_result = render_single_segment(
+            &mut renderer,
+            &bracket,
+            seg.kind,
+            bgm_duration_secs,
+            args,
+            &tmp_path,
+        );
         if let Err(err) = render_result {
             let _ = fs::remove_file(&tmp_path);
             return Err(err)
@@ -509,10 +552,12 @@ fn render_single_segment(
     renderer: &mut OffscreenRenderer,
     bracket: &TournamentBracket,
     kind: SegmentKind,
+    bgm_duration_secs: Option<f64>,
     args: &TournamentCliArgs,
     tmp_path: &Path,
 ) -> Result<()> {
-    let make_scene_audio = |bgm_start_secs: f32| SceneAudioOptions {
+    let bgm_start_secs = bgm_start_secs_for_segment(kind, bgm_duration_secs);
+    let make_scene_audio = || SceneAudioOptions {
         bgm_path: args.bgm.clone(),
         bgm_start_secs,
         bgm_db: args.bgm_db,
@@ -525,7 +570,7 @@ fn render_single_segment(
                 bracket,
                 mode: BracketSceneMode::Intro,
             };
-            let audio = make_scene_audio(TOURNAMENT_INTRO_BGM_START_SECS);
+            let audio = make_scene_audio();
             if let Some(frames) = args.scene_frames {
                 export_bracket_scene_to_mp4_with_frames(renderer, &spec, frames, &audio, tmp_path)?;
             } else {
@@ -545,7 +590,7 @@ fn render_single_segment(
                 grand_final_format: bracket.grand_final_format,
                 prior_series_score,
             };
-            let audio = make_scene_audio(TOURNAMENT_SPOTLIGHT_BGM_START_SECS);
+            let audio = make_scene_audio();
             if let Some(frames) = args.scene_frames {
                 export_spotlight_scene_to_mp4_with_frames(
                     renderer,
@@ -589,7 +634,7 @@ fn render_single_segment(
                 voice_bank_dir: args.voice_bank.clone(),
                 bgm_path: args.bgm.clone(),
                 bgm_volume: None,
-                bgm_start_secs: TOURNAMENT_MATCH_BGM_START_SECS,
+                bgm_start_secs,
                 bgm_db: args.bgm_db,
                 sfx_db: args.sfx_db,
                 announcer_db: args.announcer_db,
@@ -607,7 +652,7 @@ fn render_single_segment(
                     completed_match_index: match_index,
                 },
             };
-            let audio = make_scene_audio(TOURNAMENT_TRANSITION_BGM_START_SECS);
+            let audio = make_scene_audio();
             if let Some(frames) = args.scene_frames {
                 export_bracket_scene_to_mp4_with_frames(renderer, &spec, frames, &audio, tmp_path)?;
             } else {
@@ -616,7 +661,7 @@ fn render_single_segment(
         }
         SegmentKind::ChampionPodium => {
             let spec = ChampionSceneSpec { bracket };
-            let audio = make_scene_audio(TOURNAMENT_CHAMPION_BGM_START_SECS);
+            let audio = make_scene_audio();
             if let Some(frames) = args.scene_frames {
                 export_champion_scene_to_mp4_with_frames(
                     renderer,
@@ -997,6 +1042,56 @@ mod tests {
         assert!(
             short_lines.len() >= 2 && short_lines.len() < 9,
             "sub-10s segments should coalesce chapters to respect YouTube 10s rule: {short_chapters}"
+        );
+    }
+
+    #[test]
+    fn bgm_start_offset_varies_deterministically_for_transitions_and_wraps_short_bgm() {
+        let colosseum_dur = Some(178.89_f64);
+        assert!(
+            (bgm_start_secs_for_segment(SegmentKind::IntroBracket, colosseum_dur) - 0.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (bgm_start_secs_for_segment(SegmentKind::Spotlight { match_index: 0 }, colosseum_dur)
+                - 22.0)
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (bgm_start_secs_for_segment(SegmentKind::Match { match_index: 0 }, colosseum_dur)
+                - 27.5)
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (bgm_start_secs_for_segment(SegmentKind::ChampionPodium, colosseum_dur) - 0.0).abs()
+                < f32::EPSILON
+        );
+
+        let expected_transitions = [4.0_f32, 8.0, 12.0, 16.0, 4.0, 8.0, 12.0, 16.0, 4.0];
+        for (match_index, &want) in expected_transitions.iter().enumerate() {
+            let got =
+                bgm_start_secs_for_segment(SegmentKind::Transition { match_index }, colosseum_dur);
+            assert!(
+                (got - want).abs() < f32::EPSILON,
+                "transition match_index={match_index}: expected {want}, got {got}"
+            );
+            assert!(
+                got > 0.0,
+                "transition segment must never repeat the 0.0s opening horn"
+            );
+        }
+
+        // Short BGM track (10.0s) wraps offsets >= 10.0s safely below track duration.
+        let wrapped_match =
+            bgm_start_secs_for_segment(SegmentKind::Match { match_index: 0 }, Some(10.0));
+        assert!((wrapped_match - 7.5).abs() < 1e-4, "got {wrapped_match}");
+        let wrapped_transition =
+            bgm_start_secs_for_segment(SegmentKind::Transition { match_index: 2 }, Some(10.0));
+        assert!(
+            (wrapped_transition - 2.0).abs() < 1e-4,
+            "got {wrapped_transition}"
         );
     }
 }

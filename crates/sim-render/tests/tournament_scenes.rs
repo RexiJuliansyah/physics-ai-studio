@@ -682,3 +682,169 @@ fn tournament_scene_exporters_produce_concat_compatible_16x9_mp4s()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+fn pixel_rgb_at(rgba: &[u8], width: usize, x: usize, y: usize) -> Result<[u8; 3], String> {
+    let idx = y
+        .checked_mul(width)
+        .and_then(|row| row.checked_add(x))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| format!("pixel index overflow for ({x}, {y})"))?;
+    let slice = rgba
+        .get(idx..idx + 3)
+        .ok_or_else(|| format!("pixel out of bounds at ({x}, {y})"))?;
+    <[u8; 3]>::try_from(slice).map_err(|err| format!("pixel slice error at ({x}, {y}): {err}"))
+}
+
+fn is_gold_spark(rgb: [u8; 3]) -> bool {
+    rgb[0] >= 200 && rgb[1] >= 165 && rgb[0] > rgb[2].saturating_add(50)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bo3_scoreboard_pips_light_up_accurately_and_clear_score_text_for_all_states()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct Bo3PipCase {
+        expected: (u8, u8),
+        completed_idx: usize,
+        override_score: Option<(u8, u8)>,
+    }
+
+    let base = sample_bo3_bracket();
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))?;
+
+    // Check all 8 BO3 score states:
+    // (0,0) before GF, (1,0), (0,1), (1,1), (2,0), (0,2), (2,1), (1,2).
+    let cases = [
+        Bo3PipCase {
+            expected: (0, 0),
+            completed_idx: 0,
+            override_score: None,
+        },
+        Bo3PipCase {
+            expected: (1, 0),
+            completed_idx: 6,
+            override_score: Some((1, 0)),
+        },
+        Bo3PipCase {
+            expected: (0, 1),
+            completed_idx: 6,
+            override_score: Some((0, 1)),
+        },
+        Bo3PipCase {
+            expected: (1, 1),
+            completed_idx: 7,
+            override_score: Some((1, 1)),
+        },
+        Bo3PipCase {
+            expected: (2, 0),
+            completed_idx: 7,
+            override_score: Some((2, 0)),
+        },
+        Bo3PipCase {
+            expected: (0, 2),
+            completed_idx: 7,
+            override_score: Some((0, 2)),
+        },
+        Bo3PipCase {
+            expected: (2, 1),
+            completed_idx: 8,
+            override_score: Some((2, 1)),
+        },
+        Bo3PipCase {
+            expected: (1, 2),
+            completed_idx: 8,
+            override_score: Some((1, 2)),
+        },
+    ];
+
+    for Bo3PipCase {
+        expected: (lw, rw),
+        completed_idx,
+        override_score,
+    } in cases
+    {
+        let mut bracket = base.clone();
+        if let Some(score) = override_score {
+            let slot = bracket
+                .matches
+                .get_mut(completed_idx)
+                .ok_or("missing GF match slot in sample bracket")?;
+            slot.series_score = Some(score);
+            if lw >= 2 {
+                slot.winner_id.clone_from(&slot.left_id);
+                bracket.champion_id.clone_from(&slot.left_id);
+                bracket.runner_up_id.clone_from(&slot.right_id);
+                bracket.grand_final_score = Some((lw, rw));
+            } else if rw >= 2 {
+                slot.winner_id.clone_from(&slot.right_id);
+                bracket.champion_id.clone_from(&slot.right_id);
+                bracket.runner_up_id.clone_from(&slot.left_id);
+                bracket.grand_final_score = Some((lw, rw));
+            }
+            // Trim any subsequent matches if the series ended in 2 games (2-0 or 0-2).
+            if lw >= 2 || rw >= 2 {
+                bracket.matches.truncate(completed_idx + 1);
+            }
+        }
+
+        let spec = BracketSceneSpec {
+            bracket: &bracket,
+            mode: BracketSceneMode::Transition {
+                completed_match_index: completed_idx,
+            },
+        };
+        let frame = renderer
+            .render_custom_frame(|mesh, cam| {
+                build_bracket_scene_mesh(
+                    mesh,
+                    cam,
+                    &spec,
+                    BRACKET_TRANSITION_FRAMES - 1,
+                    BRACKET_TRANSITION_FRAMES,
+                );
+            })?
+            .to_vec();
+
+        // Left finalist pips (top slot): x=830 (pip 0), x=854 (pip 1), y=495.
+        let left_pips = [
+            pixel_rgb_at(&frame, 1920, 830, 495)?,
+            pixel_rgb_at(&frame, 1920, 854, 495)?,
+        ];
+        // Right finalist pips (bottom slot): x=1090 (pip 0), x=1066 (pip 1), y=495.
+        let right_pips = [
+            pixel_rgb_at(&frame, 1920, 1090, 495)?,
+            pixel_rgb_at(&frame, 1920, 1066, 495)?,
+        ];
+
+        for (pip_idx, rgb) in left_pips.into_iter().enumerate() {
+            let expected_lit = pip_idx < usize::from(lw);
+            assert_eq!(
+                is_gold_spark(rgb),
+                expected_lit,
+                "score {lw}-{rw}: left pip {pip_idx} expected lit={expected_lit}, got rgb={rgb:?}"
+            );
+        }
+        for (pip_idx, rgb) in right_pips.into_iter().enumerate() {
+            let expected_lit = pip_idx < usize::from(rw);
+            assert_eq!(
+                is_gold_spark(rgb),
+                expected_lit,
+                "score {lw}-{rw}: right pip {pip_idx} expected lit={expected_lit}, got rgb={rgb:?}"
+            );
+        }
+
+        // Verify clean gap columns between pips and centered "{lw} - {rw}" score text
+        // (no text glyph pixels encroaching into x=884 or x=1036 across y=482..=508).
+        for gap_x in [884_usize, 1036_usize] {
+            for y in 482_usize..=508_usize {
+                let rgb = pixel_rgb_at(&frame, 1920, gap_x, y)?;
+                assert!(
+                    !is_gold_spark(rgb),
+                    "score {lw}-{rw}: unexpected bright glyph pixel at ({gap_x}, {y}) rgb={rgb:?} — score text overlapping pips"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
