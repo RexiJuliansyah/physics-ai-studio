@@ -500,6 +500,50 @@ pub fn concat_segments_to_mp4(concat_list: &Path, out_path: &Path) -> Result<(),
     Ok(())
 }
 
+/// Verifies via `ffprobe` that `path` contains both a valid video and a valid audio stream
+/// and returns its container duration in seconds (used by `--resume` to reject truncated or
+/// stream-incomplete MP4 files).
+///
+/// # Errors
+/// Returns [`RenderError`] if `ffprobe` fails, either stream is missing, or duration is invalid.
+pub fn probe_media_av_duration_secs(path: &Path) -> Result<f64, RenderError> {
+    let duration = probe_media_duration_secs(path)?;
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                RenderError::FfmpegNotFound
+            } else {
+                RenderError::FfmpegPipe(format!("failed to spawn ffprobe: {err}"))
+            }
+        })?;
+    if !output.status.success() {
+        return Err(RenderError::FfmpegFailed {
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let has_video = stdout.lines().any(|l| l.trim() == "video");
+    let has_audio = stdout.lines().any(|l| l.trim() == "audio");
+    if !has_video || !has_audio {
+        return Err(RenderError::FfmpegPipe(format!(
+            "incomplete A/V streams in `{}` (video={has_video}, audio={has_audio})",
+            path.display()
+        )));
+    }
+    Ok(duration)
+}
+
 /// Probes the container duration of an MP4/media file in seconds via `ffprobe`.
 ///
 /// # Errors
@@ -909,7 +953,8 @@ fn build_scene_ffmpeg_command(
     });
 
     let duration_secs = (total_frames as f64) / f64::from(fps.max(1));
-    let filter = build_scene_audio_filter(wav_idx, has_real_announcer, bgm_idx, duration_secs, audio);
+    let filter =
+        build_scene_audio_filter(wav_idx, has_real_announcer, bgm_idx, duration_secs, audio);
 
     cmd.arg("-filter_complex")
         .arg(filter)
@@ -977,9 +1022,7 @@ fn build_scene_audio_filter(
         }
         (_, Some(_)) => "[bgm_in]",
         (None, None) => {
-            stages.push(String::from(
-                "anullsrc=r=48000:cl=stereo[silent_src]",
-            ));
+            stages.push(String::from("anullsrc=r=48000:cl=stereo[silent_src]"));
             "[silent_src]"
         }
     };
@@ -1085,14 +1128,14 @@ fn build_automix_filter_complex(
     if options.loudnorm {
         // Normalize to mobile standard (-14 LUFS, -1.0 dBTP), resample back to 48 kHz after
         // loudnorm's internal 192 kHz processing, roll off ultrasonic energy above AAC's 192k
-        // brickwall before limiting, and clamp peaks at -1.9 dB (`level=false`) so AAC MDCT
-        // encoding never overshoots -1.0 dB.
+        // brickwall before limiting, clamp peaks at -1.9 dB (`level=false`), and lock exact
+        // PCM duration to `duration_secs` for drift-free `concat -c copy`.
         stages.push(format!(
-            "{master_in}loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50[aout]"
+            "{master_in}loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS[aout]"
         ));
     } else {
         stages.push(format!(
-            "{master_in}lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50[aout]"
+            "{master_in}lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS[aout]"
         ));
     }
 
@@ -1293,7 +1336,7 @@ mod tests {
             "[sfx_in][bgm_in]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
         ));
         assert!(sfx_bgm.contains(
-            "[mixed]lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50[aout]"
+            "[mixed]lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:10.000000,asetpts=PTS-STARTPTS[aout]"
         ));
 
         // SFX + Announcer only (no BGM -> asplit=2, ducks SFX only).

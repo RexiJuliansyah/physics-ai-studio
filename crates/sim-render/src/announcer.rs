@@ -243,11 +243,7 @@ impl AnnouncerTrack {
     /// Assembles the `ChampionScene` announcer track (`[champion_id] + 100 ms + champion`)
     /// starting at `t = 0.25 s`.
     #[must_use]
-    pub fn assemble_champion(
-        voice_bank_dir: &Path,
-        total_frames: u64,
-        champion_id: &str,
-    ) -> Self {
+    pub fn assemble_champion(voice_bank_dir: &Path, total_frames: u64, champion_id: &str) -> Self {
         let clips = [
             AnnouncerClipRef {
                 primary_id: champion_id.to_owned(),
@@ -549,16 +545,45 @@ fn resolve_clip_path(
     None
 }
 
-/// Reads only the WAV header to return the clip duration in stereo sample frames (`48 kHz`).
+/// Quietly resolves `<primary_id>.wav` (or `<fallback_id>.wav`) without emitting warnings.
+fn resolve_clip_path_quiet(
+    voice_bank_dir: &Path,
+    primary_id: &str,
+    fallback_id: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let primary_path = voice_bank_dir.join(format!("{primary_id}.wav"));
+    if primary_path.is_file() {
+        return Some(primary_path);
+    }
+    if let Some(fallback) = fallback_id
+        && fallback != primary_id
+    {
+        let fallback_path = voice_bank_dir.join(format!("{fallback}.wav"));
+        if fallback_path.is_file() {
+            return Some(fallback_path);
+        }
+    }
+    None
+}
+
+/// Reads only the WAV header to return the clip duration in stereo sample frames (`48 kHz`),
+/// enforcing the exact same sample format (`16-bit PCM` / `32-bit float`) as [`load_clip`].
 fn probe_clip_frames(
     voice_bank_dir: &Path,
     primary_id: &str,
     fallback_id: Option<&str>,
 ) -> Option<usize> {
-    let chosen_path = resolve_clip_path(voice_bank_dir, primary_id, fallback_id)?;
+    let chosen_path = resolve_clip_path_quiet(voice_bank_dir, primary_id, fallback_id)?;
     let reader = hound::WavReader::open(&chosen_path).ok()?;
     let spec = reader.spec();
-    if spec.sample_rate != AUDIO_SAMPLE_RATE || (spec.channels != 1 && spec.channels != 2) {
+    let format_ok = matches!(
+        (spec.sample_format, spec.bits_per_sample),
+        (hound::SampleFormat::Int, 16) | (hound::SampleFormat::Float, 32)
+    );
+    if !format_ok
+        || spec.sample_rate != AUDIO_SAMPLE_RATE
+        || (spec.channels != 1 && spec.channels != 2)
+    {
         return None;
     }
     usize::try_from(reader.duration()).ok()

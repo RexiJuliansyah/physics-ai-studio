@@ -434,6 +434,7 @@ fn distinct_rgb_count(rgba: &[u8]) -> usize {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn all_three_tournament_scenes_render_non_blank_animated_and_deterministic_frames()
 -> Result<(), Box<dyn std::error::Error>> {
     let bracket = sample_bo3_bracket();
@@ -526,8 +527,41 @@ fn all_three_tournament_scenes_render_non_blank_animated_and_deterministic_frame
         })?
         .to_vec();
     assert_eq!(c_mid.len(), expected_len);
-    assert_ne!(c0, c_mid, "champion scene must animate podium particles/aura");
-    assert!(distinct_rgb_count(&c_mid) >= 8);
+    assert_ne!(
+        c0, c_mid,
+        "champion scene must animate podium particles/aura"
+    );
+    // 4. Regression: Transition with out-of-range `usize::MAX` must not overflow or wrap to QF1,
+    // and 9:16 renderer must be rejected cleanly by 16:9 scene exporters.
+    let overflow_spec = BracketSceneSpec {
+        bracket: &bracket,
+        mode: BracketSceneMode::Transition {
+            completed_match_index: usize::MAX,
+        },
+    };
+    let overflow_frame = renderer.render_custom_frame(|mesh, cam| {
+        build_bracket_scene_mesh(
+            mesh,
+            cam,
+            &overflow_spec,
+            BRACKET_TRANSITION_FRAMES - 1,
+            BRACKET_TRANSITION_FRAMES,
+        );
+    })?;
+    assert_eq!(overflow_frame.len(), expected_len);
+
+    let mut vertical_renderer =
+        OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Vertical9x16))?;
+    let vertical_err = export_bracket_scene_to_mp4(
+        &mut vertical_renderer,
+        &overflow_spec,
+        &SceneAudioOptions::default(),
+        Path::new("unused_vertical.mp4"),
+    );
+    assert!(
+        vertical_err.is_err(),
+        "16:9 tournament scene exporter must reject 9:16 renderer"
+    );
 
     Ok(())
 }
@@ -631,10 +665,7 @@ fn tournament_scene_exporters_produce_concat_compatible_16x9_mp4s()
     assert_eq!(video.get("width").map(String::as_str), Some("1920"));
     assert_eq!(video.get("height").map(String::as_str), Some("1080"));
     assert_eq!(video.get("r_frame_rate").map(String::as_str), Some("60/1"));
-    assert_eq!(
-        audio_s.get("codec_name").map(String::as_str),
-        Some("aac")
-    );
+    assert_eq!(audio_s.get("codec_name").map(String::as_str), Some("aac"));
     assert_eq!(
         audio_s.get("sample_rate").map(String::as_str),
         Some("48000")

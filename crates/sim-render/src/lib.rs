@@ -34,7 +34,8 @@ pub use export::{
     DEFAULT_ANNOUNCER_DB, DEFAULT_ANNOUNCER_POST_KO_TICKS, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
     DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, ExportSummary,
     SceneAudioOptions, SceneExportSummary, concat_segments_to_mp4, export_custom_scene_to_mp4,
-    export_match_to_mp4, export_match_to_mp4_with_renderer, probe_media_duration_secs,
+    export_match_to_mp4, export_match_to_mp4_with_renderer, probe_media_av_duration_secs,
+    probe_media_duration_secs,
 };
 pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};

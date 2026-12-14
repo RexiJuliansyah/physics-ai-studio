@@ -25,7 +25,7 @@ use sim_render::{
     export_bracket_scene_to_mp4_with_frames, export_champion_scene_to_mp4,
     export_champion_scene_to_mp4_with_frames, export_match_to_mp4_with_renderer,
     export_spotlight_scene_to_mp4, export_spotlight_scene_to_mp4_with_frames,
-    probe_media_duration_secs,
+    probe_media_av_duration_secs, probe_media_duration_secs,
 };
 
 /// Parsed CLI options for `sim-cli tournament`.
@@ -135,10 +135,7 @@ pub fn plan_tournament_segments(bracket: &TournamentBracket) -> Vec<PlannedSegme
 }
 
 fn match_label_slug(label: &str) -> String {
-    label
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['-', ' '], "_")
+    label.trim().to_ascii_lowercase().replace(['-', ' '], "_")
 }
 
 /// Formats relative segment filenames into an FFmpeg concat demuxer manifest (LF endings, single-quote safe).
@@ -184,20 +181,18 @@ pub fn format_chapters_txt(
     bracket: &TournamentBracket,
     segments: &[(PlannedSegment, f64)],
 ) -> String {
+    const MIN_YOUTUBE_CHAPTER_SECS: u64 = 10;
+
     let display_names: BTreeMap<String, String> = starter_weapon_catalog()
         .into_iter()
         .map(|w| (w.id, w.display_name))
         .collect();
-    let name_of = |id: &str| {
-        display_names
-            .get(id)
-            .map_or(id, String::as_str)
-            .to_owned()
-    };
+    let name_of = |id: &str| display_names.get(id).map_or(id, String::as_str).to_owned();
 
     let last_match_index = bracket.matches.len().saturating_sub(1);
     let mut out = String::new();
     let mut elapsed = 0.0_f64;
+    let mut last_chapter_secs = 0_u64;
 
     for (seg, dur) in segments {
         match seg.kind {
@@ -215,7 +210,16 @@ pub fn format_chapters_txt(
                 let _ = writeln!(&mut out, "0:00 {title}");
             }
             SegmentKind::Spotlight { match_index } if match_index > 0 => {
-                if let Some(record) = bracket.matches.get(match_index) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let current_secs = if elapsed.is_finite() && elapsed > 0.0 {
+                    elapsed.floor() as u64
+                } else {
+                    0
+                };
+                if current_secs >= last_chapter_secs.saturating_add(MIN_YOUTUBE_CHAPTER_SECS)
+                    && let Some(record) = bracket.matches.get(match_index)
+                {
+                    last_chapter_secs = current_secs;
                     let ts = format_youtube_timestamp(elapsed);
                     let is_last = match_index == last_match_index;
                     let label = match record.round {
@@ -326,6 +330,41 @@ pub fn verify_resume_compatibility(
     Ok(())
 }
 
+fn validate_cli_args(args: &TournamentCliArgs) -> Result<()> {
+    if args.scene_frames == Some(0) {
+        bail!("--scene-frames must be at least 1");
+    }
+    if args.max_ticks == Some(0) {
+        bail!("--max-ticks must be at least 1");
+    }
+    for (flag, val) in [
+        ("--bgm-db", args.bgm_db),
+        ("--sfx-db", args.sfx_db),
+        ("--announcer-db", args.announcer_db),
+    ] {
+        if !val.is_finite() {
+            bail!("{flag} must be finite, got {val}");
+        }
+    }
+    if let Some(bgm) = &args.bgm
+        && !bgm.is_file()
+    {
+        bail!(
+            "--bgm file `{}` does not exist or is not a file",
+            bgm.display()
+        );
+    }
+    if let Some(vb) = &args.voice_bank
+        && !vb.is_dir()
+    {
+        bail!(
+            "--voice-bank directory `{}` does not exist or is not a directory",
+            vb.display()
+        );
+    }
+    Ok(())
+}
+
 /// Runs the full `sim-cli tournament` pipeline end-to-end.
 ///
 /// # Errors
@@ -334,6 +373,7 @@ pub fn verify_resume_compatibility(
 #[allow(clippy::too_many_lines)]
 pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     let started = Instant::now();
+    validate_cli_args(args)?;
     let raw = fs::read_to_string(&args.config).with_context(|| {
         format!(
             "failed to read tournament config `{}`",
@@ -346,12 +386,9 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
             args.config.display()
         )
     })?;
-    config.validate().with_context(|| {
-        format!(
-            "invalid tournament config `{}`",
-            args.config.display()
-        )
-    })?;
+    config
+        .validate()
+        .with_context(|| format!("invalid tournament config `{}`", args.config.display()))?;
 
     fs::create_dir_all(&args.out_dir).with_context(|| {
         format!(
@@ -375,8 +412,16 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     );
 
     let results_path = args.out_dir.join("results.json");
+    let plan = plan_tournament_segments(&bracket);
     if args.resume {
-        verify_resume_compatibility(&results_path, &bracket)?;
+        if results_path.is_file() {
+            verify_resume_compatibility(&results_path, &bracket)?;
+        } else if plan.iter().any(|s| args.out_dir.join(&s.filename).exists()) {
+            bail!(
+                "cannot --resume in `{}`: existing segment MP4s found without `results.json`; use a fresh --out-dir or re-run without --resume",
+                args.out_dir.display()
+            );
+        }
     }
 
     // Write `results.json` atomically before segment rendering so interrupted runs can resume safely.
@@ -385,7 +430,6 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     write_file_atomic(&results_path, results_json.as_bytes())?;
 
     // Phase 2: Render all ordered 16:9 segments reusing a single WGPU OffscreenRenderer.
-    let plan = plan_tournament_segments(&bracket);
     let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))
         .context("failed to initialize 16:9 offscreen WGPU renderer")?;
 
@@ -395,10 +439,9 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
 
     for seg in plan {
         let final_path = args.out_dir.join(&seg.filename);
-        if args.resume && is_valid_existing_mp4(&final_path) {
-            let dur = probe_media_duration_secs(&final_path).with_context(|| {
-                format!("failed probing resumed segment `{}`", final_path.display())
-            })?;
+        if args.resume
+            && let Some(dur) = probe_resumable_mp4(&final_path)?
+        {
             println!("SKIP (resume) {} ({dur:.2}s)", seg.filename);
             skipped_count += 1;
             probed_segments.push((seg, dur));
@@ -408,13 +451,8 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
         let tmp_path = args.out_dir.join(format!(".tmp_{}", seg.filename));
         let _ = fs::remove_file(&tmp_path);
 
-        let render_result = render_single_segment(
-            &mut renderer,
-            &bracket,
-            seg.kind,
-            args,
-            &tmp_path,
-        );
+        let render_result =
+            render_single_segment(&mut renderer, &bracket, seg.kind, args, &tmp_path);
         if let Err(err) = render_result {
             let _ = fs::remove_file(&tmp_path);
             return Err(err)
@@ -466,6 +504,7 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_single_segment(
     renderer: &mut OffscreenRenderer,
     bracket: &TournamentBracket,
@@ -646,34 +685,67 @@ fn build_match_banner_text(
     format!("{}  |  {round_part}", bracket.title.to_ascii_uppercase())
 }
 
-fn is_valid_existing_mp4(path: &Path) -> bool {
+fn probe_resumable_mp4(path: &Path) -> Result<Option<f64>> {
     let Ok(meta) = fs::metadata(path) else {
-        return false;
+        return Ok(None);
     };
     if !meta.is_file() || meta.len() == 0 {
-        return false;
+        return Ok(None);
     }
-    probe_media_duration_secs(path).is_ok()
+    match probe_media_av_duration_secs(path) {
+        Ok(dur) => Ok(Some(dur)),
+        Err(sim_render::RenderError::FfmpegNotFound) => {
+            Err(sim_render::RenderError::FfmpegNotFound.into())
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = dest.with_extension("tmp");
+    let file_name = dest
+        .file_name()
+        .map_or_else(|| "tmp".to_owned(), |n| n.to_string_lossy().into_owned());
+    let tmp = dest.with_file_name(format!(".tmp_{file_name}"));
     fs::write(&tmp, bytes)
         .with_context(|| format!("failed writing temporary file `{}`", tmp.display()))?;
     replace_file_atomic(&tmp, dest)
 }
 
 fn replace_file_atomic(tmp: &Path, dest: &Path) -> Result<()> {
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
+    if !dest.exists() {
+        return fs::rename(tmp, dest).with_context(|| {
+            format!(
+                "failed moving `{}` into `{}`",
+                tmp.display(),
+                dest.display()
+            )
+        });
     }
-    fs::rename(tmp, dest).with_context(|| {
+    let file_name = dest
+        .file_name()
+        .map_or_else(|| "bak".to_owned(), |n| n.to_string_lossy().into_owned());
+    let backup = dest.with_file_name(format!(".bak_{file_name}"));
+    let _ = fs::remove_file(&backup);
+    fs::rename(dest, &backup).with_context(|| {
         format!(
-            "failed moving `{}` into `{}`",
-            tmp.display(),
+            "failed staging backup `{}` before replacing `{}`",
+            backup.display(),
             dest.display()
         )
-    })
+    })?;
+    if let Err(err) = fs::rename(tmp, dest) {
+        // Restore previous valid file if the swap fails so we never leave the destination missing.
+        let _ = fs::rename(&backup, dest);
+        return Err(err).with_context(|| {
+            format!(
+                "failed moving `{}` into `{}` (previous file restored)",
+                tmp.display(),
+                dest.display()
+            )
+        });
+    }
+    let _ = fs::remove_file(&backup);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -839,8 +911,14 @@ mod tests {
     fn segment_planning_counts_and_names_match_bo1_and_bo3_variants() {
         let bo1 = plan_tournament_segments(&dummy_bracket(GrandFinalFormat::Bo1, 1));
         assert_eq!(bo1.len(), 23);
-        assert_eq!(bo1.first().map(|s| s.filename.as_str()), Some("00_intro_bracket.mp4"));
-        assert_eq!(bo1.last().map(|s| s.filename.as_str()), Some("22_champion_podium.mp4"));
+        assert_eq!(
+            bo1.first().map(|s| s.filename.as_str()),
+            Some("00_intro_bracket.mp4")
+        );
+        assert_eq!(
+            bo1.last().map(|s| s.filename.as_str()),
+            Some("22_champion_podium.mp4")
+        );
 
         let bo3_sweep = plan_tournament_segments(&dummy_bracket(GrandFinalFormat::Bo3, 2));
         assert_eq!(bo3_sweep.len(), 26);
@@ -907,6 +985,18 @@ mod tests {
         assert_eq!(
             lines.last().copied(),
             Some("6:34 Grand Final - Game 3 & Champion Podium")
+        );
+
+        // Short sub-10s segments must never emit a YouTube chapter separated by < 10 seconds.
+        let short_timed: Vec<(PlannedSegment, f64)> = plan_tournament_segments(&bracket)
+            .into_iter()
+            .map(|seg| (seg, 1.0))
+            .collect();
+        let short_chapters = format_chapters_txt(&bracket, &short_timed);
+        let short_lines: Vec<&str> = short_chapters.lines().collect();
+        assert!(
+            short_lines.len() >= 2 && short_lines.len() < 9,
+            "sub-10s segments should coalesce chapters to respect YouTube 10s rule: {short_chapters}"
         );
     }
 }

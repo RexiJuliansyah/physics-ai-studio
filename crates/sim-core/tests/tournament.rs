@@ -7,8 +7,7 @@ use std::thread;
 
 use sim_core::{
     GrandFinalFormat, SeedHuntParams, SimError, TournamentConfig, TournamentRound,
-    derive_candidate_seed, run_tournament, run_tournament_with_max_ticks,
-    tournament_config_schema,
+    derive_candidate_seed, run_tournament, run_tournament_with_max_ticks, tournament_config_schema,
 };
 
 fn valid_entrants() -> Vec<String> {

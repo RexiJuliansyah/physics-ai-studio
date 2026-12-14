@@ -260,11 +260,19 @@ fn hash_str(hasher: &mut Sha256, value: &str) {
 }
 
 fn canonical_f32_bits(value: f32) -> u32 {
-    if value == 0.0 { 0.0_f32.to_bits() } else { value.to_bits() }
+    if value.is_nan() {
+        f32::NAN.to_bits()
+    } else if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
 }
 
 /// Round classification within the 8-weapon single-elimination bracket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TournamentRound {
     /// Quarterfinal round (`QF1..QF4`).
@@ -464,27 +472,27 @@ pub fn run_tournament_with_max_ticks(
         });
     }
 
-    let entrants_array: [String; TOURNAMENT_ENTRANT_COUNT] =
-        config
-            .entrants
-            .clone()
-            .try_into()
-            .map_err(|_| SimError::InvalidTournamentConfig {
-                field: "entrants",
-                reason: format!("expected exactly {TOURNAMENT_ENTRANT_COUNT} weapon entrants"),
-            })?;
+    let entrants_array: [String; TOURNAMENT_ENTRANT_COUNT] = config
+        .entrants
+        .clone()
+        .try_into()
+        .map_err(|_| SimError::InvalidTournamentConfig {
+            field: "entrants",
+            reason: format!("expected exactly {TOURNAMENT_ENTRANT_COUNT} weapon entrants"),
+        })?;
 
     let mut matches: Vec<MatchRecord> = Vec::with_capacity(9);
 
     // 1. Quarterfinals (QF1..QF4)
     let mut qf_winners: Vec<String> = Vec::with_capacity(4);
     for qf_idx in 0..4_usize {
-        let left_id = entrants_array
-            .get(qf_idx * 2)
-            .ok_or_else(|| SimError::InvalidTournamentConfig {
-                field: "entrants",
-                reason: "missing quarterfinal left entrant".to_owned(),
-            })?;
+        let left_id =
+            entrants_array
+                .get(qf_idx * 2)
+                .ok_or_else(|| SimError::InvalidTournamentConfig {
+                    field: "entrants",
+                    reason: "missing quarterfinal left entrant".to_owned(),
+                })?;
         let right_id = entrants_array.get(qf_idx * 2 + 1).ok_or_else(|| {
             SimError::InvalidTournamentConfig {
                 field: "entrants",
@@ -500,7 +508,6 @@ pub fn run_tournament_with_max_ticks(
             format!("QF{}", qf_idx + 1),
             left_id,
             right_id,
-            None,
             max_ticks_override,
         )?;
         qf_winners.push(record.winner_id.clone());
@@ -517,12 +524,13 @@ pub fn run_tournament_with_max_ticks(
                     field: "entrants",
                     reason: "missing semifinal left finalist".to_owned(),
                 })?;
-        let right_id = qf_winners.get(sf_idx * 2 + 1).ok_or_else(|| {
-            SimError::InvalidTournamentConfig {
-                field: "entrants",
-                reason: "missing semifinal right finalist".to_owned(),
-            }
-        })?;
+        let right_id =
+            qf_winners
+                .get(sf_idx * 2 + 1)
+                .ok_or_else(|| SimError::InvalidTournamentConfig {
+                    field: "entrants",
+                    reason: "missing semifinal right finalist".to_owned(),
+                })?;
         let match_index = u32::try_from(sf_idx).unwrap_or(0);
         let record = hunt_and_play_match(
             config,
@@ -532,7 +540,6 @@ pub fn run_tournament_with_max_ticks(
             format!("SF{}", sf_idx + 1),
             left_id,
             right_id,
-            None,
             max_ticks_override,
         )?;
         sf_winners.push(record.winner_id.clone());
@@ -573,7 +580,6 @@ pub fn run_tournament_with_max_ticks(
             label,
             &gf_left,
             &gf_right,
-            None,
             max_ticks_override,
         )?;
         if record.winner_id == gf_left {
@@ -625,7 +631,6 @@ fn hunt_and_play_match(
     match_label: String,
     left_id: &str,
     right_id: &str,
-    series_score: Option<(u8, u8)>,
     max_ticks_override: Option<u64>,
 ) -> Result<MatchRecord, SimError> {
     let mut match_cfg = build_duel_match(0, left_id, right_id)?;
@@ -654,9 +659,7 @@ fn hunt_and_play_match(
     let min_dur = config.seed_hunt.min_duration_secs;
     let max_dur = config.seed_hunt.max_duration_secs;
     candidates.sort_by(|(attempt_a, eval_a), (attempt_b, eval_b)| {
-        compare_candidates(
-            *attempt_a, eval_a, *attempt_b, eval_b, min_dur, max_dur,
-        )
+        compare_candidates(*attempt_a, eval_a, *attempt_b, eval_b, min_dur, max_dur)
     });
 
     let (_, best) =
@@ -686,7 +689,7 @@ fn hunt_and_play_match(
         hits: best.report.total_impacts,
         ultimates: best.report.ultimate_activations,
         winner_hp_pct,
-        series_score,
+        series_score: None,
         clutch_score: best.report.clutch_score,
         attempts_evaluated: attempts,
         final_state_hash: best.report.final_state_hash,
@@ -728,7 +731,12 @@ fn compare_candidates(
                 .report
                 .clutch_score
                 .total_cmp(&eval_a.report.clutch_score)
-                .then_with(|| eval_b.report.total_parries.cmp(&eval_a.report.total_parries)),
+                .then_with(|| {
+                    eval_b
+                        .report
+                        .total_parries
+                        .cmp(&eval_a.report.total_parries)
+                }),
             1 => {
                 let dist_a = distance_to_window(eval_a.report.duration_secs, min_dur, max_dur);
                 let dist_b = distance_to_window(eval_b.report.duration_secs, min_dur, max_dur);
@@ -740,7 +748,12 @@ fn compare_candidates(
                             .clutch_score
                             .total_cmp(&eval_a.report.clutch_score)
                     })
-                    .then_with(|| eval_b.report.total_parries.cmp(&eval_a.report.total_parries))
+                    .then_with(|| {
+                        eval_b
+                            .report
+                            .total_parries
+                            .cmp(&eval_a.report.total_parries)
+                    })
             }
             _ => eval_b
                 .report
@@ -776,11 +789,10 @@ fn compute_tournament_stats(matches: &[MatchRecord]) -> TournamentStats {
         }
     }
 
-    let (fastest_ko_secs, fastest_ko_match_label, fastest_ko_winner_id) =
-        fastest.map_or_else(
-            || (0.0, String::new(), String::new()),
-            |m| (m.duration_secs, m.match_label.clone(), m.winner_id.clone()),
-        );
+    let (fastest_ko_secs, fastest_ko_match_label, fastest_ko_winner_id) = fastest.map_or_else(
+        || (0.0, String::new(), String::new()),
+        |m| (m.duration_secs, m.match_label.clone(), m.winner_id.clone()),
+    );
 
     TournamentStats {
         total_matches: u32::try_from(matches.len()).unwrap_or(u32::MAX),

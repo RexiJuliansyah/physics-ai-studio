@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{FRAC_PI_4, TAU};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use sim_core::{
     GrandFinalFormat, MatchRecord, TournamentBracket, TournamentRound, WeaponArchetype,
@@ -137,10 +138,24 @@ pub fn export_bracket_scene_to_mp4(
     export_bracket_scene_to_mp4_with_frames(renderer, spec, total_frames, audio, out_path)
 }
 
+fn ensure_widescreen_16x9(renderer: &OffscreenRenderer) -> Result<(), RenderError> {
+    if renderer.config().aspect != crate::AspectRatio::Widescreen16x9 {
+        return Err(RenderError::InvalidConfig {
+            field: "aspect",
+            reason: format!(
+                "tournament scenes require 16:9 widescreen renderer, got {:?}",
+                renderer.config().aspect
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Same as [`export_bracket_scene_to_mp4`] with an explicit frame count override (for fast tests).
 ///
 /// # Errors
-/// Returns [`RenderError`] if `total_frames == 0`, GPU rendering, audio encoding, or FFmpeg fails.
+/// Returns [`RenderError`] if `total_frames == 0`, aspect is not `16:9`, GPU rendering, audio
+/// encoding, or FFmpeg fails.
 pub fn export_bracket_scene_to_mp4_with_frames(
     renderer: &mut OffscreenRenderer,
     spec: &BracketSceneSpec<'_>,
@@ -148,6 +163,7 @@ pub fn export_bracket_scene_to_mp4_with_frames(
     audio: &SceneAudioOptions,
     out_path: &Path,
 ) -> Result<SceneExportSummary, RenderError> {
+    ensure_widescreen_16x9(renderer)?;
     export_custom_scene_to_mp4(
         renderer,
         total_frames,
@@ -199,6 +215,7 @@ pub fn export_spotlight_scene_to_mp4_with_frames(
     audio: &SceneAudioOptions,
     out_path: &Path,
 ) -> Result<SceneExportSummary, RenderError> {
+    ensure_widescreen_16x9(renderer)?;
     let announcer_track = voice_bank_dir.map(|dir| {
         AnnouncerTrack::assemble_spotlight(
             dir,
@@ -253,9 +270,9 @@ pub fn export_champion_scene_to_mp4_with_frames(
     audio: &SceneAudioOptions,
     out_path: &Path,
 ) -> Result<SceneExportSummary, RenderError> {
-    let announcer_track = voice_bank_dir.map(|dir| {
-        AnnouncerTrack::assemble_champion(dir, total_frames, &spec.bracket.champion_id)
-    });
+    ensure_widescreen_16x9(renderer)?;
+    let announcer_track = voice_bank_dir
+        .map(|dir| AnnouncerTrack::assemble_champion(dir, total_frames, &spec.bracket.champion_id));
     export_custom_scene_to_mp4(
         renderer,
         total_frames,
@@ -272,11 +289,14 @@ pub fn export_champion_scene_to_mp4_with_frames(
 // Shared Weapon Metadata Lookup & Animation Easing
 // ============================================================================
 
-fn weapon_catalog_map() -> BTreeMap<String, WeaponConfig> {
-    starter_weapon_catalog()
-        .into_iter()
-        .map(|w| (w.id.clone(), w))
-        .collect()
+fn weapon_catalog_map() -> &'static BTreeMap<String, WeaponConfig> {
+    static CATALOG: OnceLock<BTreeMap<String, WeaponConfig>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        starter_weapon_catalog()
+            .into_iter()
+            .map(|w| (w.id.clone(), w))
+            .collect()
+    })
 }
 
 fn weapon_display_name<'a>(catalog: &'a BTreeMap<String, WeaponConfig>, id: &'a str) -> &'a str {
@@ -625,7 +645,9 @@ pub fn build_bracket_scene_mesh(
     // 0.58..1.00: next slot populated + UP NEXT shifts to upcoming match
     let flow_progress = match spec.mode {
         BracketSceneMode::Intro => 0.0,
-        BracketSceneMode::Transition { .. } => ease_out_cubic(((progress - 0.16) / 0.42).clamp(0.0, 1.0)),
+        BracketSceneMode::Transition { .. } => {
+            ease_out_cubic(((progress - 0.16) / 0.42).clamp(0.0, 1.0))
+        }
     };
     let reveal_next_slot = match spec.mode {
         BracketSceneMode::Intro => false,
@@ -651,17 +673,14 @@ pub fn build_bracket_scene_mesh(
             bracket.grand_final_format.as_str().to_ascii_uppercase()
         ),
         Some(done) => {
-            let winner_name = weapon_display_name(&catalog, &done.winner_id).to_ascii_uppercase();
+            let winner_name = weapon_display_name(catalog, &done.winner_id).to_ascii_uppercase();
             if let Some((lw, rw)) = done.series_score {
                 format!(
                     "{} COMPLETE  |  {} WINS  |  SERIES {lw} - {rw}",
                     done.match_label, winner_name
                 )
             } else {
-                format!(
-                    "{} COMPLETE  |  {} ADVANCES",
-                    done.match_label, winner_name
-                )
+                format!("{} COMPLETE  |  {} ADVANCES", done.match_label, winner_name)
             }
         }
     };
@@ -747,15 +766,10 @@ pub fn build_bracket_scene_mesh(
     // Determine which match is UP NEXT (highlighted after transition reveal or during Intro).
     let up_next_idx: Option<usize> = match spec.mode {
         BracketSceneMode::Intro => Some(0),
-        BracketSceneMode::Transition {
-            completed_match_index,
-        } => {
-            if reveal_next_slot && completed_match_index + 1 < bracket.matches.len() {
-                Some(completed_match_index + 1)
-            } else {
-                None
-            }
-        }
+        BracketSceneMode::Transition { .. } => active_transition_idx
+            .filter(|_| reveal_next_slot)
+            .and_then(|idx| idx.checked_add(1))
+            .filter(|&next| next < bracket.matches.len()),
     };
 
     // Draw base neutral connectors first, then active/completed golden connectors on top.
@@ -796,7 +810,7 @@ pub fn build_bracket_scene_mesh(
             cam,
             *rect,
             weapon_id,
-            &catalog,
+            catalog,
             status,
             pulse,
             reveal_alpha,
@@ -818,7 +832,7 @@ pub fn build_bracket_scene_mesh(
             (Some(_), _) if up_next_idx == Some(sf_match_idx) => SlotStatus::UpNext,
             _ => SlotStatus::Pending,
         };
-        draw_bracket_slot_card(mesh, cam, *rect, weapon_id, &catalog, status, pulse, 1.0);
+        draw_bracket_slot_card(mesh, cam, *rect, weapon_id, catalog, status, pulse, 1.0);
     }
 
     // Draw center Grand Final card & BO3 scoreboard.
@@ -827,7 +841,7 @@ pub fn build_bracket_scene_mesh(
         cam,
         &layout,
         bracket,
-        &catalog,
+        catalog,
         sf_winners,
         current_gf_score,
         &eliminated,
@@ -841,25 +855,52 @@ pub fn build_bracket_scene_mesh(
         mesh,
         cam,
         bracket,
-        &catalog,
+        catalog,
         up_next_idx,
         champion_revealed,
         pulse,
     );
 }
 
-fn qf_to_sf_polyline(layout: &BracketLayout, qf_match_idx: usize, winner_is_bottom: bool) -> [[f32; 2]; 4] {
+fn qf_to_sf_polyline(
+    layout: &BracketLayout,
+    qf_match_idx: usize,
+    winner_is_bottom: bool,
+) -> [[f32; 2]; 4] {
     let slot_idx = qf_match_idx * 2 + usize::from(winner_is_bottom);
-    let src = layout.qf.get(slot_idx).copied().unwrap_or(layout.qf[0]).inner_anchor();
-    let dst = layout.sf.get(qf_match_idx).copied().unwrap_or(layout.sf[0]).outer_anchor();
+    let src = layout
+        .qf
+        .get(slot_idx)
+        .copied()
+        .unwrap_or(layout.qf[0])
+        .inner_anchor();
+    let dst = layout
+        .sf
+        .get(qf_match_idx)
+        .copied()
+        .unwrap_or(layout.sf[0])
+        .outer_anchor();
     let mid_x = f32::midpoint(src[0], dst[0]);
     [src, [mid_x, src[1]], [mid_x, dst[1]], dst]
 }
 
-fn sf_to_gf_polyline(layout: &BracketLayout, sf_match_idx: usize, winner_is_bottom: bool) -> [[f32; 2]; 4] {
+fn sf_to_gf_polyline(
+    layout: &BracketLayout,
+    sf_match_idx: usize,
+    winner_is_bottom: bool,
+) -> [[f32; 2]; 4] {
     let slot_idx = sf_match_idx * 2 + usize::from(winner_is_bottom);
-    let src = layout.sf.get(slot_idx).copied().unwrap_or(layout.sf[0]).inner_anchor();
-    let dst_rect = layout.gf_slots.get(sf_match_idx).copied().unwrap_or(layout.gf_slots[0]);
+    let src = layout
+        .sf
+        .get(slot_idx)
+        .copied()
+        .unwrap_or(layout.sf[0])
+        .inner_anchor();
+    let dst_rect = layout
+        .gf_slots
+        .get(sf_match_idx)
+        .copied()
+        .unwrap_or(layout.gf_slots[0]);
     let dst = if sf_match_idx == 0 {
         [layout.gf_box[0], dst_rect.mid_y()]
     } else {
@@ -1164,11 +1205,11 @@ fn draw_grand_final_center_panel(
         draw_bracket_slot_card(mesh, cam, *rect, id, catalog, status, pulse, 1.0);
     }
 
-    // Center BO3 scoreboard strip between the two finalist slots.
+    // Center BO3 scoreboard strip between the two finalist slots (clean spacing from pips).
     let score_y = 472.0_f32;
     let score_text = match (bracket.grand_final_format, current_gf_score) {
-        (GrandFinalFormat::Bo3, Some((lw, rw))) => format!("SERIES  {lw} - {rw}"),
-        (GrandFinalFormat::Bo3, None) => String::from("SERIES  0 - 0"),
+        (GrandFinalFormat::Bo3, Some((lw, rw))) => format!("{lw} - {rw}"),
+        (GrandFinalFormat::Bo3, None) => String::from("0 - 0"),
         (GrandFinalFormat::Bo1, _) => String::from("VS"),
     };
     mesh.push_screen_text_centered(
@@ -1176,7 +1217,7 @@ fn draw_grand_final_center_panel(
         &score_text,
         gx + gw * 0.5,
         score_y + 10.0,
-        3.0,
+        3.4,
         ARENA_IMPACT_SPARK,
         Some(ARENA_INK_OUTLINE),
     );
@@ -1185,21 +1226,41 @@ fn draw_grand_final_center_panel(
         let (lw, rw) = current_gf_score.unwrap_or((0, 0));
         // Left finalist pips (2 pips left of center) and right finalist pips (2 pips right).
         for pip in 0..2_u8 {
-            let lx = gx + 36.0 + f32::from(pip) * 22.0;
+            let lx = gx + 36.0 + f32::from(pip) * 24.0;
             let l_col = if pip < lw {
                 ARENA_IMPACT_SPARK
             } else {
                 NEUTRAL
             };
-            draw_framed_box(mesh, cam, lx, score_y + 16.0, 14.0, 14.0, 1.5, PRIMARY, l_col);
+            draw_framed_box(
+                mesh,
+                cam,
+                lx,
+                score_y + 15.0,
+                16.0,
+                16.0,
+                1.5,
+                PRIMARY,
+                l_col,
+            );
 
-            let rx = gx + gw - 50.0 - f32::from(pip) * 22.0;
+            let rx = gx + gw - 52.0 - f32::from(pip) * 24.0;
             let r_col = if pip < rw {
                 ARENA_IMPACT_SPARK
             } else {
                 NEUTRAL
             };
-            draw_framed_box(mesh, cam, rx, score_y + 16.0, 14.0, 14.0, 1.5, PRIMARY, r_col);
+            draw_framed_box(
+                mesh,
+                cam,
+                rx,
+                score_y + 15.0,
+                16.0,
+                16.0,
+                1.5,
+                PRIMARY,
+                r_col,
+            );
         }
     }
 
@@ -1210,7 +1271,17 @@ fn draw_grand_final_center_panel(
     } else {
         BORDER_STRONG
     };
-    draw_framed_box(mesh, cam, cx, cy, cw, ch, 3.0, champ_border, SURFACE_ELEVATED);
+    draw_framed_box(
+        mesh,
+        cam,
+        cx,
+        cy,
+        cw,
+        ch,
+        3.0,
+        champ_border,
+        SURFACE_ELEVATED,
+    );
     mesh.push_screen_text_centered(
         cam,
         "CHAMPION",
@@ -1414,7 +1485,7 @@ pub fn build_spotlight_scene_mesh(
         card_w,
         card_h,
         &spec.record.left_id,
-        &catalog,
+        catalog,
         spec.ultimates,
         false,
     );
@@ -1426,7 +1497,7 @@ pub fn build_spotlight_scene_mesh(
         card_w,
         card_h,
         &spec.record.right_id,
-        &catalog,
+        catalog,
         spec.ultimates,
         true,
     );
@@ -1440,7 +1511,10 @@ pub fn build_spotlight_scene_mesh(
         ring_r - 6.0,
         ring_r + 4.0,
         36,
-        with_alpha(ARENA_IMPACT_SPARK, (0.35 + 0.45 * vs_t) * (0.75 + 0.25 * pulse)),
+        with_alpha(
+            ARENA_IMPACT_SPARK,
+            (0.35 + 0.45 * vs_t) * (0.75 + 0.25 * pulse),
+        ),
     );
     mesh.push_screen_circle(cam, center, 72.0, 36, ARENA_INK_OUTLINE);
     mesh.push_screen_circle(cam, center, 64.0, 36, SURFACE_PANEL);
@@ -1500,7 +1574,11 @@ fn draw_spotlight_fighter_card(
     mesh.push_screen_rect(cam, strip_x, y, strip_w, h, accent);
 
     // Large centered weapon emblem medallion in upper half.
-    let inner_x = if mirror_right { x + 28.0 } else { x + strip_w + 28.0 };
+    let inner_x = if mirror_right {
+        x + 28.0
+    } else {
+        x + strip_w + 28.0
+    };
     let inner_w = w - strip_w - 56.0;
     let card_center_x = inner_x + inner_w * 0.5;
 
@@ -1660,7 +1738,17 @@ fn draw_stat_bar_row(
     let bar_w = (w - label_col).max(60.0);
     let bar_h = 22.0_f32;
     mesh.push_screen_text(cam, label, x, y + 3.0, 2.4, ON_SURFACE, None);
-    draw_framed_box(mesh, cam, bar_x, y, bar_w, bar_h, 2.0, ARENA_INK_OUTLINE, NEUTRAL);
+    draw_framed_box(
+        mesh,
+        cam,
+        bar_x,
+        y,
+        bar_w,
+        bar_h,
+        2.0,
+        ARENA_INK_OUTLINE,
+        NEUTRAL,
+    );
     mesh.push_screen_rect(cam, bar_x, y, bar_w * ratio, bar_h, fill_color);
 }
 
@@ -1747,17 +1835,21 @@ pub fn build_champion_scene_mesh(
     // Deterministic rising golden spark & stone dust particles behind the podium.
     draw_champion_particles(mesh, cam, frame_idx);
 
-    // Header: Tournament Title + CHAMPION crown banner.
+    // Header: Tournament Title + CHAMPION crown banner (avoid duplicating "CHAMPIONSHIP CHAMPION").
     let title_upper = bracket.title.to_ascii_uppercase();
-    mesh.push_screen_text_centered(cam, &title_upper, cx, 42.0, 3.0, ON_SURFACE_MUTED, None);
+    mesh.push_screen_text_centered(cam, &title_upper, cx, 36.0, 2.8, ON_SURFACE_MUTED, None);
 
-    let banner = format!("{title_upper} CHAMPION");
-    let banner_px = MeshBuilder::fit_screen_text_size(&banner, 1520.0, 6.2);
+    let banner = if title_upper.contains("CHAMPION") {
+        String::from("TOURNAMENT CHAMPION")
+    } else {
+        format!("{title_upper} CHAMPION")
+    };
+    let banner_px = MeshBuilder::fit_screen_text_size(&banner, 1520.0, 6.0);
     mesh.push_screen_text_centered_layered(
         cam,
         &banner,
         cx,
-        88.0,
+        78.0,
         banner_px,
         ARENA_IMPACT_SPARK,
         ARENA_INK_OUTLINE,
@@ -1766,15 +1858,15 @@ pub fn build_champion_scene_mesh(
 
     // Flat 2D Colosseum Stone Podium centerpiece.
     let champ_id = &bracket.champion_id;
-    let champ_accent = weapon_accent(&catalog, champ_id);
-    let champ_name = weapon_display_name(&catalog, champ_id).to_ascii_uppercase();
-    let runner_up_name = weapon_display_name(&catalog, &bracket.runner_up_id).to_ascii_uppercase();
+    let champ_accent = weapon_accent(catalog, champ_id);
+    let champ_name = weapon_display_name(catalog, champ_id).to_ascii_uppercase();
+    let runner_up_name = weapon_display_name(catalog, &bracket.runner_up_id).to_ascii_uppercase();
 
-    let emblem_y = 408.0 + (1.0 - enter_t) * 48.0;
+    let emblem_y = 380.0 + (1.0 - enter_t) * 44.0;
     let emblem_center = [cx, emblem_y];
 
-    // Stepped ancient stone pedestal directly beneath champion crest.
-    draw_stone_podium(mesh, cam, cx, 558.0);
+    // Stepped ancient stone pedestal directly beneath champion crest (clean clearance below aura).
+    draw_stone_podium(mesh, cam, cx, 574.0);
 
     // Flat 2D concentric aura rings (non-neon forged amber + weapon accent).
     let aura_r = 148.0 + pulse * 10.0;
@@ -1805,7 +1897,7 @@ pub fn build_champion_scene_mesh(
         cx - icon_size * 0.5,
         emblem_y - icon_size * 0.5,
         icon_size,
-        weapon_archetype(&catalog, champ_id),
+        weapon_archetype(catalog, champ_id),
         champ_accent,
         false,
     );
@@ -1819,7 +1911,7 @@ pub fn build_champion_scene_mesh(
         cam,
         &champ_name,
         cx,
-        594.0,
+        610.0,
         name_px,
         ARENA_IMPACT_DUST,
         ARENA_INK_OUTLINE,
@@ -1834,18 +1926,21 @@ pub fn build_champion_scene_mesh(
         None => format!("DEFEATED {runner_up_name} IN THE GRAND FINAL"),
     };
     let gf_px = MeshBuilder::fit_screen_text_size(&gf_line, 1200.0, 2.7);
-    mesh.push_screen_text_centered(cam, &gf_line, cx, 668.0, gf_px, PRIMARY_HOVER, None);
+    mesh.push_screen_text_centered(cam, &gf_line, cx, 684.0, gf_px, PRIMARY_HOVER, None);
 
     // Bottom 4-card aggregate tournament stats strip.
     let stats = &bracket.stats;
     let fastest_winner =
-        weapon_display_name(&catalog, &stats.fastest_ko_winner_id).to_ascii_uppercase();
+        weapon_display_name(catalog, &stats.fastest_ko_winner_id).to_ascii_uppercase();
     let fastest_sub = format!("{} - {}", stats.fastest_ko_match_label, fastest_winner);
     let stat_cards = [
         (
             "TOTAL MATCHES",
             stats.total_matches.to_string(),
-            format!("FORMAT {}", bracket.grand_final_format.as_str().to_ascii_uppercase()),
+            format!(
+                "FORMAT {}",
+                bracket.grand_final_format.as_str().to_ascii_uppercase()
+            ),
             PRIMARY,
         ),
         (
@@ -1966,7 +2061,14 @@ fn draw_stone_podium(mesh: &mut MeshBuilder, cam: Camera2D, cx: f32, top_y: f32)
         ARENA_STONE_SHADOW,
     );
     // Bronze trim rule.
-    mesh.push_screen_rect(cam, cx - 344.0, top_y + 24.0, 688.0, 4.0, ARENA_BRONZE_GUARD);
+    mesh.push_screen_rect(
+        cam,
+        cx - 344.0,
+        top_y + 24.0,
+        688.0,
+        4.0,
+        ARENA_BRONZE_GUARD,
+    );
 }
 
 fn draw_vector_crown(
@@ -2039,7 +2141,7 @@ fn draw_champion_particles(mesh: &mut MeshBuilder, cam: Camera2D, frame_idx: u64
     for i in 0..28_u32 {
         let fi = i as f32;
         // Deterministic quasi-random horizontal spread & gentle upward float.
-        let base_x = 120.0 + ((fi * 271.3) % (cam.width_px - 240.0));
+        let base_x = 120.0 + ((fi * 271.3) % (cam.width_px - 240.0).max(1.0));
         let speed = 1.4 + (fi % 5.0) * 0.45;
         let phase = (fi * 37.0 + t * speed) % 860.0;
         let y = 840.0 - phase;
