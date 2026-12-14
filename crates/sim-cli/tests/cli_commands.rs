@@ -375,6 +375,81 @@ fn cli_list_weapons_and_hunt_left_right_matchup_work_and_reject_invalid_args() {
 }
 
 #[test]
+fn cli_hunt_supports_duration_overrides_and_records_first_contact() {
+    let work_dir = unique_temp_dir("hunt_duration_override").expect("create temp dir");
+    let out_json = work_dir.join("hunt_override.json");
+
+    let ok_output = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args([
+            "hunt",
+            "--left",
+            "demon_katana",
+            "--right",
+            "dragon_slayer",
+            "--seeds",
+            "4",
+            "--start-seed",
+            "48209",
+            "--max-ticks",
+            "1800",
+            "--min-duration",
+            "20.0",
+            "--max-duration",
+            "28.0",
+            "--ultimates",
+            "on",
+            "--out",
+        ])
+        .arg(&out_json)
+        .output()
+        .expect("run sim-cli hunt with duration overrides");
+    assert!(
+        ok_output.status.success(),
+        "hunt --min-duration --max-duration failed: {}",
+        String::from_utf8_lossy(&ok_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_output.stdout);
+    assert!(stdout.contains("target=20.0..=28.0s"));
+    assert!(stdout.contains("1ST"));
+
+    let parsed: HuntReport =
+        serde_json::from_str(&fs::read_to_string(&out_json).expect("read hunt override json"))
+            .expect("parse hunt override json");
+    assert_eq!(parsed.reports.len(), 4);
+    assert!(
+        parsed
+            .reports
+            .iter()
+            .any(|r| r.first_contact_secs.is_some()),
+        "at least one simulated duel must record first_contact_secs"
+    );
+
+    // Inverted bounds must fail cleanly.
+    let bad_bounds = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args([
+            "hunt",
+            "--left",
+            "demon_katana",
+            "--right",
+            "dragon_slayer",
+            "--seeds",
+            "2",
+            "--min-duration",
+            "35.0",
+            "--max-duration",
+            "25.0",
+        ])
+        .output()
+        .expect("run sim-cli hunt with inverted duration bounds");
+    assert!(
+        !bad_bounds.status.success(),
+        "inverted --min-duration / --max-duration must fail"
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
 fn cli_sfx_preview_renders_deterministic_non_clipping_wav() {
     let work_dir = unique_temp_dir("sfx_preview").expect("create temp dir");
     let wav_a = work_dir.join("preview_a.wav");

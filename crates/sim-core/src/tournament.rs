@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::SimError;
-use crate::hunter::{CompiledMatch, EvaluatedSeed, evaluate_seed_detailed};
+use crate::hunter::{CompiledMatch, EvaluatedSeed, SeedEvalTarget, evaluate_seed_detailed};
 use crate::units::FIXED_DT;
 use crate::weapons::{build_duel_match, starter_weapon_catalog};
 
@@ -641,6 +641,13 @@ fn hunt_and_play_match(
 
     let attempts = config.seed_hunt.max_attempts;
     let round_index = round.round_index();
+    let min_dur = config.seed_hunt.min_duration_secs;
+    let max_dur = config.seed_hunt.max_duration_secs;
+    let eval_target = SeedEvalTarget {
+        min_duration: min_dur,
+        max_duration: max_dur,
+        max_first_contact: None,
+    };
     let mut candidates: Vec<(u32, EvaluatedSeed)> = (0..attempts)
         .into_par_iter()
         .map(|attempt| {
@@ -651,13 +658,11 @@ fn hunt_and_play_match(
                 game_index,
                 attempt,
             );
-            let evaluated = evaluate_seed_detailed(&compiled, seed, max_ticks)?;
+            let evaluated = evaluate_seed_detailed(&compiled, seed, max_ticks, eval_target)?;
             Ok((attempt, evaluated))
         })
         .collect::<Result<Vec<(u32, EvaluatedSeed)>, SimError>>()?;
 
-    let min_dur = config.seed_hunt.min_duration_secs;
-    let max_dur = config.seed_hunt.max_duration_secs;
     candidates.sort_by(|(attempt_a, eval_a), (attempt_b, eval_b)| {
         compare_candidates(*attempt_a, eval_a, *attempt_b, eval_b, min_dur, max_dur)
     });

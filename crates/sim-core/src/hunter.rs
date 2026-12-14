@@ -16,6 +16,26 @@ use crate::snapshot::SimEvent;
 use crate::units::{FIXED_DT, sanitize_finite};
 use crate::world::SimulationWorld;
 
+/// Default minimum target duel duration in seconds for Shorts Seed Hunter (`25.0 s`).
+///
+/// Combined with the `3.5 s` announcer post-KO tail (`210` ticks @ 60 FPS), a `25.0..=30.5 s`
+/// combat duration yields a `28.5..=34.0 s` final Shorts MP4.
+pub const DEFAULT_HUNT_MIN_DURATION_SECS: f32 = 25.0;
+
+/// Default maximum target duel duration in seconds for Shorts Seed Hunter (`30.5 s`).
+pub const DEFAULT_HUNT_MAX_DURATION_SECS: f32 = 30.5;
+
+/// Default maximum preferred time to first combat contact in seconds (`1.5 s`) for Shorts hooks.
+pub const DEFAULT_MAX_FIRST_CONTACT_SECS: f32 = 1.5;
+
+const fn default_hunt_min_duration_secs() -> f32 {
+    DEFAULT_HUNT_MIN_DURATION_SECS
+}
+
+const fn default_hunt_max_duration_secs() -> f32 {
+    DEFAULT_HUNT_MAX_DURATION_SECS
+}
+
 /// Pre-validated arena and pre-compiled Rhai weapon scripts shared across parallel seed runs.
 ///
 /// Compiling once before entering the `rayon` batch loop eliminates per-seed prefab validation
@@ -85,7 +105,7 @@ const _: () = {
 };
 
 /// Configuration for a parallel headless Seed Hunter batch run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HuntConfig {
     /// First seed evaluated in the batch (inclusive).
     pub start_seed: u64,
@@ -95,14 +115,34 @@ pub struct HuntConfig {
     pub max_ticks: u64,
     /// Preferred number of top-ranked seeds to display.
     pub top_k: usize,
+    /// Preferred minimum duel duration in seconds (`> 0.0`, default `25.0`).
+    #[serde(default = "default_hunt_min_duration_secs")]
+    pub min_duration_secs: f32,
+    /// Preferred maximum duel duration in seconds (`>= min_duration_secs`, default `30.5`).
+    #[serde(default = "default_hunt_max_duration_secs")]
+    pub max_duration_secs: f32,
+}
+
+impl Default for HuntConfig {
+    fn default() -> Self {
+        Self {
+            start_seed: 48_209,
+            seed_count: 100,
+            max_ticks: 3_600,
+            top_k: 5,
+            min_duration_secs: DEFAULT_HUNT_MIN_DURATION_SECS,
+            max_duration_secs: DEFAULT_HUNT_MAX_DURATION_SECS,
+        }
+    }
 }
 
 impl HuntConfig {
-    /// Validates batch bounds, including overflow protection on `start_seed + (seed_count - 1)`.
+    /// Validates batch bounds, including overflow protection on `start_seed + (seed_count - 1)`
+    /// and pacing window bounds (`0.0 < min_duration_secs <= max_duration_secs`).
     ///
     /// # Errors
-    /// Returns [`SimError::InvalidHuntConfig`] if `seed_count == 0`, `max_ticks == 0`, or
-    /// the seed range overflows `u64`.
+    /// Returns [`SimError::InvalidHuntConfig`] if `seed_count == 0`, `max_ticks == 0`,
+    /// the seed range overflows `u64`, or duration bounds are non-finite / inverted.
     pub fn validate(&self) -> Result<(), SimError> {
         if self.seed_count == 0 {
             return Err(SimError::InvalidHuntConfig {
@@ -123,6 +163,21 @@ impl HuntConfig {
                 reason: format!(
                     "start_seed ({}) + (seed_count - 1) ({max_offset}) overflows u64",
                     self.start_seed
+                ),
+            });
+        }
+        if !self.min_duration_secs.is_finite() || self.min_duration_secs <= 0.0 {
+            return Err(SimError::InvalidHuntConfig {
+                field: "min_duration_secs",
+                reason: format!("must be finite and > 0.0, got {}", self.min_duration_secs),
+            });
+        }
+        if !self.max_duration_secs.is_finite() || self.max_duration_secs < self.min_duration_secs {
+            return Err(SimError::InvalidHuntConfig {
+                field: "max_duration_secs",
+                reason: format!(
+                    "must be finite and >= min_duration_secs ({}), got {}",
+                    self.min_duration_secs, self.max_duration_secs
                 ),
             });
         }
@@ -177,6 +232,10 @@ pub struct SeedReport {
     pub finished_tick: u64,
     /// Simulated match duration in seconds (`finished_tick * FIXED_DT`).
     pub duration_secs: f32,
+    /// Elapsed time in seconds of the first combat contact (`Impact`, `Parry`, or `ProjectileHit`),
+    /// or `None` if no combat contact occurred before match end.
+    #[serde(default)]
+    pub first_contact_secs: Option<f32>,
     /// Winner's remaining HP ratio in `0.0..=1.0` (`0.0` if no winner).
     pub winner_hp_ratio: f32,
     /// Total weapon-vs-weapon parry events during the match.
@@ -233,6 +292,14 @@ pub struct ScoreInput {
     pub duration_secs: f32,
     /// Maximum possible duration in seconds for this batch.
     pub max_duration_secs: f32,
+    /// Preferred minimum duel duration in seconds (defaults to [`DEFAULT_HUNT_MIN_DURATION_SECS`]).
+    pub target_min_duration_secs: f32,
+    /// Preferred maximum duel duration in seconds (defaults to [`DEFAULT_HUNT_MAX_DURATION_SECS`]).
+    pub target_max_duration_secs: f32,
+    /// Elapsed time in seconds of the first combat contact (`Impact`, `Parry`, or `ProjectileHit`).
+    pub first_contact_secs: Option<f32>,
+    /// Maximum preferred first-contact time in seconds (`Some(1.5)` for Shorts, `None` to disable penalty).
+    pub max_first_contact_secs: Option<f32>,
     /// Total weapon-vs-weapon parry events.
     pub total_parries: u32,
     /// Total weapon-vs-body impact events.
@@ -245,6 +312,26 @@ pub struct ScoreInput {
     pub winner_comeback_ultimate: bool,
 }
 
+impl Default for ScoreInput {
+    fn default() -> Self {
+        Self {
+            has_winner: false,
+            winner_hp_ratio: 0.0,
+            duration_secs: 0.0,
+            max_duration_secs: 60.0,
+            target_min_duration_secs: DEFAULT_HUNT_MIN_DURATION_SECS,
+            target_max_duration_secs: DEFAULT_HUNT_MAX_DURATION_SECS,
+            first_contact_secs: None,
+            max_first_contact_secs: Some(DEFAULT_MAX_FIRST_CONTACT_SECS),
+            total_parries: 0,
+            total_impacts: 0,
+            script_warning_count: 0,
+            ultimate_activations: 0,
+            winner_comeback_ultimate: false,
+        }
+    }
+}
+
 /// Computes a finite `clutch_score` in `0.0..=100.0` and deterministic [`SeedClassification`].
 #[must_use]
 pub fn score_and_classify(input: &ScoreInput) -> (f32, SeedClassification) {
@@ -255,6 +342,15 @@ pub fn score_and_classify(input: &ScoreInput) -> (f32, SeedClassification) {
     };
     let duration = sanitize_finite(input.duration_secs, 0.0, 10_000.0).unwrap_or(0.0);
     let max_duration = sanitize_finite(input.max_duration_secs, 1.0, 10_000.0).unwrap_or(60.0);
+    let raw_target_min = sanitize_finite(input.target_min_duration_secs, 0.5, 10_000.0)
+        .unwrap_or(DEFAULT_HUNT_MIN_DURATION_SECS);
+    let raw_target_max = sanitize_finite(input.target_max_duration_secs, 0.5, 10_000.0)
+        .unwrap_or(DEFAULT_HUNT_MAX_DURATION_SECS);
+    let (target_min, target_max) = if raw_target_min <= raw_target_max {
+        (raw_target_min, raw_target_max)
+    } else {
+        (raw_target_max, raw_target_min)
+    };
 
     // 1. Close finish / comeback bonus (0..=40 pts).
     let close_score = if input.has_winner {
@@ -270,20 +366,27 @@ pub fn score_and_classify(input: &ScoreInput) -> (f32, SeedClassification) {
     let parry_score = 20.0 * (parries_f / 12.0).clamp(0.0, 1.0);
     let impact_score = 15.0 * (impacts_f / 14.0).clamp(0.0, 1.0);
 
-    // 3. Pacing / Shorts sweet spot (0..=25 pts; ideal 35s..=45s).
+    // 3. Pacing sweet spot (0..=25 pts; Shorts default 25.0..=30.5s, Tournament 35.0..=45.0s).
     let (pacing_score, instant_ko_penalty) = if !input.has_winner {
         (0.0, 0.0)
+    } else if duration >= target_min && duration <= target_max {
+        let instant_ko = if duration < 5.0 { 10.0 } else { 0.0 };
+        (25.0, instant_ko)
     } else if duration < 5.0 {
         (0.0, 10.0)
-    } else if duration < 10.0 {
-        (8.0 * ((duration - 5.0) / 5.0), 4.0)
-    } else if duration < 35.0 {
-        (8.0 + 17.0 * ((duration - 10.0) / 25.0), 0.0)
-    } else if duration <= 45.0 {
-        (25.0, 0.0)
+    } else if duration < target_min {
+        if duration < 10.0 {
+            (8.0 * ((duration - 5.0) / 5.0), 4.0)
+        } else {
+            let ramp_span = (target_min - 10.0).max(1.0);
+            (
+                8.0 + 17.0 * ((duration - 10.0) / ramp_span).clamp(0.0, 1.0),
+                0.0,
+            )
+        }
     } else {
-        let tail_span = (max_duration - 45.0).max(20.0);
-        let tail_frac = ((duration - 45.0) / tail_span).clamp(0.0, 1.0);
+        let tail_span = (max_duration - target_max).max(20.0);
+        let tail_frac = ((duration - target_max) / tail_span).clamp(0.0, 1.0);
         (25.0 - 20.0 * tail_frac, 0.0)
     };
 
@@ -298,11 +401,28 @@ pub fn score_and_classify(input: &ScoreInput) -> (f32, SeedClassification) {
         0.0
     };
 
-    // 5. Stale and script warning penalties.
+    // 5. Fast first-contact penalty for Shorts hook (> 1.5s opening dead-air penalized 8..=20 pts).
+    let first_contact_penalty = match (input.first_contact_secs, input.max_first_contact_secs) {
+        (Some(fc), Some(limit)) => {
+            let sanitized_fc = sanitize_finite(fc, 0.0, 10_000.0).unwrap_or(0.0);
+            let sanitized_limit =
+                sanitize_finite(limit, 0.0, 10_000.0).unwrap_or(DEFAULT_MAX_FIRST_CONTACT_SECS);
+            if sanitized_fc > sanitized_limit {
+                let excess = sanitized_fc - sanitized_limit;
+                (8.0 + 6.0 * excess).min(20.0)
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    };
+
+    // 6. Stale and script warning penalties.
     let warnings_f = f32::from(u16::try_from(input.script_warning_count.min(4)).unwrap_or(4));
     let warning_penalty = 15.0 * warnings_f;
     let mut raw_score = close_score + parry_score + impact_score + pacing_score + ultimate_bonus
         - instant_ko_penalty
+        - first_contact_penalty
         - warning_penalty;
 
     if !input.has_winner {
@@ -362,18 +482,24 @@ where
     let total = usize::try_from(hunt.seed_count).unwrap_or(usize::MAX);
     let completed = AtomicUsize::new(0);
 
+    let eval_target = SeedEvalTarget {
+        min_duration: hunt.min_duration_secs,
+        max_duration: hunt.max_duration_secs,
+        max_first_contact: Some(DEFAULT_MAX_FIRST_CONTACT_SECS),
+    };
+
     let mut reports: Vec<SeedReport> = (0..hunt.seed_count)
         .into_par_iter()
         .map(|offset| {
             let seed = hunt.start_seed + u64::from(offset);
-            let report = evaluate_seed(&compiled, seed, hunt.max_ticks)?;
+            let report = evaluate_seed(&compiled, seed, hunt.max_ticks, eval_target)?;
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             on_progress(done, total);
             Ok(report)
         })
         .collect::<Result<Vec<SeedReport>, SimError>>()?;
 
-    sort_reports_deterministically(&mut reports);
+    sort_reports_deterministically(&mut reports, hunt.min_duration_secs, hunt.max_duration_secs);
 
     Ok(HuntReport {
         arena_id: compiled.arena().arena_id.clone(),
@@ -382,6 +508,17 @@ where
         max_ticks: hunt.max_ticks,
         reports,
     })
+}
+
+/// Pacing and first-contact scoring target (all values in seconds) passed to internal single-seed evaluation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeedEvalTarget {
+    /// Preferred minimum duel duration in seconds.
+    pub min_duration: f32,
+    /// Preferred maximum duel duration in seconds.
+    pub max_duration: f32,
+    /// Optional first-contact threshold in seconds (`Some(1.5)` for Shorts, `None` for Tournament).
+    pub max_first_contact: Option<f32>,
 }
 
 /// Extended single-seed evaluation telemetry used internally by the tournament auto-seed hunter.
@@ -398,25 +535,38 @@ fn evaluate_seed(
     compiled: &CompiledMatch,
     seed: u64,
     max_ticks: u64,
+    target: SeedEvalTarget,
 ) -> Result<SeedReport, SimError> {
-    Ok(evaluate_seed_detailed(compiled, seed, max_ticks)?.report)
+    Ok(evaluate_seed_detailed(compiled, seed, max_ticks, target)?.report)
 }
 
 pub(crate) fn evaluate_seed_detailed(
     compiled: &CompiledMatch,
     seed: u64,
     max_ticks: u64,
+    target: SeedEvalTarget,
 ) -> Result<EvaluatedSeed, SimError> {
     let mut world = SimulationWorld::from_compiled(compiled, seed)?;
     let mut last_snapshot = world.snapshot();
     let mut script_warning_count: u32 = 0;
     let mut low_hp_ultimate_runners: BTreeSet<String> = BTreeSet::new();
+    let mut first_contact_secs: Option<f32> = None;
 
     for _ in 0..max_ticks {
         last_snapshot = world.step_tick();
         let tick_warnings = u32::try_from(last_snapshot.script_warnings.len()).unwrap_or(u32::MAX);
         script_warning_count = script_warning_count.saturating_add(tick_warnings);
         for event in &last_snapshot.events {
+            if first_contact_secs.is_none()
+                && matches!(
+                    event,
+                    SimEvent::Impact { .. }
+                        | SimEvent::Parry { .. }
+                        | SimEvent::ProjectileHit { .. }
+                )
+            {
+                first_contact_secs = sanitize_finite(last_snapshot.elapsed_secs, 0.0, f32::MAX);
+            }
             if let SimEvent::UltimateActivated { runner_id, .. } = event
                 && let Some(body) = last_snapshot.bodies.iter().find(|b| &b.id == runner_id)
                 && body.max_hp > 0.0
@@ -465,6 +615,10 @@ pub(crate) fn evaluate_seed_detailed(
         winner_hp_ratio,
         duration_secs,
         max_duration_secs,
+        target_min_duration_secs: target.min_duration,
+        target_max_duration_secs: target.max_duration,
+        first_contact_secs,
+        max_first_contact_secs: target.max_first_contact,
         total_parries: last_snapshot.stats.total_parries,
         total_impacts: last_snapshot.stats.total_impacts,
         script_warning_count,
@@ -478,6 +632,7 @@ pub(crate) fn evaluate_seed_detailed(
             winner_id,
             finished_tick,
             duration_secs,
+            first_contact_secs,
             winner_hp_ratio,
             total_parries: last_snapshot.stats.total_parries,
             total_impacts: last_snapshot.stats.total_impacts,
@@ -537,13 +692,20 @@ fn resolve_draw_tiebreak(
     )
 }
 
-fn sort_reports_deterministically(reports: &mut [SeedReport]) {
+fn sort_reports_deterministically(reports: &mut [SeedReport], min_dur: f32, max_dur: f32) {
     reports.sort_by(|a, b| {
-        let a_ideal = (35.0..=45.0).contains(&a.duration_secs);
-        let b_ideal = (35.0..=45.0).contains(&b.duration_secs);
+        let a_ideal = (min_dur..=max_dur).contains(&a.duration_secs);
+        let b_ideal = (min_dur..=max_dur).contains(&b.duration_secs);
+        let a_fast_contact = a
+            .first_contact_secs
+            .is_some_and(|t| t <= DEFAULT_MAX_FIRST_CONTACT_SECS);
+        let b_fast_contact = b
+            .first_contact_secs
+            .is_some_and(|t| t <= DEFAULT_MAX_FIRST_CONTACT_SECS);
         b.clutch_score
             .total_cmp(&a.clutch_score)
             .then_with(|| b_ideal.cmp(&a_ideal))
+            .then_with(|| b_fast_contact.cmp(&a_fast_contact))
             .then_with(|| b.total_parries.cmp(&a.total_parries))
             .then_with(|| a.seed.cmp(&b.seed))
     });

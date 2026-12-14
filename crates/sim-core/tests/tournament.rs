@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use sim_core::{
-    GrandFinalFormat, SeedHuntParams, SimError, TournamentConfig, TournamentRound,
-    derive_candidate_seed, run_tournament, run_tournament_with_max_ticks, tournament_config_schema,
+    DEFAULT_TOURNAMENT_MAX_DURATION_SECS, DEFAULT_TOURNAMENT_MIN_DURATION_SECS, GrandFinalFormat,
+    ScoreInput, SeedHuntParams, SimError, TournamentConfig, TournamentRound, derive_candidate_seed,
+    run_tournament, run_tournament_with_max_ticks, score_and_classify, tournament_config_schema,
 };
 
 fn valid_entrants() -> Vec<String> {
@@ -370,4 +371,38 @@ fn season1_tournament_config_file_is_valid() -> Result<(), Box<dyn std::error::E
     assert!(cfg.ultimates);
     assert_eq!(cfg.entrants.len(), 8);
     Ok(())
+}
+
+#[test]
+fn tournament_default_pacing_window_remains_35_to_45_seconds() {
+    let params = SeedHuntParams::default();
+    assert!((DEFAULT_TOURNAMENT_MIN_DURATION_SECS - 35.0).abs() < f32::EPSILON);
+    assert!((DEFAULT_TOURNAMENT_MAX_DURATION_SECS - 45.0).abs() < f32::EPSILON);
+    assert!((params.min_duration_secs - 35.0).abs() < f32::EPSILON);
+    assert!((params.max_duration_secs - 45.0).abs() < f32::EPSILON);
+
+    let tournament_base = ScoreInput {
+        has_winner: true,
+        winner_hp_ratio: 0.30,
+        duration_secs: 40.0,
+        max_duration_secs: 90.0,
+        target_min_duration_secs: params.min_duration_secs,
+        target_max_duration_secs: params.max_duration_secs,
+        first_contact_secs: Some(2.5),
+        max_first_contact_secs: None,
+        total_parries: 6,
+        total_impacts: 8,
+        script_warning_count: 0,
+        ultimate_activations: 1,
+        winner_comeback_ultimate: false,
+    };
+    let (at_40, _) = score_and_classify(&tournament_base);
+    let (at_28, _) = score_and_classify(&ScoreInput {
+        duration_secs: 28.0,
+        ..tournament_base
+    });
+    assert!(
+        at_40 > at_28,
+        "tournament 35-45s window must still rank 40s ({at_40}) above 28s ({at_28})"
+    );
 }

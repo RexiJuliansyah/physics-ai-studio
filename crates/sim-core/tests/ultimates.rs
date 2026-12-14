@@ -610,11 +610,13 @@ fn seed_hunter_tracks_ultimate_activations_and_bounds_comeback_clutch_score()
         winner_hp_ratio: 0.30,
         duration_secs: 24.0,
         max_duration_secs: 60.0,
+        first_contact_secs: Some(1.0),
         total_parries: 6,
         total_impacts: 8,
         script_warning_count: 0,
         ultimate_activations: 0,
         winner_comeback_ultimate: false,
+        ..ScoreInput::default()
     };
     let comeback = ScoreInput {
         ultimate_activations: 2,
@@ -633,13 +635,15 @@ fn seed_hunter_tracks_ultimate_activations_and_bounds_comeback_clutch_score()
     let (capped_score, _) = score_and_classify(&ScoreInput {
         has_winner: true,
         winner_hp_ratio: 0.01,
-        duration_secs: 25.0,
+        duration_secs: 28.0,
         max_duration_secs: 60.0,
+        first_contact_secs: Some(1.0),
         total_parries: 20,
         total_impacts: 20,
         script_warning_count: 0,
         ultimate_activations: 10,
         winner_comeback_ultimate: true,
+        ..ScoreInput::default()
     });
     assert!(
         capped_score.is_finite() && (0.0..=100.0).contains(&capped_score),
@@ -654,6 +658,7 @@ fn seed_hunter_tracks_ultimate_activations_and_bounds_comeback_clutch_score()
         seed_count: 8,
         max_ticks: 2_400,
         top_k: 4,
+        ..HuntConfig::default()
     };
     let report_a = hunt_seeds(&cfg, &hunt)?;
     let report_b = hunt_seeds(&cfg, &hunt)?;

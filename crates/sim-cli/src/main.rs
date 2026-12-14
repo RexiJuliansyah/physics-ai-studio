@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use sim_core::{
-    FIXED_DT, HuntConfig, MatchConfig, WeaponArchetype, arena_config_schema, build_duel_match,
-    hunt_seeds, match_config_schema, starter_weapon_catalog, validate_match_config,
-    weapon_config_schema,
+    DEFAULT_HUNT_MAX_DURATION_SECS, DEFAULT_HUNT_MIN_DURATION_SECS, FIXED_DT, HuntConfig,
+    HuntReport, MatchConfig, WeaponArchetype, arena_config_schema, build_duel_match, hunt_seeds,
+    match_config_schema, starter_weapon_catalog, validate_match_config, weapon_config_schema,
 };
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
@@ -49,6 +49,44 @@ struct Cli {
     command: Option<Commands>,
 }
 
+/// CLI arguments for the parallel headless Seed Hunter (`sim-cli hunt`).
+#[derive(Debug, Args)]
+struct HuntCliArgs {
+    /// Path to the JSON `MatchConfig` file to simulate (omit when using `--left` and `--right`).
+    #[arg(long = "match")]
+    match_path: Option<PathBuf>,
+    /// Starter weapon ID for the west/left fighter (must be paired with `--right`).
+    #[arg(long = "left")]
+    left: Option<String>,
+    /// Starter weapon ID for the east/right fighter (must be paired with `--left`).
+    #[arg(long = "right")]
+    right: Option<String>,
+    /// Number of consecutive seeds to evaluate (`>= 1`).
+    #[arg(long = "seeds")]
+    seed_count: u32,
+    /// Starting seed (defaults to `seed` in the match JSON or `48209`).
+    #[arg(long = "start-seed")]
+    start_seed: Option<u64>,
+    /// Maximum 60 Hz simulation ticks per seed (defaults to `max_duration_secs * 60`).
+    #[arg(long = "max-ticks")]
+    max_ticks: Option<u64>,
+    /// Preferred minimum duel duration in seconds (default `25.0` for Shorts pacing).
+    #[arg(long = "min-duration", default_value_t = DEFAULT_HUNT_MIN_DURATION_SECS)]
+    min_duration: f32,
+    /// Preferred maximum duel duration in seconds (default `30.5` for Shorts pacing).
+    #[arg(long = "max-duration", default_value_t = DEFAULT_HUNT_MAX_DURATION_SECS)]
+    max_duration: f32,
+    /// Number of top-ranked seeds to display (`>= 1`).
+    #[arg(long = "top", default_value_t = 5)]
+    top_k: usize,
+    /// Optional path to write the complete sorted `HuntReport` JSON.
+    #[arg(long = "out")]
+    out: Option<PathBuf>,
+    /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
+    #[arg(long = "ultimates", value_enum)]
+    ultimates: Option<ToggleArg>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// List all 8 starter weapon IDs, display names, passives, and ultimates.
@@ -66,35 +104,7 @@ enum Commands {
         match_path: PathBuf,
     },
     /// Run the parallel headless Seed Hunter to rank the most dramatic seeds.
-    Hunt {
-        /// Path to the JSON `MatchConfig` file to simulate (omit when using `--left` and `--right`).
-        #[arg(long = "match")]
-        match_path: Option<PathBuf>,
-        /// Starter weapon ID for the west/left fighter (must be paired with `--right`).
-        #[arg(long = "left")]
-        left: Option<String>,
-        /// Starter weapon ID for the east/right fighter (must be paired with `--left`).
-        #[arg(long = "right")]
-        right: Option<String>,
-        /// Number of consecutive seeds to evaluate (`>= 1`).
-        #[arg(long = "seeds")]
-        seed_count: u32,
-        /// Starting seed (defaults to `seed` in the match JSON or `48209`).
-        #[arg(long = "start-seed")]
-        start_seed: Option<u64>,
-        /// Maximum 60 Hz simulation ticks per seed (defaults to `max_duration_secs * 60`).
-        #[arg(long = "max-ticks")]
-        max_ticks: Option<u64>,
-        /// Number of top-ranked seeds to display (`>= 1`).
-        #[arg(long = "top", default_value_t = 5)]
-        top_k: usize,
-        /// Optional path to write the complete sorted `HuntReport` JSON.
-        #[arg(long = "out")]
-        out: Option<PathBuf>,
-        /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
-        #[arg(long = "ultimates", value_enum)]
-        ultimates: Option<ToggleArg>,
-    },
+    Hunt(HuntCliArgs),
     /// Render a deterministic 60 FPS cel-shaded MP4 video via offscreen WGPU and FFmpeg pipe.
     Render {
         /// Path to the JSON `MatchConfig` file to simulate and render (omit when using `--left` and `--right`).
@@ -212,27 +222,7 @@ fn main() -> Result<()> {
         }
         Commands::Schema { out } => run_schema_export(&out),
         Commands::Validate { match_path } => run_validate(&match_path),
-        Commands::Hunt {
-            match_path,
-            left,
-            right,
-            seed_count,
-            start_seed,
-            max_ticks,
-            top_k,
-            out,
-            ultimates,
-        } => run_hunt(
-            match_path.as_deref(),
-            left.as_deref(),
-            right.as_deref(),
-            seed_count,
-            start_seed,
-            max_ticks,
-            top_k,
-            out.as_deref(),
-            ultimates,
-        ),
+        Commands::Hunt(args) => run_hunt(&args),
         Commands::Render {
             match_path,
             left,
@@ -432,36 +422,32 @@ fn run_validate(match_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_hunt(
-    match_path: Option<&Path>,
-    left: Option<&str>,
-    right: Option<&str>,
-    seed_count: u32,
-    start_seed: Option<u64>,
-    max_ticks: Option<u64>,
-    top_k: usize,
-    out_path: Option<&Path>,
-    ultimates: Option<ToggleArg>,
-) -> Result<()> {
-    if top_k == 0 {
+fn run_hunt(args: &HuntCliArgs) -> Result<()> {
+    if args.top_k == 0 {
         bail!("--top must be at least 1");
     }
 
-    let (mut config, source_label) =
-        resolve_match_config(match_path, left, right, start_seed.unwrap_or(48_209))?;
-    if let Some(toggle) = ultimates {
+    let (mut config, source_label) = resolve_match_config(
+        args.match_path.as_deref(),
+        args.left.as_deref(),
+        args.right.as_deref(),
+        args.start_seed.unwrap_or(48_209),
+    )?;
+    if let Some(toggle) = args.ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
     }
-    let resolved_start = start_seed.unwrap_or(config.seed);
-    let resolved_max_ticks =
-        max_ticks.unwrap_or_else(|| default_max_ticks(config.max_duration_secs));
+    let resolved_start = args.start_seed.unwrap_or(config.seed);
+    let resolved_max_ticks = args
+        .max_ticks
+        .unwrap_or_else(|| default_max_ticks(config.max_duration_secs));
 
     let hunt_cfg = HuntConfig {
         start_seed: resolved_start,
-        seed_count,
+        seed_count: args.seed_count,
         max_ticks: resolved_max_ticks,
-        top_k,
+        top_k: args.top_k,
+        min_duration_secs: args.min_duration,
+        max_duration_secs: args.max_duration,
     };
 
     let started = Instant::now();
@@ -469,14 +455,16 @@ fn run_hunt(
         .with_context(|| format!("seed hunt failed for {source_label}"))?;
     let elapsed = started.elapsed();
 
-    let end_seed = resolved_start.saturating_add(u64::from(seed_count.saturating_sub(1)));
+    let end_seed = resolved_start.saturating_add(u64::from(args.seed_count.saturating_sub(1)));
     println!(
-        "HUNT arena=`{}` seeds={} range={}..={} max_ticks={} ultimates={} elapsed={:.2}s",
+        "HUNT arena=`{}` seeds={} range={}..={} max_ticks={} target={:.1}..={:.1}s ultimates={} elapsed={:.2}s",
         report.arena_id,
         report.seed_count,
         report.start_seed,
         end_seed,
         report.max_ticks,
+        hunt_cfg.min_duration_secs,
+        hunt_cfg.max_duration_secs,
         if config.rules.ultimates_enabled {
             "on"
         } else {
@@ -484,35 +472,9 @@ fn run_hunt(
         },
         elapsed.as_secs_f64()
     );
-    println!(
-        "{:<4} | {:<10} | {:>6} | {:<20} | {:<16} | {:>6} | {:>5} | {:>5} | {:>4} | {:>3} | {:<12}",
-        "RANK", "SEED", "SCORE", "CLASS", "WINNER", "TIME", "HP%", "PARRY", "HIT", "ULT", "HASH"
-    );
-    println!("{}", "-".repeat(114));
+    print_hunt_table(&report, args.top_k);
 
-    for (idx, seed_report) in report.top_reports(top_k).iter().enumerate() {
-        let winner = seed_report.winner_id.as_deref().unwrap_or("-");
-        let hash_prefix = seed_report
-            .final_state_hash
-            .get(..12)
-            .unwrap_or(&seed_report.final_state_hash);
-        println!(
-            "{:<4} | {:<10} | {:>6.2} | {:<20} | {:<16} | {:>5.1}s | {:>4.0}% | {:>5} | {:>4} | {:>3} | {:<12}",
-            idx + 1,
-            seed_report.seed,
-            seed_report.clutch_score,
-            seed_report.classification.label(),
-            winner,
-            seed_report.duration_secs,
-            seed_report.winner_hp_ratio * 100.0,
-            seed_report.total_parries,
-            seed_report.total_impacts,
-            seed_report.ultimate_activations,
-            hash_prefix
-        );
-    }
-
-    if let Some(dest) = out_path {
+    if let Some(dest) = args.out.as_deref() {
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -528,6 +490,51 @@ fn run_hunt(
     }
 
     Ok(())
+}
+
+fn print_hunt_table(report: &HuntReport, top_k: usize) {
+    println!(
+        "{:<4} | {:<10} | {:>6} | {:<20} | {:<16} | {:>6} | {:>5} | {:>5} | {:>5} | {:>4} | {:>3} | {:<12}",
+        "RANK",
+        "SEED",
+        "SCORE",
+        "CLASS",
+        "WINNER",
+        "TIME",
+        "1ST",
+        "HP%",
+        "PARRY",
+        "HIT",
+        "ULT",
+        "HASH"
+    );
+    println!("{}", "-".repeat(122));
+
+    for (idx, seed_report) in report.top_reports(top_k).iter().enumerate() {
+        let winner = seed_report.winner_id.as_deref().unwrap_or("-");
+        let first_contact = seed_report
+            .first_contact_secs
+            .map_or_else(|| "-".to_owned(), |t| format!("{t:.1}s"));
+        let hash_prefix = seed_report
+            .final_state_hash
+            .get(..12)
+            .unwrap_or(&seed_report.final_state_hash);
+        println!(
+            "{:<4} | {:<10} | {:>6.2} | {:<20} | {:<16} | {:>5.1}s | {:>5} | {:>4.0}% | {:>5} | {:>4} | {:>3} | {:<12}",
+            idx + 1,
+            seed_report.seed,
+            seed_report.clutch_score,
+            seed_report.classification.label(),
+            winner,
+            seed_report.duration_secs,
+            first_contact,
+            seed_report.winner_hp_ratio * 100.0,
+            seed_report.total_parries,
+            seed_report.total_impacts,
+            seed_report.ultimate_activations,
+            hash_prefix
+        );
+    }
 }
 
 struct RenderArgs {

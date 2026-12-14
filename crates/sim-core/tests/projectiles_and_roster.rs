@@ -427,26 +427,28 @@ fn decagon_arena_applies_matchup_obstacle_rules_scaled_hp_and_determinism()
         }
     }
 
-    // 3. Seed Hunter pacing ranks 35-45s duels strictly higher than 15s duels.
+    // 3. Seed Hunter Shorts pacing ranks 25.0-30.5s duels strictly higher than 15s and 40s duels.
     let base_input = ScoreInput {
         has_winner: true,
         winner_hp_ratio: 0.15,
         duration_secs: 15.0,
         max_duration_secs: 90.0,
+        first_contact_secs: Some(1.0),
         total_parries: 8,
         total_impacts: 10,
         script_warning_count: 0,
         ultimate_activations: 2,
         winner_comeback_ultimate: false,
+        ..ScoreInput::default()
     };
     let (short_score, _) = score_and_classify(&base_input);
     let (ideal_score, _) = score_and_classify(&ScoreInput {
-        duration_secs: 40.0,
+        duration_secs: 28.0,
         ..base_input
     });
     assert!(
         ideal_score > short_score,
-        "40s Shorts pacing ({ideal_score}) must score higher than 15s ({short_score})"
+        "28s Shorts pacing ({ideal_score}) must score higher than 15s ({short_score})"
     );
 
     Ok(())
