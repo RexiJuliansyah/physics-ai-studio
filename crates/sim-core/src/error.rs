@@ -136,6 +136,15 @@ pub enum SimError {
         /// Comma-separated list of valid starter weapon IDs.
         available: String,
     },
+
+    /// A tournament configuration contained an invalid field or seeding constraint violation.
+    #[error("invalid tournament configuration `{field}`: {reason}")]
+    InvalidTournamentConfig {
+        /// Name of the invalid tournament configuration field.
+        field: &'static str,
+        /// Explanation of why the field failed validation.
+        reason: String,
+    },
 }
 
 const _: () = {

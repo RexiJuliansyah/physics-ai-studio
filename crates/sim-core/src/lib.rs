@@ -8,6 +8,7 @@ pub mod projectile;
 pub mod schema;
 pub mod script;
 pub mod snapshot;
+pub mod tournament;
 pub mod units;
 pub mod weapons;
 pub mod world;
@@ -51,6 +52,12 @@ pub use script::{
 };
 pub use snapshot::{
     BodySnapshot, MatchStats, PrefabSnapshot, RenderSnapshot, ScriptDiagnostic, SimEvent,
+};
+pub use tournament::{
+    DEFAULT_TOURNAMENT_MAX_ATTEMPTS, DEFAULT_TOURNAMENT_MAX_DURATION_SECS,
+    DEFAULT_TOURNAMENT_MIN_DURATION_SECS, GrandFinalFormat, MAX_TOURNAMENT_MATCH_DURATION_SECS,
+    MatchRecord, SeedHuntParams, TOURNAMENT_ENTRANT_COUNT, TournamentBracket, TournamentConfig,
+    TournamentRound, TournamentStats, tournament_config_schema,
 };
 pub use units::{
     DEFAULT_ARENA_HEIGHT_METERS, DEFAULT_ARENA_WIDTH_METERS, FIXED_DT, MAX_ANGULAR_SPEED,
