@@ -57,7 +57,8 @@ pub use tournament::{
     DEFAULT_TOURNAMENT_MAX_ATTEMPTS, DEFAULT_TOURNAMENT_MAX_DURATION_SECS,
     DEFAULT_TOURNAMENT_MIN_DURATION_SECS, GrandFinalFormat, MAX_TOURNAMENT_MATCH_DURATION_SECS,
     MatchRecord, SeedHuntParams, TOURNAMENT_ENTRANT_COUNT, TournamentBracket, TournamentConfig,
-    TournamentRound, TournamentStats, tournament_config_schema,
+    TournamentRound, TournamentStats, derive_candidate_seed, run_tournament,
+    run_tournament_with_max_ticks, tournament_config_schema,
 };
 pub use units::{
     DEFAULT_ARENA_HEIGHT_METERS, DEFAULT_ARENA_WIDTH_METERS, FIXED_DT, MAX_ANGULAR_SPEED,

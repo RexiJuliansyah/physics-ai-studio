@@ -384,11 +384,29 @@ where
     })
 }
 
+/// Extended single-seed evaluation telemetry used internally by the tournament auto-seed hunter.
+pub(crate) struct EvaluatedSeed {
+    /// Standard Seed Hunter report for this seed.
+    pub report: SeedReport,
+    /// Deterministic tie-break winner ID if `report.winner_id` is `None` (timeout/draw).
+    pub tiebreak_winner_id: String,
+    /// Remaining HP ratio (`0.0..=1.0`) of `tiebreak_winner_id`.
+    pub tiebreak_winner_hp_ratio: f32,
+}
+
 fn evaluate_seed(
     compiled: &CompiledMatch,
     seed: u64,
     max_ticks: u64,
 ) -> Result<SeedReport, SimError> {
+    Ok(evaluate_seed_detailed(compiled, seed, max_ticks)?.report)
+}
+
+pub(crate) fn evaluate_seed_detailed(
+    compiled: &CompiledMatch,
+    seed: u64,
+    max_ticks: u64,
+) -> Result<EvaluatedSeed, SimError> {
     let mut world = SimulationWorld::from_compiled(compiled, seed)?;
     let mut last_snapshot = world.snapshot();
     let mut script_warning_count: u32 = 0;
@@ -432,6 +450,11 @@ fn evaluate_seed(
         None => 0.0,
     };
 
+    let (tiebreak_winner_id, tiebreak_winner_hp_ratio) = match &winner_id {
+        Some(winner) => (winner.clone(), winner_hp_ratio),
+        None => resolve_draw_tiebreak(compiled, &last_snapshot),
+    };
+
     let finished_tick = last_snapshot.tick;
     let duration_secs = sanitize_finite(last_snapshot.elapsed_secs, 0.0, f32::MAX).unwrap_or(0.0);
     #[allow(clippy::cast_precision_loss)]
@@ -449,21 +472,69 @@ fn evaluate_seed(
         winner_comeback_ultimate,
     });
 
-    Ok(SeedReport {
-        seed,
-        winner_id,
-        finished_tick,
-        duration_secs,
-        winner_hp_ratio,
-        total_parries: last_snapshot.stats.total_parries,
-        total_impacts: last_snapshot.stats.total_impacts,
-        total_hazard_hits: last_snapshot.stats.total_hazard_hits,
-        ultimate_activations: last_snapshot.stats.total_ultimate_activations,
-        script_warning_count,
-        clutch_score,
-        classification,
-        final_state_hash: last_snapshot.state_hash_sha256(),
+    Ok(EvaluatedSeed {
+        report: SeedReport {
+            seed,
+            winner_id,
+            finished_tick,
+            duration_secs,
+            winner_hp_ratio,
+            total_parries: last_snapshot.stats.total_parries,
+            total_impacts: last_snapshot.stats.total_impacts,
+            total_hazard_hits: last_snapshot.stats.total_hazard_hits,
+            ultimate_activations: last_snapshot.stats.total_ultimate_activations,
+            script_warning_count,
+            clutch_score,
+            classification,
+            final_state_hash: last_snapshot.state_hash_sha256(),
+        },
+        tiebreak_winner_id,
+        tiebreak_winner_hp_ratio,
     })
+}
+
+fn resolve_draw_tiebreak(
+    compiled: &CompiledMatch,
+    last_snapshot: &crate::snapshot::RenderSnapshot,
+) -> (String, f32) {
+    let mut best: Option<(String, f32, f32, usize)> = None;
+    for (order_idx, contestant) in compiled.config().contestants.iter().enumerate() {
+        let (hp_ratio, dmg_dealt) = last_snapshot
+            .bodies
+            .iter()
+            .find(|body| body.id == contestant.id)
+            .map_or((0.0, 0.0), |body| {
+                let ratio = if body.max_hp > 0.0 {
+                    sanitize_finite(body.hp / body.max_hp, 0.0, 1.0).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let dmg = sanitize_finite(body.damage_dealt, 0.0, f32::MAX).unwrap_or(0.0);
+                (ratio, dmg)
+            });
+        let replace = match &best {
+            None => true,
+            Some((_, best_ratio, best_dmg, best_idx)) => hp_ratio
+                .total_cmp(best_ratio)
+                .then_with(|| dmg_dealt.total_cmp(best_dmg))
+                .then_with(|| best_idx.cmp(&order_idx))
+                .is_gt(),
+        };
+        if replace {
+            best = Some((contestant.id.clone(), hp_ratio, dmg_dealt, order_idx));
+        }
+    }
+    best.map_or_else(
+        || {
+            let fallback_id = compiled
+                .config()
+                .contestants
+                .first()
+                .map_or_else(String::new, |c| c.id.clone());
+            (fallback_id, 0.0)
+        },
+        |(id, ratio, _, _)| (id, ratio),
+    )
 }
 
 fn sort_reports_deterministically(reports: &mut [SeedReport]) {

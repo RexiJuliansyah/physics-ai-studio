@@ -1,0 +1,21 @@
+{
+  "title": "Season 1 Championship",
+  "tournament_seed": 202601,
+  "ultimates": true,
+  "grand_final_format": "bo3",
+  "entrants": [
+    "demon_katana",
+    "dragon_slayer",
+    "executioner_axe",
+    "primal_spear",
+    "aegis_shield",
+    "colosseum_gladius",
+    "titan_bow",
+    "arcane_wand"
+  ],
+  "seed_hunt": {
+    "min_duration_secs": 35.0,
+    "max_duration_secs": 45.0,
+    "max_attempts": 48
+  }
+}

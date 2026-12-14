@@ -1,7 +1,14 @@
 //! Unit and integration tests for Milestone 5.5 Tournament mode (`sim-core::tournament`).
 
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+
 use sim_core::{
-    GrandFinalFormat, SeedHuntParams, SimError, TournamentConfig, tournament_config_schema,
+    GrandFinalFormat, SeedHuntParams, SimError, TournamentConfig, TournamentRound,
+    derive_candidate_seed, run_tournament, run_tournament_with_max_ticks,
+    tournament_config_schema,
 };
 
 fn valid_entrants() -> Vec<String> {
@@ -175,5 +182,193 @@ fn tournament_config_schema_serializes_with_expected_properties()
     ] {
         assert!(json.contains(field), "schema missing field `{field}`");
     }
+    Ok(())
+}
+
+#[test]
+fn derive_candidate_seed_is_deterministic_and_unique_across_slots() {
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    for round in 0..3_u32 {
+        for match_idx in 0..4_u32 {
+            for game in 0..3_u32 {
+                for attempt in 0..8_u32 {
+                    let s1 = derive_candidate_seed(202_601, round, match_idx, game, attempt);
+                    let s2 = derive_candidate_seed(202_601, round, match_idx, game, attempt);
+                    assert_eq!(s1, s2);
+                    assert!(
+                        seen.insert(s1),
+                        "collision at ({round}, {match_idx}, {game}, {attempt})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tournament_runner_bo3_is_deterministic_and_stops_at_two_wins()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cfg = TournamentConfig {
+        title: "Determinism Cup".to_owned(),
+        tournament_seed: 77_701,
+        ultimates: true,
+        grand_final_format: GrandFinalFormat::Bo3,
+        entrants: valid_entrants(),
+        seed_hunt: SeedHuntParams {
+            min_duration_secs: 35.0,
+            max_duration_secs: 45.0,
+            max_attempts: 3,
+        },
+    };
+
+    let cfg_a = cfg.clone();
+    let cfg_b = cfg.clone();
+    let handle_a = thread::spawn(move || run_tournament_with_max_ticks(&cfg_a, Some(1_800)));
+    let handle_b = thread::spawn(move || run_tournament_with_max_ticks(&cfg_b, Some(1_800)));
+
+    let bracket_a = handle_a.join().map_err(|_| "thread A panicked")??;
+    let bracket_b = handle_b.join().map_err(|_| "thread B panicked")??;
+    assert_eq!(bracket_a, bracket_b);
+    assert_eq!(bracket_a.config_hash, cfg.canonical_hash_sha256());
+
+    // Bracket wiring checks: QF1..4 -> SF1..2 -> GF (2 or 3 games).
+    let qf: Vec<_> = bracket_a
+        .matches
+        .iter()
+        .filter(|m| m.round == TournamentRound::Quarterfinal)
+        .collect();
+    let sf: Vec<_> = bracket_a
+        .matches
+        .iter()
+        .filter(|m| m.round == TournamentRound::Semifinal)
+        .collect();
+    let gf: Vec<_> = bracket_a
+        .matches
+        .iter()
+        .filter(|m| m.round == TournamentRound::GrandFinal)
+        .collect();
+
+    assert_eq!(qf.len(), 4);
+    assert_eq!(sf.len(), 2);
+    assert!((2..=3).contains(&gf.len()), "BO3 GF must play 2 or 3 games");
+    assert_eq!(sf[0].left_id, qf[0].winner_id);
+    assert_eq!(sf[0].right_id, qf[1].winner_id);
+    assert_eq!(sf[1].left_id, qf[2].winner_id);
+    assert_eq!(sf[1].right_id, qf[3].winner_id);
+    assert_eq!(gf[0].left_id, sf[0].winner_id);
+    assert_eq!(gf[0].right_id, sf[1].winner_id);
+
+    let (mut lw, mut rw) = (0_u8, 0_u8);
+    for (idx, game) in gf.iter().enumerate() {
+        assert_eq!(game.match_label, format!("GF-G{}", idx + 1));
+        if game.winner_id == game.left_id {
+            lw += 1;
+        } else {
+            assert_eq!(game.winner_id, game.right_id);
+            rw += 1;
+        }
+        assert_eq!(game.series_score, Some((lw, rw)));
+        if idx + 1 < gf.len() {
+            assert!(lw < 2 && rw < 2, "BO3 must stop once a fighter hits 2 wins");
+        }
+    }
+    assert!(lw == 2 || rw == 2);
+    assert_eq!(bracket_a.grand_final_score, Some((lw, rw)));
+    let expected_champ = if lw == 2 {
+        &gf[0].left_id
+    } else {
+        &gf[0].right_id
+    };
+    assert_eq!(&bracket_a.champion_id, expected_champ);
+    assert_ne!(bracket_a.champion_id, bracket_a.runner_up_id);
+
+    // Aggregate stats consistency.
+    assert_eq!(
+        usize::try_from(bracket_a.stats.total_matches)?,
+        bracket_a.matches.len()
+    );
+    let sum_parries: u32 = bracket_a.matches.iter().map(|m| m.parries).sum();
+    let sum_hits: u32 = bracket_a.matches.iter().map(|m| m.hits).sum();
+    let sum_ults: u32 = bracket_a.matches.iter().map(|m| m.ultimates).sum();
+    assert_eq!(bracket_a.stats.total_parries, sum_parries);
+    assert_eq!(bracket_a.stats.total_hits, sum_hits);
+    assert_eq!(bracket_a.stats.total_ultimates, sum_ults);
+
+    Ok(())
+}
+
+#[test]
+fn tournament_runner_bo1_plays_exactly_seven_matches() -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = TournamentConfig {
+        title: "Quick BO1 Cup".to_owned(),
+        tournament_seed: 10_001,
+        ultimates: false,
+        grand_final_format: GrandFinalFormat::Bo1,
+        entrants: valid_entrants(),
+        seed_hunt: SeedHuntParams {
+            min_duration_secs: 35.0,
+            max_duration_secs: 45.0,
+            max_attempts: 2,
+        },
+    };
+
+    let bracket = run_tournament_with_max_ticks(&cfg, Some(1_200))?;
+    assert_eq!(bracket.matches.len(), 7);
+    assert!(bracket.matches.iter().all(|m| m.series_score.is_none()));
+    assert_eq!(bracket.grand_final_score, None);
+    assert_eq!(bracket.stats.total_ultimates, 0);
+    assert_eq!(
+        bracket.matches.last().map(|m| m.match_label.as_str()),
+        Some("GF")
+    );
+    Ok(())
+}
+
+#[test]
+fn tournament_runner_handles_all_draws_with_deterministic_tiebreak()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cfg = TournamentConfig {
+        title: "Stalemate Tiebreak Cup".to_owned(),
+        tournament_seed: 99_999,
+        ultimates: true,
+        grand_final_format: GrandFinalFormat::Bo3,
+        entrants: valid_entrants(),
+        seed_hunt: SeedHuntParams {
+            min_duration_secs: 35.0,
+            max_duration_secs: 45.0,
+            max_attempts: 2,
+        },
+    };
+
+    // 5 ticks (0.08s) guarantees zero KOs across every candidate; tiebreak must remain deterministic.
+    let a = run_tournament_with_max_ticks(&cfg, Some(5))?;
+    let b = run_tournament_with_max_ticks(&cfg, Some(5))?;
+    assert_eq!(a, b);
+    assert!(a.matches.len() == 8 || a.matches.len() == 9);
+    for m in &a.matches {
+        assert!(m.winner_id == m.left_id || m.winner_id == m.right_id);
+        assert!(m.winner_hp_pct.is_finite());
+        assert!((0.0..=100.0).contains(&m.winner_hp_pct));
+    }
+    // Verify `run_tournament` symbol is exported and validates bad configs without panicking.
+    let mut bad = cfg;
+    bad.entrants.pop();
+    assert!(run_tournament(&bad).is_err());
+    Ok(())
+}
+
+#[test]
+fn season1_tournament_config_file_is_valid() -> Result<(), Box<dyn std::error::Error>> {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let path = workspace_root.join("configs/season1_tournament.json");
+    let raw = fs::read_to_string(&path)?;
+    let cfg: TournamentConfig = serde_json::from_str(&raw)?;
+    cfg.validate()?;
+    assert_eq!(cfg.grand_final_format, GrandFinalFormat::Bo3);
+    assert!(cfg.ultimates);
+    assert_eq!(cfg.entrants.len(), 8);
     Ok(())
 }

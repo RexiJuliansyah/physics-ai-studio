@@ -1,14 +1,18 @@
 //! Deterministic 8-weapon single-elimination tournament schemas, validation, and bracket models.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 
+use rayon::prelude::*;
 use schemars::{JsonSchema, Schema, schema_for};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::SimError;
-use crate::weapons::starter_weapon_catalog;
+use crate::hunter::{CompiledMatch, EvaluatedSeed, evaluate_seed_detailed};
+use crate::units::FIXED_DT;
+use crate::weapons::{build_duel_match, starter_weapon_catalog};
 
 /// Exact number of unique weapon entrants required for a tournament bracket.
 pub const TOURNAMENT_ENTRANT_COUNT: usize = 8;
@@ -401,4 +405,403 @@ pub struct TournamentBracket {
 #[must_use]
 pub fn tournament_config_schema() -> Schema {
     schema_for!(TournamentConfig)
+}
+
+/// Deterministically derives a candidate simulation seed for a specific tournament slot and attempt.
+///
+/// Uses domain-separated SHA-256 over `(tournament_seed, round_index, match_index, game_index, attempt)`
+/// so seeds across rounds, matches, BO3 games, and attempts have zero correlation and remain
+/// bit-identical across platforms and thread schedules.
+#[must_use]
+pub fn derive_candidate_seed(
+    tournament_seed: u64,
+    round_index: u32,
+    match_index: u32,
+    game_index: u32,
+    attempt: u32,
+) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sim-core:tournament-seed:v1\0");
+    hasher.update(tournament_seed.to_le_bytes());
+    hasher.update(round_index.to_le_bytes());
+    hasher.update(match_index.to_le_bytes());
+    hasher.update(game_index.to_le_bytes());
+    hasher.update(attempt.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 8];
+    if let Some(prefix) = digest.get(..8) {
+        bytes.copy_from_slice(prefix);
+    }
+    u64::from_le_bytes(bytes)
+}
+
+/// Runs a complete deterministic 8-weapon single-elimination tournament (with BO3 or BO1 Grand Final)
+/// using the parallel headless auto-seed hunter for every match.
+///
+/// # Errors
+/// Returns [`SimError`] if `config` fails validation or any underlying match simulation fails to
+/// compile or initialize.
+pub fn run_tournament(config: &TournamentConfig) -> Result<TournamentBracket, SimError> {
+    run_tournament_with_max_ticks(config, None)
+}
+
+/// Runs a complete deterministic tournament with an optional per-match tick cap override
+/// (primarily useful for fast smoke tests and regression harnesses).
+///
+/// # Errors
+/// Returns [`SimError`] if `config` fails validation, `max_ticks_override` is `Some(0)`, or any
+/// underlying match simulation fails to compile or initialize.
+#[allow(clippy::too_many_lines)]
+pub fn run_tournament_with_max_ticks(
+    config: &TournamentConfig,
+    max_ticks_override: Option<u64>,
+) -> Result<TournamentBracket, SimError> {
+    config.validate()?;
+    if let Some(0) = max_ticks_override {
+        return Err(SimError::InvalidTournamentConfig {
+            field: "max_ticks",
+            reason: "max_ticks override must be at least 1".to_owned(),
+        });
+    }
+
+    let entrants_array: [String; TOURNAMENT_ENTRANT_COUNT] =
+        config
+            .entrants
+            .clone()
+            .try_into()
+            .map_err(|_| SimError::InvalidTournamentConfig {
+                field: "entrants",
+                reason: format!("expected exactly {TOURNAMENT_ENTRANT_COUNT} weapon entrants"),
+            })?;
+
+    let mut matches: Vec<MatchRecord> = Vec::with_capacity(9);
+
+    // 1. Quarterfinals (QF1..QF4)
+    let mut qf_winners: Vec<String> = Vec::with_capacity(4);
+    for qf_idx in 0..4_usize {
+        let left_id = entrants_array
+            .get(qf_idx * 2)
+            .ok_or_else(|| SimError::InvalidTournamentConfig {
+                field: "entrants",
+                reason: "missing quarterfinal left entrant".to_owned(),
+            })?;
+        let right_id = entrants_array.get(qf_idx * 2 + 1).ok_or_else(|| {
+            SimError::InvalidTournamentConfig {
+                field: "entrants",
+                reason: "missing quarterfinal right entrant".to_owned(),
+            }
+        })?;
+        let match_index = u32::try_from(qf_idx).unwrap_or(0);
+        let record = hunt_and_play_match(
+            config,
+            TournamentRound::Quarterfinal,
+            match_index,
+            0,
+            format!("QF{}", qf_idx + 1),
+            left_id,
+            right_id,
+            None,
+            max_ticks_override,
+        )?;
+        qf_winners.push(record.winner_id.clone());
+        matches.push(record);
+    }
+
+    // 2. Semifinals (SF1 = QF1 vs QF2, SF2 = QF3 vs QF4)
+    let mut sf_winners: Vec<String> = Vec::with_capacity(2);
+    for sf_idx in 0..2_usize {
+        let left_id =
+            qf_winners
+                .get(sf_idx * 2)
+                .ok_or_else(|| SimError::InvalidTournamentConfig {
+                    field: "entrants",
+                    reason: "missing semifinal left finalist".to_owned(),
+                })?;
+        let right_id = qf_winners.get(sf_idx * 2 + 1).ok_or_else(|| {
+            SimError::InvalidTournamentConfig {
+                field: "entrants",
+                reason: "missing semifinal right finalist".to_owned(),
+            }
+        })?;
+        let match_index = u32::try_from(sf_idx).unwrap_or(0);
+        let record = hunt_and_play_match(
+            config,
+            TournamentRound::Semifinal,
+            match_index,
+            0,
+            format!("SF{}", sf_idx + 1),
+            left_id,
+            right_id,
+            None,
+            max_ticks_override,
+        )?;
+        sf_winners.push(record.winner_id.clone());
+        matches.push(record);
+    }
+
+    // 3. Grand Final (BO3 or BO1)
+    let gf_left = sf_winners
+        .first()
+        .ok_or_else(|| SimError::InvalidTournamentConfig {
+            field: "entrants",
+            reason: "missing grand final left finalist".to_owned(),
+        })?
+        .clone();
+    let gf_right = sf_winners
+        .get(1)
+        .ok_or_else(|| SimError::InvalidTournamentConfig {
+            field: "entrants",
+            reason: "missing grand final right finalist".to_owned(),
+        })?
+        .clone();
+
+    let wins_needed = config.grand_final_format.wins_required();
+    let max_games = config.grand_final_format.max_games();
+    let mut left_wins: u8 = 0;
+    let mut right_wins: u8 = 0;
+
+    for game_idx in 0..max_games {
+        let label = match config.grand_final_format {
+            GrandFinalFormat::Bo3 => format!("GF-G{}", game_idx + 1),
+            GrandFinalFormat::Bo1 => "GF".to_owned(),
+        };
+        let mut record = hunt_and_play_match(
+            config,
+            TournamentRound::GrandFinal,
+            0,
+            u32::from(game_idx),
+            label,
+            &gf_left,
+            &gf_right,
+            None,
+            max_ticks_override,
+        )?;
+        if record.winner_id == gf_left {
+            left_wins = left_wins.saturating_add(1);
+        } else {
+            right_wins = right_wins.saturating_add(1);
+        }
+        if config.grand_final_format == GrandFinalFormat::Bo3 {
+            record.series_score = Some((left_wins, right_wins));
+        }
+        matches.push(record);
+        if left_wins >= wins_needed || right_wins >= wins_needed {
+            break;
+        }
+    }
+
+    let (champion_id, runner_up_id) = if left_wins >= right_wins {
+        (gf_left, gf_right)
+    } else {
+        (gf_right, gf_left)
+    };
+    let grand_final_score = match config.grand_final_format {
+        GrandFinalFormat::Bo3 => Some((left_wins, right_wins)),
+        GrandFinalFormat::Bo1 => None,
+    };
+    let stats = compute_tournament_stats(&matches);
+
+    Ok(TournamentBracket {
+        title: config.title.trim().to_owned(),
+        tournament_seed: config.tournament_seed,
+        ultimates: config.ultimates,
+        grand_final_format: config.grand_final_format,
+        entrants: entrants_array,
+        config_hash: config.canonical_hash_sha256(),
+        matches,
+        champion_id,
+        runner_up_id,
+        grand_final_score,
+        stats,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hunt_and_play_match(
+    config: &TournamentConfig,
+    round: TournamentRound,
+    match_index: u32,
+    game_index: u32,
+    match_label: String,
+    left_id: &str,
+    right_id: &str,
+    series_score: Option<(u8, u8)>,
+    max_ticks_override: Option<u64>,
+) -> Result<MatchRecord, SimError> {
+    let mut match_cfg = build_duel_match(0, left_id, right_id)?;
+    match_cfg.rules.ultimates_enabled = config.ultimates;
+    let compiled = CompiledMatch::try_new(&match_cfg)?;
+    let max_ticks =
+        max_ticks_override.unwrap_or_else(|| default_max_ticks(match_cfg.max_duration_secs));
+
+    let attempts = config.seed_hunt.max_attempts;
+    let round_index = round.round_index();
+    let mut candidates: Vec<(u32, EvaluatedSeed)> = (0..attempts)
+        .into_par_iter()
+        .map(|attempt| {
+            let seed = derive_candidate_seed(
+                config.tournament_seed,
+                round_index,
+                match_index,
+                game_index,
+                attempt,
+            );
+            let evaluated = evaluate_seed_detailed(&compiled, seed, max_ticks)?;
+            Ok((attempt, evaluated))
+        })
+        .collect::<Result<Vec<(u32, EvaluatedSeed)>, SimError>>()?;
+
+    let min_dur = config.seed_hunt.min_duration_secs;
+    let max_dur = config.seed_hunt.max_duration_secs;
+    candidates.sort_by(|(attempt_a, eval_a), (attempt_b, eval_b)| {
+        compare_candidates(
+            *attempt_a, eval_a, *attempt_b, eval_b, min_dur, max_dur,
+        )
+    });
+
+    let (_, best) =
+        candidates
+            .into_iter()
+            .next()
+            .ok_or_else(|| SimError::InvalidTournamentConfig {
+                field: "seed_hunt",
+                reason: "max_attempts must evaluate at least one candidate".to_owned(),
+            })?;
+
+    let (winner_id, winner_hp_ratio) = match best.report.winner_id {
+        Some(winner) => (winner, best.report.winner_hp_ratio),
+        None => (best.tiebreak_winner_id, best.tiebreak_winner_hp_ratio),
+    };
+    let winner_hp_pct = (winner_hp_ratio * 100.0).clamp(0.0, 100.0);
+
+    Ok(MatchRecord {
+        round,
+        match_label,
+        left_id: left_id.to_owned(),
+        right_id: right_id.to_owned(),
+        winner_id,
+        seed: best.report.seed,
+        duration_secs: best.report.duration_secs,
+        parries: best.report.total_parries,
+        hits: best.report.total_impacts,
+        ultimates: best.report.ultimate_activations,
+        winner_hp_pct,
+        series_score,
+        clutch_score: best.report.clutch_score,
+        attempts_evaluated: attempts,
+        final_state_hash: best.report.final_state_hash,
+    })
+}
+
+fn candidate_tier(eval: &EvaluatedSeed, min_dur: f32, max_dur: f32) -> u8 {
+    if eval.report.winner_id.is_some() {
+        u8::from(!(min_dur..=max_dur).contains(&eval.report.duration_secs))
+    } else {
+        2
+    }
+}
+
+fn distance_to_window(duration: f32, min_dur: f32, max_dur: f32) -> f32 {
+    if duration < min_dur {
+        min_dur - duration
+    } else if duration > max_dur {
+        duration - max_dur
+    } else {
+        0.0
+    }
+}
+
+fn compare_candidates(
+    attempt_a: u32,
+    eval_a: &EvaluatedSeed,
+    attempt_b: u32,
+    eval_b: &EvaluatedSeed,
+    min_dur: f32,
+    max_dur: f32,
+) -> Ordering {
+    let tier_a = candidate_tier(eval_a, min_dur, max_dur);
+    let tier_b = candidate_tier(eval_b, min_dur, max_dur);
+    tier_a
+        .cmp(&tier_b)
+        .then_with(|| match tier_a {
+            0 => eval_b
+                .report
+                .clutch_score
+                .total_cmp(&eval_a.report.clutch_score)
+                .then_with(|| eval_b.report.total_parries.cmp(&eval_a.report.total_parries)),
+            1 => {
+                let dist_a = distance_to_window(eval_a.report.duration_secs, min_dur, max_dur);
+                let dist_b = distance_to_window(eval_b.report.duration_secs, min_dur, max_dur);
+                dist_a
+                    .total_cmp(&dist_b)
+                    .then_with(|| {
+                        eval_b
+                            .report
+                            .clutch_score
+                            .total_cmp(&eval_a.report.clutch_score)
+                    })
+                    .then_with(|| eval_b.report.total_parries.cmp(&eval_a.report.total_parries))
+            }
+            _ => eval_b
+                .report
+                .total_impacts
+                .cmp(&eval_a.report.total_impacts)
+                .then_with(|| {
+                    eval_b
+                        .report
+                        .clutch_score
+                        .total_cmp(&eval_a.report.clutch_score)
+                }),
+        })
+        .then_with(|| attempt_a.cmp(&attempt_b))
+        .then_with(|| eval_a.report.seed.cmp(&eval_b.report.seed))
+}
+
+fn compute_tournament_stats(matches: &[MatchRecord]) -> TournamentStats {
+    let mut total_parries: u32 = 0;
+    let mut total_hits: u32 = 0;
+    let mut total_ultimates: u32 = 0;
+    let mut fastest: Option<&MatchRecord> = None;
+
+    for record in matches {
+        total_parries = total_parries.saturating_add(record.parries);
+        total_hits = total_hits.saturating_add(record.hits);
+        total_ultimates = total_ultimates.saturating_add(record.ultimates);
+        let is_faster = match fastest {
+            None => true,
+            Some(prev) => record.duration_secs.total_cmp(&prev.duration_secs).is_lt(),
+        };
+        if is_faster {
+            fastest = Some(record);
+        }
+    }
+
+    let (fastest_ko_secs, fastest_ko_match_label, fastest_ko_winner_id) =
+        fastest.map_or_else(
+            || (0.0, String::new(), String::new()),
+            |m| (m.duration_secs, m.match_label.clone(), m.winner_id.clone()),
+        );
+
+    TournamentStats {
+        total_matches: u32::try_from(matches.len()).unwrap_or(u32::MAX),
+        total_parries,
+        total_hits,
+        total_ultimates,
+        fastest_ko_secs,
+        fastest_ko_match_label,
+        fastest_ko_winner_id,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn default_max_ticks(max_duration_secs: f32) -> u64 {
+    if !max_duration_secs.is_finite() || max_duration_secs <= 0.0 {
+        return 5_400;
+    }
+    let ticks = (max_duration_secs / FIXED_DT).round();
+    if !ticks.is_finite() || ticks < 1.0 {
+        1
+    } else {
+        ticks as u64
+    }
 }
