@@ -702,7 +702,8 @@ impl MeshBuilder {
         }
     }
 
-    fn push_screen_quad(&mut self, cam: Camera2D, pts: [[f32; 2]; 4], color: LinearColor) {
+    /// Draws a filled convex quadrilateral in screen pixel coordinates (`+Y` down).
+    pub fn push_screen_quad(&mut self, cam: Camera2D, pts: [[f32; 2]; 4], color: LinearColor) {
         let mut idx = [0_u32; 4];
         for (slot, pt) in idx.iter_mut().zip(pts) {
             *slot = self.push_ndc_vertex(cam.screen_px_to_ndc(pt), color);
@@ -711,7 +712,8 @@ impl MeshBuilder {
         self.push_triangle(idx[0], idx[2], idx[3]);
     }
 
-    fn push_screen_segment(
+    /// Draws a straight line segment with explicit pixel thickness in screen space (`+Y` down).
+    pub fn push_screen_segment(
         &mut self,
         cam: Camera2D,
         a_px: [f32; 2],
@@ -731,6 +733,45 @@ impl MeshBuilder {
         ];
         let angle = dy.atan2(dx);
         self.push_screen_oriented_rect(cam, mid, len * 0.5, thickness_px * 0.5, angle, color);
+    }
+
+    /// Draws a circular ring (annulus) in screen pixel coordinates (`+Y` down).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_screen_ring(
+        &mut self,
+        cam: Camera2D,
+        center_px: [f32; 2],
+        inner_radius_px: f32,
+        outer_radius_px: f32,
+        segments: u16,
+        color: LinearColor,
+    ) {
+        let segs = segments.max(8);
+        if outer_radius_px <= inner_radius_px || outer_radius_px <= 0.0 {
+            return;
+        }
+        let inner_r = inner_radius_px.max(0.0);
+        let base = self.vertex_count;
+        for i in 0..segs {
+            let angle = (f32::from(i) / f32::from(segs)) * TAU;
+            let (s, c) = angle.sin_cos();
+            let inner = [center_px[0] + c * inner_r, center_px[1] + s * inner_r];
+            let outer = [
+                center_px[0] + c * outer_radius_px,
+                center_px[1] + s * outer_radius_px,
+            ];
+            self.push_ndc_vertex(cam.screen_px_to_ndc(inner), color);
+            self.push_ndc_vertex(cam.screen_px_to_ndc(outer), color);
+        }
+        for i in 0..u32::from(segs) {
+            let next = (i + 1) % u32::from(segs);
+            let i0 = base + i * 2;
+            let o0 = i0 + 1;
+            let i1 = base + next * 2;
+            let o1 = i1 + 1;
+            self.push_triangle(i0, o0, o1);
+            self.push_triangle(i0, o1, i1);
+        }
     }
 
     fn push_screen_pentagon(&mut self, cam: Camera2D, pts: [[f32; 2]; 5], color: LinearColor) {
@@ -2289,11 +2330,15 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
         ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
-        '-' | '_' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '-' | '_' | '\u{2013}' | '\u{2014}' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
         '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         _ => [0x00; 7],
     }
 }

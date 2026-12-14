@@ -27,6 +27,8 @@ pub const ON_SURFACE_MUTED: LinearColor = srgb_hex(0x9A, 0xA3, 0xB0, 1.0);
 pub const PRIMARY: LinearColor = srgb_hex(0xD9, 0x9B, 0x4E, 1.0);
 /// Brighter forged amber highlight (`#E6AD63`).
 pub const PRIMARY_HOVER: LinearColor = srgb_hex(0xE6, 0xAD, 0x63, 1.0);
+/// Dark ink text over `PRIMARY` badges and buttons (`#181512`).
+pub const ON_PRIMARY: LinearColor = srgb_hex(0x18, 0x15, 0x12, 1.0);
 /// Tempered slate secondary (`#7A8491`).
 pub const SECONDARY: LinearColor = srgb_hex(0x7A, 0x84, 0x91, 1.0);
 /// Rust terracotta heavy impact / hazard accent (`#C25B3E`).

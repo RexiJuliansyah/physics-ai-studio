@@ -19,8 +19,9 @@ pub mod scene;
 use sim_core::RenderSnapshot;
 
 pub use announcer::{
-    AnnouncerSpec, AnnouncerTrack, INTRO_GAP_SAMPLES, INTRO_START_SAMPLES,
-    KO_TO_WINNER_GAP_SAMPLES, TAIL_FADE_OUT_SAMPLES, WINNER_TO_WINS_GAP_SAMPLES,
+    AnnouncerClipRef, AnnouncerSpec, AnnouncerTrack, CHAMPION_GAP_SAMPLES, CHAMPION_START_SAMPLES,
+    INTRO_GAP_SAMPLES, INTRO_START_SAMPLES, KO_TO_WINNER_GAP_SAMPLES, MatchIntroAnnouncer,
+    SPOTLIGHT_ROUND_GAP_SAMPLES, TAIL_FADE_OUT_SAMPLES, WINNER_TO_WINS_GAP_SAMPLES,
 };
 pub use audio::{
     AUDIO_SAMPLE_RATE, AudioTrack, HEAVY_CRIT_DAMAGE, SAMPLES_PER_TICK, SfxCue, SfxPreview,
@@ -31,7 +32,8 @@ pub use error::RenderError;
 pub use export::{
     DEFAULT_ANNOUNCER_DB, DEFAULT_ANNOUNCER_POST_KO_TICKS, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
     DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, ExportSummary,
-    export_match_to_mp4,
+    SceneAudioOptions, SceneExportSummary, concat_segments_to_mp4, export_custom_scene_to_mp4,
+    export_match_to_mp4, export_match_to_mp4_with_renderer, probe_media_duration_secs,
 };
 pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};

@@ -10,7 +10,7 @@ use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::mesh::{MeshBuilder, VERTEX_STRIDE_BYTES};
 use crate::palette::SURFACE;
-use crate::scene::build_scene_mesh;
+use crate::scene::build_scene_mesh_with_banner;
 
 const INITIAL_VERTEX_BYTES: usize = 512 * 1024;
 const INITIAL_INDEX_BYTES: usize = 256 * 1024;
@@ -210,7 +210,6 @@ impl OffscreenRenderer {
     ///
     /// # Errors
     /// Returns [`RenderError::Readback`] if GPU buffer mapping fails.
-    #[allow(clippy::too_many_lines)]
     pub fn render_frame(
         &mut self,
         arena: &ArenaConfig,
@@ -218,10 +217,56 @@ impl OffscreenRenderer {
         snapshot: &RenderSnapshot,
         fx: &FxState,
     ) -> Result<&[u8], RenderError> {
-        let mut cam = Camera2D::fit_arena(self.config, arena);
-        cam.set_shake(snapshot.tick, fx.shake_intensity);
-        build_scene_mesh(&mut self.mesh, cam, arena, contestants, snapshot, fx);
+        self.render_frame_with_banner(arena, contestants, snapshot, fx, None)
+    }
 
+    /// Renders a single [`RenderSnapshot`] with an optional 16:9 top tournament header banner.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Readback`] if GPU buffer mapping fails.
+    pub fn render_frame_with_banner(
+        &mut self,
+        arena: &ArenaConfig,
+        contestants: &[ContestantConfig],
+        snapshot: &RenderSnapshot,
+        fx: &FxState,
+        match_banner: Option<&str>,
+    ) -> Result<&[u8], RenderError> {
+        let mut cam = if match_banner.is_some() {
+            Camera2D::fit_arena_with_banner(self.config, arena)
+        } else {
+            Camera2D::fit_arena(self.config, arena)
+        };
+        cam.set_shake(snapshot.tick, fx.shake_intensity);
+        build_scene_mesh_with_banner(
+            &mut self.mesh,
+            cam,
+            arena,
+            contestants,
+            snapshot,
+            fx,
+            match_banner,
+        );
+        self.submit_current_mesh_and_readback()
+    }
+
+    /// Renders a custom screen-space scene constructed by `build_fn` into the internal tightly
+    /// packed `RGBA8` frame buffer (`width * height * 4` bytes, padding stripped).
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Readback`] if GPU buffer mapping fails.
+    pub fn render_custom_frame<F>(&mut self, build_fn: F) -> Result<&[u8], RenderError>
+    where
+        F: FnOnce(&mut MeshBuilder, Camera2D),
+    {
+        self.mesh.clear();
+        let cam = Camera2D::screen_only(self.config);
+        build_fn(&mut self.mesh, cam);
+        self.submit_current_mesh_and_readback()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn submit_current_mesh_and_readback(&mut self) -> Result<&[u8], RenderError> {
         let v_bytes = self.mesh.vertex_bytes();
         let i_bytes = self.mesh.index_bytes();
         let index_count = self.mesh.index_count();

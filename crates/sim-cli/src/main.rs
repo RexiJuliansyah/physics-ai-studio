@@ -513,7 +513,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
         sfx_db: args.sfx_db,
         announcer_db: args.announcer_db,
         loudnorm: args.loudnorm,
-        out_path: args.out.clone(),
+        ..ExportOptions::new(aspect, args.out.clone())
     };
 
     let started = Instant::now();

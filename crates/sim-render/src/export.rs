@@ -10,11 +10,13 @@ use std::thread;
 
 use sim_core::{CompiledMatch, ContestantConfig, FIXED_DT, MatchConfig, SimulationWorld};
 
-use crate::announcer::{AnnouncerSpec, AnnouncerTrack};
+use crate::announcer::{AnnouncerSpec, AnnouncerTrack, MatchIntroAnnouncer};
 use crate::audio::AudioTrack;
+use crate::camera::Camera2D;
 use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::gpu::OffscreenRenderer;
+use crate::mesh::MeshBuilder;
 use crate::scene::hud_contestant_order;
 use crate::{AspectRatio, RenderConfig};
 
@@ -69,6 +71,10 @@ pub struct ExportOptions {
     pub announcer_db: f32,
     /// Whether to apply `-14 LUFS` / `-1.0 dBTP` loudness normalization during auto-mix (default `true`).
     pub loudnorm: bool,
+    /// Which intro announcer clip plays at match start (`Matchup`, `FightOnly`, or `Disabled`).
+    pub intro_announcer: MatchIntroAnnouncer,
+    /// Optional 16:9 top tournament header banner drawn above the HUD cards.
+    pub match_banner: Option<String>,
     /// Destination `.mp4` file path.
     pub out_path: PathBuf,
 }
@@ -91,9 +97,53 @@ impl ExportOptions {
             sfx_db: DEFAULT_SFX_DB,
             announcer_db: DEFAULT_ANNOUNCER_DB,
             loudnorm: true,
+            intro_announcer: MatchIntroAnnouncer::Matchup,
+            match_banner: None,
             out_path,
         }
     }
+}
+
+/// Audio mixing options for non-match tournament scenes (`BracketScene`, `SpotlightScene`, `ChampionScene`).
+///
+/// Uses consistent explicit gain staging without single-pass `loudnorm` so short BGM-only scenes
+/// never surge louder than match segments.
+#[derive(Debug, Clone)]
+pub struct SceneAudioOptions {
+    /// Optional background music file path (`.mp3`, `.wav`, `.flac`, `.ogg`).
+    pub bgm_path: Option<PathBuf>,
+    /// Start offset into the BGM track in seconds (`>= 0.0`, default `0.0`).
+    pub bgm_start_secs: f32,
+    /// BGM gain in dB (default `-17.0`).
+    pub bgm_db: f32,
+    /// Announcer track gain in dB (default `0.0`).
+    pub announcer_db: f32,
+}
+
+impl Default for SceneAudioOptions {
+    fn default() -> Self {
+        Self {
+            bgm_path: None,
+            bgm_start_secs: DEFAULT_BGM_START_SECS,
+            bgm_db: DEFAULT_BGM_DB,
+            announcer_db: DEFAULT_ANNOUNCER_DB,
+        }
+    }
+}
+
+/// Summary metadata returned after exporting a custom 60 FPS tournament scene MP4.
+#[derive(Debug, Clone)]
+pub struct SceneExportSummary {
+    /// Destination `.mp4` path written.
+    pub out_path: PathBuf,
+    /// Exact video width in pixels.
+    pub width: u32,
+    /// Exact video height in pixels.
+    pub height: u32,
+    /// Exact number of 60 FPS video frames piped to `ffmpeg`.
+    pub total_frames: u64,
+    /// Exact video duration in seconds (`total_frames / 60.0`).
+    pub duration_secs: f32,
 }
 
 /// Summary metadata returned after a successful deterministic MP4 export.
@@ -157,23 +207,44 @@ struct PreparedTimeline {
 ///
 /// # Errors
 /// Returns [`RenderError`] if validation, WGPU initialization, audio encoding, or `ffmpeg` fails.
-#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub fn export_match_to_mp4(
     config: &MatchConfig,
     seed: u64,
     options: &ExportOptions,
 ) -> Result<ExportSummary, RenderError> {
     validate_export_options(options)?;
+    let render_config = RenderConfig::new(options.aspect);
+    let mut renderer = OffscreenRenderer::try_new(render_config)?;
+    export_match_to_mp4_with_renderer(&mut renderer, config, seed, options)
+}
+
+/// Same as [`export_match_to_mp4`], reusing an existing [`OffscreenRenderer`] whose
+/// `config().aspect` matches `options.aspect` (avoids repeated GPU initialization across
+/// multi-segment tournament exports).
+///
+/// # Errors
+/// Returns [`RenderError`] if validation, aspect matching, audio encoding, or `ffmpeg` fails.
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+pub fn export_match_to_mp4_with_renderer(
+    renderer: &mut OffscreenRenderer,
+    config: &MatchConfig,
+    seed: u64,
+    options: &ExportOptions,
+) -> Result<ExportSummary, RenderError> {
+    validate_export_options(options)?;
+    if renderer.config().aspect != options.aspect {
+        return Err(RenderError::InvalidConfig {
+            field: "aspect",
+            reason: format!(
+                "renderer aspect {:?} does not match export aspect {:?}",
+                renderer.config().aspect,
+                options.aspect
+            ),
+        });
+    }
 
     // Ensure output parent directory exists before doing GPU/FFmpeg work.
-    if let Some(parent) = options.out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| RenderError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
+    ensure_parent_dir(&options.out_path)?;
 
     let max_ticks = options
         .max_ticks
@@ -193,9 +264,8 @@ pub fn export_match_to_mp4(
     let prepared = prepare_timeline_and_audio(config, &compiled, seed, max_ticks, options)?;
 
     // Pass 2 (offscreen WGPU -> ffmpeg stdin pipe): step the exact same `total_frames`.
-    let render_config = RenderConfig::new(options.aspect);
+    let render_config = renderer.config();
     let (width, height) = render_config.dimensions();
-    let mut renderer = OffscreenRenderer::try_new(render_config)?;
 
     let mut ffmpeg_cmd = build_ffmpeg_command(
         width,
@@ -207,23 +277,8 @@ pub fn export_match_to_mp4(
         options,
     );
 
-    let mut child = ffmpeg_cmd.spawn().map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            RenderError::FfmpegNotFound
-        } else {
-            RenderError::FfmpegPipe(format!("failed to spawn ffmpeg: {err}"))
-        }
-    })?;
-
-    // Drain stderr on a background thread so ffmpeg can never deadlock on a full pipe buffer.
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf);
-            buf
-        })
-    });
-
+    let mut child = spawn_ffmpeg(&mut ffmpeg_cmd)?;
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
     let mut stdin = child
         .stdin
         .take()
@@ -236,7 +291,13 @@ pub fn export_match_to_mp4(
     for _frame_idx in 0..prepared.total_frames {
         let snapshot = world.step_tick();
         fx.update_with_contestants(&snapshot, &config.contestants);
-        match renderer.render_frame(&config.arena, &config.contestants, &snapshot, &fx) {
+        match renderer.render_frame_with_banner(
+            &config.arena,
+            &config.contestants,
+            &snapshot,
+            &fx,
+            options.match_banner.as_deref(),
+        ) {
             Ok(rgba) => {
                 if let Err(err) = stdin.write_all(rgba) {
                     pipe_error = Some(RenderError::FfmpegPipe(format!(
@@ -266,6 +327,266 @@ pub fn export_match_to_mp4(
     drop(prepared.sfx_guard);
     drop(prepared.announcer_guard);
 
+    finish_ffmpeg_status(status, &stderr_output, pipe_error)?;
+
+    Ok(ExportSummary {
+        out_path: options.out_path.clone(),
+        seed,
+        width,
+        height,
+        total_frames: prepared.total_frames,
+        duration_secs: (prepared.total_frames as f32) * FIXED_DT,
+        audio_enabled: options.enable_audio
+            || options.bgm_path.is_some()
+            || options.voice_bank_dir.is_some(),
+        winner_id: prepared.winner_id,
+    })
+}
+
+/// Renders a custom 60 FPS screen-space scene (`total_frames` frames) via `renderer` and encodes
+/// a concat-compatible MP4 (`h264 yuv420p` + `aac 48000 Hz stereo 192k`, uniform timescale).
+///
+/// Always produces both video and audio streams (writing silent 48 kHz PCM when both
+/// `announcer_track` and `audio.bgm_path` are absent) so `ffmpeg -f concat -c copy` remains
+/// 100% glitch-free alongside match segments.
+///
+/// # Errors
+/// Returns [`RenderError`] if `total_frames == 0`, options are invalid, GPU readback fails, or
+/// `ffmpeg` exits non-zero.
+#[allow(clippy::cast_precision_loss)]
+pub fn export_custom_scene_to_mp4<F>(
+    renderer: &mut OffscreenRenderer,
+    total_frames: u64,
+    out_path: &Path,
+    announcer_track: Option<&AnnouncerTrack>,
+    audio: &SceneAudioOptions,
+    mut build_frame: F,
+) -> Result<SceneExportSummary, RenderError>
+where
+    F: FnMut(&mut MeshBuilder, Camera2D, u64, u64),
+{
+    if total_frames == 0 {
+        return Err(RenderError::InvalidConfig {
+            field: "total_frames",
+            reason: String::from("scene total_frames must be at least 1"),
+        });
+    }
+    validate_out_path(out_path)?;
+    validate_scene_audio_options(audio)?;
+    ensure_parent_dir(out_path)?;
+
+    let render_config = renderer.config();
+    let (width, height) = render_config.dimensions();
+
+    // Write either the provided announcer WAV or a silent exact-duration WAV when BGM is absent,
+    // guaranteeing every segment has an identical 48 kHz stereo AAC audio stream for concat.
+    let announcer_guard = if let Some(track) = announcer_track {
+        let guard = TempFileGuard::new_unique_wav("scene_ann", total_frames);
+        track.write_wav(guard.path())?;
+        Some(guard)
+    } else if audio.bgm_path.is_none() {
+        let silent = AudioTrack::new(total_frames);
+        let guard = TempFileGuard::new_unique_wav("scene_silent", total_frames);
+        silent.write_wav(guard.path())?;
+        Some(guard)
+    } else {
+        None
+    };
+
+    let has_real_announcer = announcer_track.is_some();
+    let mut ffmpeg_cmd = build_scene_ffmpeg_command(
+        width,
+        height,
+        render_config.fps,
+        total_frames,
+        announcer_guard.as_ref().map(TempFileGuard::path),
+        has_real_announcer,
+        audio,
+        out_path,
+    );
+
+    let mut child = spawn_ffmpeg(&mut ffmpeg_cmd)?;
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| RenderError::FfmpegPipe(String::from("failed to open ffmpeg stdin")))?;
+
+    let mut pipe_error: Option<RenderError> = None;
+    for frame_idx in 0..total_frames {
+        match renderer.render_custom_frame(|mesh, cam| {
+            build_frame(mesh, cam, frame_idx, total_frames);
+        }) {
+            Ok(rgba) => {
+                if let Err(err) = stdin.write_all(rgba) {
+                    pipe_error = Some(RenderError::FfmpegPipe(format!(
+                        "failed writing RGBA scene frame to ffmpeg stdin: {err}"
+                    )));
+                    break;
+                }
+            }
+            Err(err) => {
+                pipe_error = Some(err);
+                break;
+            }
+        }
+    }
+
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|err| RenderError::FfmpegPipe(format!("failed waiting on ffmpeg: {err}")))?;
+    let stderr_output = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    drop(announcer_guard);
+
+    finish_ffmpeg_status(status, &stderr_output, pipe_error)?;
+
+    Ok(SceneExportSummary {
+        out_path: out_path.to_path_buf(),
+        width,
+        height,
+        total_frames,
+        duration_secs: (total_frames as f32) * FIXED_DT,
+    })
+}
+
+/// Concatenates an ordered FFmpeg concat demuxer list (`concat_list.txt`) into `out_path` using
+/// zero-reencode stream copy (`-c copy -movflags +faststart`).
+///
+/// # Errors
+/// Returns [`RenderError`] if `concat_list` is missing, `ffmpeg` is unavailable, or `ffmpeg` fails.
+pub fn concat_segments_to_mp4(concat_list: &Path, out_path: &Path) -> Result<(), RenderError> {
+    if !concat_list.is_file() {
+        return Err(RenderError::InvalidConfig {
+            field: "concat_list",
+            reason: format!("concat list `{}` does not exist", concat_list.display()),
+        });
+    }
+    validate_out_path(out_path)?;
+    ensure_parent_dir(out_path)?;
+
+    let output = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+        ])
+        .arg(concat_list)
+        .args(["-c", "copy", "-movflags", "+faststart"])
+        .arg(out_path)
+        .output()
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                RenderError::FfmpegNotFound
+            } else {
+                RenderError::FfmpegPipe(format!("failed to spawn ffmpeg concat: {err}"))
+            }
+        })?;
+
+    if !output.status.success() {
+        return Err(RenderError::FfmpegFailed {
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Probes the container duration of an MP4/media file in seconds via `ffprobe`.
+///
+/// # Errors
+/// Returns [`RenderError`] if `ffprobe` cannot be executed, returns non-zero, or emits a
+/// non-finite/non-positive duration.
+pub fn probe_media_duration_secs(path: &Path) -> Result<f64, RenderError> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                RenderError::FfmpegNotFound
+            } else {
+                RenderError::FfmpegPipe(format!("failed to spawn ffprobe: {err}"))
+            }
+        })?;
+
+    if !output.status.success() {
+        return Err(RenderError::FfmpegFailed {
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let parsed: f64 = raw.trim().parse().map_err(|err| {
+        RenderError::FfmpegPipe(format!(
+            "failed to parse ffprobe duration `{}` for `{}`: {err}",
+            raw.trim(),
+            path.display()
+        ))
+    })?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(RenderError::FfmpegPipe(format!(
+            "invalid probed duration {parsed} for `{}`",
+            path.display()
+        )));
+    }
+    Ok(parsed)
+}
+
+fn ensure_parent_dir(out_path: &Path) -> Result<(), RenderError> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| RenderError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+fn spawn_ffmpeg(cmd: &mut Command) -> Result<std::process::Child, RenderError> {
+    cmd.spawn().map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            RenderError::FfmpegNotFound
+        } else {
+            RenderError::FfmpegPipe(format!("failed to spawn ffmpeg: {err}"))
+        }
+    })
+}
+
+fn spawn_stderr_drain(
+    stderr: Option<std::process::ChildStderr>,
+) -> Option<thread::JoinHandle<String>> {
+    stderr.map(|mut stderr| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf);
+            buf
+        })
+    })
+}
+
+fn finish_ffmpeg_status(
+    status: std::process::ExitStatus,
+    stderr_output: &str,
+    pipe_error: Option<RenderError>,
+) -> Result<(), RenderError> {
     if let Some(err) = pipe_error {
         if !status.success() && !stderr_output.trim().is_empty() {
             return Err(RenderError::FfmpegFailed {
@@ -282,19 +603,7 @@ pub fn export_match_to_mp4(
             stderr: stderr_output.trim().to_owned(),
         });
     }
-
-    Ok(ExportSummary {
-        out_path: options.out_path.clone(),
-        seed,
-        width,
-        height,
-        total_frames: prepared.total_frames,
-        duration_secs: (prepared.total_frames as f32) * FIXED_DT,
-        audio_enabled: options.enable_audio
-            || options.bgm_path.is_some()
-            || options.voice_bank_dir.is_some(),
-        winner_id: prepared.winner_id,
-    })
+    Ok(())
 }
 
 fn prepare_timeline_and_audio(
@@ -391,6 +700,7 @@ fn prepare_timeline_and_audio(
             right_id,
             winner_id: winner_id.clone(),
             ko_tick,
+            intro_mode: options.intro_announcer,
         };
         let track = AnnouncerTrack::assemble(voice_bank_dir, &spec);
         let guard = TempFileGuard::new_unique_wav("announcer", seed);
@@ -504,6 +814,10 @@ fn configure_legacy_ffmpeg_args(cmd: &mut Command, sfx_wav: Option<&Path>, out_p
         cmd.args([
             "-c:a",
             "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
             "-b:a",
             "192k",
             "-movflags",
@@ -522,8 +836,160 @@ fn configure_legacy_ffmpeg_args(cmd: &mut Command, sfx_wav: Option<&Path>, out_p
 
 fn append_video_encode_args(cmd: &mut Command) {
     cmd.args([
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-profile:v",
+        "high",
+        "-level:v",
+        "4.2",
+        "-r",
+        "60",
+        "-fps_mode",
+        "cfr",
+        "-g",
+        "60",
+        "-keyint_min",
+        "60",
+        "-sc_threshold",
+        "0",
+        "-video_track_timescale",
+        "60000",
     ]);
+}
+
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn build_scene_ffmpeg_command(
+    width: u32,
+    height: u32,
+    fps: u32,
+    total_frames: u64,
+    audio_wav: Option<&Path>,
+    has_real_announcer: bool,
+    audio: &SceneAudioOptions,
+    out_path: &Path,
+) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-y")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-f")
+        .arg("rawvideo")
+        .arg("-pix_fmt")
+        .arg("rgba")
+        .arg("-s")
+        .arg(format!("{width}x{height}"))
+        .arg("-r")
+        .arg(fps.to_string())
+        .arg("-i")
+        .arg("pipe:0");
+
+    let mut next_idx = 1_usize;
+    let wav_idx = audio_wav.map(|p| {
+        cmd.arg("-i").arg(p);
+        let idx = next_idx;
+        next_idx += 1;
+        idx
+    });
+    let bgm_idx = audio.bgm_path.as_deref().map(|bgm| {
+        cmd.arg("-vn").arg("-stream_loop").arg("-1");
+        if audio.bgm_start_secs > 0.0 {
+            cmd.arg("-ss").arg(format!("{:.3}", audio.bgm_start_secs));
+        }
+        cmd.arg("-i").arg(bgm);
+        let idx = next_idx;
+        next_idx += 1;
+        idx
+    });
+
+    let duration_secs = (total_frames as f64) / f64::from(fps.max(1));
+    let filter = build_scene_audio_filter(wav_idx, has_real_announcer, bgm_idx, duration_secs, audio);
+
+    cmd.arg("-filter_complex")
+        .arg(filter)
+        .arg("-map")
+        .arg("0:v:0")
+        .arg("-map")
+        .arg("[aout]");
+    append_video_encode_args(&mut cmd);
+    cmd.args(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"])
+        .args(["-movflags", "+faststart", "-shortest"])
+        .arg(out_path);
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// Builds a concat-safe, click-free audio filtergraph for non-match tournament scenes.
+///
+/// Intentionally omits single-pass `loudnorm` so short BGM-only scenes (Bracket Intro/Transition)
+/// preserve uniform loudness relative to Match segments.
+fn build_scene_audio_filter(
+    wav_idx: Option<usize>,
+    has_real_announcer: bool,
+    bgm_idx: Option<usize>,
+    duration_secs: f64,
+    audio: &SceneAudioOptions,
+) -> String {
+    let mut stages: Vec<String> = Vec::with_capacity(6);
+    let fade_out_bgm = duration_secs.min(0.8);
+    let fade_start_bgm = (duration_secs - fade_out_bgm).max(0.0);
+
+    if let Some(i) = bgm_idx {
+        stages.push(format!(
+            "[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS,volume={:.2}dB,afade=t=in:st=0:d=0.05,afade=t=out:st={fade_start_bgm:.6}:d={fade_out_bgm:.6}[bgm_in]",
+            audio.bgm_db
+        ));
+    }
+
+    let master_in = match (wav_idx, bgm_idx) {
+        (Some(w_idx), Some(_)) if has_real_announcer => {
+            stages.push(format!(
+                "[{w_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={:.2}dB,asplit=2[ann_mix][ann_sc]",
+                audio.announcer_db
+            ));
+            stages.push(String::from(
+                "[bgm_in][ann_sc]sidechaincompress=threshold=0.04:ratio=3:attack=15:release=250:knee=2.8:makeup=1[bgm_ducked]",
+            ));
+            stages.push(String::from(
+                "[ann_mix][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]",
+            ));
+            "[mixed]"
+        }
+        (Some(w_idx), None) => {
+            let gain = if has_real_announcer {
+                audio.announcer_db
+            } else {
+                0.0
+            };
+            stages.push(format!(
+                "[{w_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={gain:.2}dB[ann_only]"
+            ));
+            "[ann_only]"
+        }
+        (_, Some(_)) => "[bgm_in]",
+        (None, None) => {
+            stages.push(String::from(
+                "anullsrc=r=48000:cl=stereo[silent_src]",
+            ));
+            "[silent_src]"
+        }
+    };
+
+    let micro_fade = duration_secs.min(0.015);
+    let micro_out_start = (duration_secs - micro_fade).max(0.0);
+    stages.push(format!(
+        "{master_in}lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS,afade=t=in:st=0:d={micro_fade:.6},afade=t=out:st={micro_out_start:.6}:d={micro_fade:.6}[aout]"
+    ));
+    stages.join(";")
 }
 
 /// Builds the FFmpeg `-filter_complex` graph for Case B auto-mix (per-track gain, BGM trim &
@@ -633,22 +1099,71 @@ fn build_automix_filter_complex(
     stages.join(";")
 }
 
-fn validate_export_options(options: &ExportOptions) -> Result<(), RenderError> {
-    if options.out_path.as_os_str().is_empty() {
+fn validate_out_path(out_path: &Path) -> Result<(), RenderError> {
+    if out_path.as_os_str().is_empty() {
         return Err(RenderError::InvalidConfig {
             field: "out_path",
             reason: String::from("output video path must not be empty"),
         });
     }
-    if options.out_path.is_dir() {
+    if out_path.is_dir() {
         return Err(RenderError::InvalidConfig {
             field: "out_path",
             reason: format!(
                 "output path `{}` is an existing directory, expected a file path",
-                options.out_path.display()
+                out_path.display()
             ),
         });
     }
+    Ok(())
+}
+
+fn validate_scene_audio_options(audio: &SceneAudioOptions) -> Result<(), RenderError> {
+    if !audio.bgm_start_secs.is_finite() || audio.bgm_start_secs < 0.0 {
+        return Err(RenderError::InvalidConfig {
+            field: "bgm_start_secs",
+            reason: format!(
+                "bgm_start_secs must be finite and >= 0.0, got {}",
+                audio.bgm_start_secs
+            ),
+        });
+    }
+    for (field, value) in [
+        ("bgm_db", audio.bgm_db),
+        ("announcer_db", audio.announcer_db),
+    ] {
+        if !value.is_finite() {
+            return Err(RenderError::InvalidConfig {
+                field,
+                reason: format!("{field} must be finite, got {value}"),
+            });
+        }
+    }
+    if let Some(bgm) = &audio.bgm_path {
+        if bgm.as_os_str().is_empty() {
+            return Err(RenderError::InvalidConfig {
+                field: "bgm_path",
+                reason: String::from("bgm_path must not be empty"),
+            });
+        }
+        if !bgm.exists() {
+            return Err(RenderError::InvalidConfig {
+                field: "bgm_path",
+                reason: format!("BGM file `{}` does not exist", bgm.display()),
+            });
+        }
+        if !bgm.is_file() {
+            return Err(RenderError::InvalidConfig {
+                field: "bgm_path",
+                reason: format!("BGM path `{}` is not a regular file", bgm.display()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_export_options(options: &ExportOptions) -> Result<(), RenderError> {
+    validate_out_path(&options.out_path)?;
     if let Some(bgm_volume) = options.bgm_volume
         && (!bgm_volume.is_finite() || !(0.0..=1.0).contains(&bgm_volume))
     {

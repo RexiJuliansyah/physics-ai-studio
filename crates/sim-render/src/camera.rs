@@ -27,10 +27,40 @@ pub struct Camera2D {
 }
 
 impl Camera2D {
+    /// Constructs a pure screen-space 2D camera (`1:1` pixel-to-NDC mapping) for non-arena scenes
+    /// such as tournament brackets, VS spotlights, and champion podiums.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn screen_only(config: RenderConfig) -> Self {
+        let (w, h) = config.dimensions();
+        let width_px = w as f32;
+        let height_px = h as f32;
+        Self {
+            width_px,
+            height_px,
+            screen_center_px: [width_px * 0.5, height_px * 0.5],
+            center_meters: [0.0, 0.0],
+            zoom: 1.0,
+            shake_offset_px: [0.0, 0.0],
+            aspect: config.aspect,
+        }
+    }
+
     /// Constructs a proportional camera framing the entire arena cleanly for `16:9` or `9:16`.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn fit_arena(config: RenderConfig, arena: &ArenaConfig) -> Self {
+        Self::fit_arena_inner(config, arena, false)
+    }
+
+    /// Constructs a proportional camera reserving top clearance for a 16:9 tournament header strip.
+    #[must_use]
+    pub fn fit_arena_with_banner(config: RenderConfig, arena: &ArenaConfig) -> Self {
+        Self::fit_arena_inner(config, arena, true)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn fit_arena_inner(config: RenderConfig, arena: &ArenaConfig, has_top_banner: bool) -> Self {
         let (w, h) = config.dimensions();
         let width_px = w as f32;
         let height_px = h as f32;
@@ -43,6 +73,11 @@ impl Camera2D {
         // between the top HUD cards (`y<=436`) and the stats pill (`y=1404..1476`), preserving
         // an unobstructed 22% bottom YouTube Shorts UI safe zone (`y>=1498`).
         let (viewport_width_px, viewport_height_px, screen_center_px) = match config.aspect {
+            AspectRatio::Widescreen16x9 if has_top_banner => (
+                width_px * 0.86,
+                height_px * 0.72,
+                [width_px * 0.5, height_px * 0.525],
+            ),
             AspectRatio::Widescreen16x9 => (
                 width_px * 0.88,
                 height_px * 0.78,

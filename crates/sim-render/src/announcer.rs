@@ -27,6 +27,35 @@ pub const KO_TO_WINNER_GAP_SAMPLES: usize = 9_600;
 pub const WINNER_TO_WINS_GAP_SAMPLES: usize = 3_840;
 /// Safety fade-out applied before track end if any clip is truncated: `50 ms` at `48 kHz`.
 pub const TAIL_FADE_OUT_SAMPLES: usize = 2_400;
+/// Gap after the round callout (`quarterfinal` / `semifinal` / `grand_final`) in `SpotlightScene`: `80 ms`.
+pub const SPOTLIGHT_ROUND_GAP_SAMPLES: usize = 3_840;
+/// Start offset for the champion announcement in `ChampionScene`: `250 ms` at `48 kHz`.
+pub const CHAMPION_START_SAMPLES: usize = 12_000;
+/// Gap between `[champion_id].wav` and `champion.wav` in `ChampionScene`: `100 ms` at `48 kHz`.
+pub const CHAMPION_GAP_SAMPLES: usize = 4_800;
+
+/// Controls which intro callout plays at `t = 0.05 s` when a match segment begins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MatchIntroAnnouncer {
+    /// Default standalone duel behavior: `[left_id] + versus + [right_id]`.
+    #[default]
+    Matchup,
+    /// Tournament mode: plays `fight.wav` only since `SpotlightScene` already announced the matchup.
+    FightOnly,
+    /// Suppresses intro callout completely (only KO & Winner callouts play at `ko_tick`).
+    Disabled,
+}
+
+/// One clip entry in a sequential voice-bank announcer cue list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncerClipRef {
+    /// Primary clip stem (`<primary_id>.wav`) inside the voice-bank directory.
+    pub primary_id: String,
+    /// Optional fallback clip stem if `primary_id` is absent.
+    pub fallback_id: Option<String>,
+    /// Silent gap appended after this clip in stereo sample frames (`48 kHz`).
+    pub gap_after_samples: usize,
+}
 
 /// Match metadata specifying which announcer clips to place and at which 60 Hz ticks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +76,8 @@ pub struct AnnouncerSpec {
     pub winner_fallback_id: Option<String>,
     /// Exact 60 Hz frame index when the KO occurred (`ko_time_sec = ko_tick / 60.0`).
     pub ko_tick: Option<u64>,
+    /// Which intro announcement plays at match start (`Matchup`, `FightOnly`, or `Disabled`).
+    pub intro_mode: MatchIntroAnnouncer,
 }
 
 /// Frame-exact 48 kHz stereo announcer audio buffer ready to write to WAV.
@@ -100,6 +131,138 @@ impl AnnouncerTrack {
         }
     }
 
+    /// Assembles a custom sequential voice-bank announcer track starting at `start_sample`
+    /// stereo frames, matching `total_frames * 800` exact sample frames.
+    ///
+    /// Missing or invalid clips emit a `stderr` warning and are skipped without failing.
+    #[must_use]
+    pub fn assemble_sequence(
+        voice_bank_dir: &Path,
+        total_frames: u64,
+        start_sample: usize,
+        clips: &[AnnouncerClipRef],
+    ) -> Self {
+        let total_sample_frames = usize::try_from(total_frames)
+            .unwrap_or(0)
+            .saturating_mul(SAMPLES_PER_TICK);
+        let mut samples = vec![0.0_f32; total_sample_frames.saturating_mul(2)];
+
+        let mut loaded: Vec<(Vec<f32>, usize)> = Vec::with_capacity(clips.len());
+        for clip_ref in clips {
+            if let Some(buf) = load_clip(
+                voice_bank_dir,
+                &clip_ref.primary_id,
+                clip_ref.fallback_id.as_deref(),
+            ) {
+                loaded.push((buf, clip_ref.gap_after_samples));
+            }
+        }
+        if let Some(last) = loaded.last_mut() {
+            last.1 = 0;
+        }
+
+        let mut truncated = false;
+        let mut cursor = start_sample;
+        for (buf, gap) in &loaded {
+            if cursor >= total_sample_frames {
+                truncated = true;
+                break;
+            }
+            let clip_frames = buf.len() / 2;
+            if mix_clip(&mut samples, total_sample_frames, cursor, buf) {
+                truncated = true;
+            }
+            cursor = cursor.saturating_add(clip_frames).saturating_add(*gap);
+        }
+
+        if truncated && total_sample_frames > 0 {
+            apply_tail_fade_out(&mut samples, total_sample_frames, TAIL_FADE_OUT_SAMPLES);
+        }
+
+        Self {
+            total_sample_frames,
+            samples,
+            clips_loaded: loaded.len(),
+        }
+    }
+
+    /// Measures the exact total stereo sample frames required by `clips` (including inter-clip gaps)
+    /// without allocating a full output mix buffer.
+    #[must_use]
+    pub fn measure_sequence_samples(voice_bank_dir: &Path, clips: &[AnnouncerClipRef]) -> usize {
+        let mut total = 0_usize;
+        let mut last_gap = 0_usize;
+        let mut loaded_any = false;
+        for clip_ref in clips {
+            if let Some(frames) = probe_clip_frames(
+                voice_bank_dir,
+                &clip_ref.primary_id,
+                clip_ref.fallback_id.as_deref(),
+            ) {
+                total = total
+                    .saturating_add(frames)
+                    .saturating_add(clip_ref.gap_after_samples);
+                last_gap = clip_ref.gap_after_samples;
+                loaded_any = true;
+            }
+        }
+        if loaded_any {
+            total.saturating_sub(last_gap)
+        } else {
+            0
+        }
+    }
+
+    /// Measures the total stereo sample frames needed for a tournament `SpotlightScene`
+    /// announcement (`[round] + 80 ms + [left_id] + 60 ms + versus + 60 ms + [right_id]`).
+    #[must_use]
+    pub fn measure_spotlight_samples(
+        voice_bank_dir: &Path,
+        round_clip_id: &str,
+        left_id: &str,
+        right_id: &str,
+    ) -> usize {
+        let clips = spotlight_clip_refs(round_clip_id, left_id, right_id);
+        Self::measure_sequence_samples(voice_bank_dir, &clips)
+    }
+
+    /// Assembles the `SpotlightScene` announcer track (`[round] + [left] + versus + [right]`)
+    /// starting at `t = 0.05 s`.
+    #[must_use]
+    pub fn assemble_spotlight(
+        voice_bank_dir: &Path,
+        total_frames: u64,
+        round_clip_id: &str,
+        left_id: &str,
+        right_id: &str,
+    ) -> Self {
+        let clips = spotlight_clip_refs(round_clip_id, left_id, right_id);
+        Self::assemble_sequence(voice_bank_dir, total_frames, INTRO_START_SAMPLES, &clips)
+    }
+
+    /// Assembles the `ChampionScene` announcer track (`[champion_id] + 100 ms + champion`)
+    /// starting at `t = 0.25 s`.
+    #[must_use]
+    pub fn assemble_champion(
+        voice_bank_dir: &Path,
+        total_frames: u64,
+        champion_id: &str,
+    ) -> Self {
+        let clips = [
+            AnnouncerClipRef {
+                primary_id: champion_id.to_owned(),
+                fallback_id: None,
+                gap_after_samples: CHAMPION_GAP_SAMPLES,
+            },
+            AnnouncerClipRef {
+                primary_id: String::from("champion"),
+                fallback_id: None,
+                gap_after_samples: 0,
+            },
+        ];
+        Self::assemble_sequence(voice_bank_dir, total_frames, CHAMPION_START_SAMPLES, &clips)
+    }
+
     /// Returns the exact number of stereo sample frames (`video_frames * 800`).
     #[must_use]
     pub const fn total_sample_frames(&self) -> usize {
@@ -144,7 +307,36 @@ impl AnnouncerTrack {
     }
 }
 
-/// Mixes the intro hook (`[left] + 60ms + versus + 60ms + [right]`) starting at `t = 0.05s`.
+fn spotlight_clip_refs(
+    round_clip_id: &str,
+    left_id: &str,
+    right_id: &str,
+) -> [AnnouncerClipRef; 4] {
+    [
+        AnnouncerClipRef {
+            primary_id: round_clip_id.to_owned(),
+            fallback_id: None,
+            gap_after_samples: SPOTLIGHT_ROUND_GAP_SAMPLES,
+        },
+        AnnouncerClipRef {
+            primary_id: left_id.to_owned(),
+            fallback_id: None,
+            gap_after_samples: INTRO_GAP_SAMPLES,
+        },
+        AnnouncerClipRef {
+            primary_id: String::from("versus"),
+            fallback_id: None,
+            gap_after_samples: INTRO_GAP_SAMPLES,
+        },
+        AnnouncerClipRef {
+            primary_id: right_id.to_owned(),
+            fallback_id: None,
+            gap_after_samples: 0,
+        },
+    ]
+}
+
+/// Mixes the configured match intro hook starting at `t = 0.05 s`.
 fn mix_intro_sequence(
     voice_bank_dir: &Path,
     spec: &AnnouncerSpec,
@@ -152,18 +344,30 @@ fn mix_intro_sequence(
     total_sample_frames: usize,
 ) -> (usize, bool) {
     let mut intro_clips: Vec<Vec<f32>> = Vec::with_capacity(3);
-    if let Some(left_id) = spec.left_id.as_deref()
-        && let Some(clip) = load_clip(voice_bank_dir, left_id, spec.left_fallback_id.as_deref())
-    {
-        intro_clips.push(clip);
-    }
-    if let Some(clip) = load_clip(voice_bank_dir, "versus", None) {
-        intro_clips.push(clip);
-    }
-    if let Some(right_id) = spec.right_id.as_deref()
-        && let Some(clip) = load_clip(voice_bank_dir, right_id, spec.right_fallback_id.as_deref())
-    {
-        intro_clips.push(clip);
+    match spec.intro_mode {
+        MatchIntroAnnouncer::Matchup => {
+            if let Some(left_id) = spec.left_id.as_deref()
+                && let Some(clip) =
+                    load_clip(voice_bank_dir, left_id, spec.left_fallback_id.as_deref())
+            {
+                intro_clips.push(clip);
+            }
+            if let Some(clip) = load_clip(voice_bank_dir, "versus", None) {
+                intro_clips.push(clip);
+            }
+            if let Some(right_id) = spec.right_id.as_deref()
+                && let Some(clip) =
+                    load_clip(voice_bank_dir, right_id, spec.right_fallback_id.as_deref())
+            {
+                intro_clips.push(clip);
+            }
+        }
+        MatchIntroAnnouncer::FightOnly => {
+            if let Some(clip) = load_clip(voice_bank_dir, "fight", None) {
+                intro_clips.push(clip);
+            }
+        }
+        MatchIntroAnnouncer::Disabled => return (0, false),
     }
 
     let mut truncated = false;
@@ -343,6 +547,21 @@ fn resolve_clip_path(
         voice_bank_dir.display()
     );
     None
+}
+
+/// Reads only the WAV header to return the clip duration in stereo sample frames (`48 kHz`).
+fn probe_clip_frames(
+    voice_bank_dir: &Path,
+    primary_id: &str,
+    fallback_id: Option<&str>,
+) -> Option<usize> {
+    let chosen_path = resolve_clip_path(voice_bank_dir, primary_id, fallback_id)?;
+    let reader = hound::WavReader::open(&chosen_path).ok()?;
+    let spec = reader.spec();
+    if spec.sample_rate != AUDIO_SAMPLE_RATE || (spec.channels != 1 && spec.channels != 2) {
+        return None;
+    }
+    usize::try_from(reader.duration()).ok()
 }
 
 /// Reads a `48 kHz` `.wav` clip from `voice_bank_dir`, returning interleaved stereo `f32` samples.
@@ -534,6 +753,7 @@ mod tests {
             winner_id: Some(String::from("primal_spear")),
             winner_fallback_id: None,
             ko_tick: Some(ko_tick),
+            intro_mode: MatchIntroAnnouncer::Matchup,
         };
 
         let track = AnnouncerTrack::assemble(&dir, &spec);
@@ -613,6 +833,7 @@ mod tests {
             winner_id: Some(String::from("arcane_wand")),
             winner_fallback_id: None,
             ko_tick: Some(ko_tick),
+            intro_mode: MatchIntroAnnouncer::Matchup,
         };
 
         let track = AnnouncerTrack::assemble(&dir, &spec);

@@ -198,6 +198,20 @@ pub fn build_scene_mesh(
     snapshot: &RenderSnapshot,
     fx: &FxState,
 ) {
+    build_scene_mesh_with_banner(mesh, cam, arena, contestants, snapshot, fx, None);
+}
+
+/// Populates `mesh` with all layered colosseum geometry, FX, HUD, and an optional 16:9 top
+/// tournament banner strip (e.g., `"SEASON 1 CHAMPIONSHIP - GRAND FINAL - GAME 2 (1-0)"`).
+pub fn build_scene_mesh_with_banner(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    arena: &ArenaConfig,
+    contestants: &[ContestantConfig],
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+    match_banner: Option<&str>,
+) {
     mesh.clear();
 
     let contestant_map: BTreeMap<&str, &ContestantConfig> =
@@ -245,7 +259,7 @@ pub fn build_scene_mesh(
     draw_fx_layer(mesh, cam, fx);
 
     // 8. Clean non-neon HUD bars (top/bottom safe margins) & KO banner.
-    draw_hud(mesh, cam, &contestant_map, snapshot, fx);
+    draw_hud(mesh, cam, &contestant_map, snapshot, fx, match_banner);
 }
 
 fn draw_arena_floor(
@@ -1104,13 +1118,14 @@ fn draw_hud(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
+    match_banner: Option<&str>,
 ) {
     match cam.aspect {
         crate::AspectRatio::Vertical9x16 => {
             draw_hud_shorts_9x16(mesh, cam, contestant_map, snapshot, fx);
         }
         crate::AspectRatio::Widescreen16x9 => {
-            draw_hud_widescreen_16x9(mesh, cam, contestant_map, snapshot, fx);
+            draw_hud_widescreen_16x9(mesh, cam, contestant_map, snapshot, fx, match_banner);
         }
     }
 }
@@ -1421,27 +1436,53 @@ fn draw_hud_widescreen_16x9(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
+    match_banner: Option<&str>,
 ) {
     let w = cam.width_px;
     let h = cam.height_px;
 
     let any_ultimate_enabled = snapshot.bodies.iter().any(|b| b.ultimate_enabled);
+    let banner_offset_y = if let Some(banner_text) = match_banner {
+        let strip_h = 36.0_f32;
+        mesh.push_screen_rect(cam, 0.0, 0.0, w, strip_h, SURFACE_ELEVATED);
+        mesh.push_screen_rect(cam, 0.0, strip_h - 2.0, w, 2.0, PRIMARY);
+        let text_px = MeshBuilder::fit_screen_text_size(banner_text, w - 120.0, 2.8);
+        mesh.push_screen_text_centered(
+            cam,
+            banner_text,
+            w * 0.5,
+            (strip_h - text_px * 7.0) * 0.5,
+            text_px,
+            PRIMARY_HOVER,
+            None,
+        );
+        strip_h
+    } else {
+        0.0
+    };
 
     // Top HUD header strip (expanded cleanly when any contestant has ultimates enabled).
     let (header_h, card_y, card_h) = if any_ultimate_enabled {
-        (114.0_f32, 8.0_f32, 98.0_f32)
+        (114.0_f32, banner_offset_y + 8.0_f32, 98.0_f32)
     } else {
-        (96.0_f32, 10.0_f32, 74.0_f32)
+        (96.0_f32, banner_offset_y + 10.0_f32, 74.0_f32)
     };
     mesh.push_screen_rect(
         cam,
         0.0,
-        0.0,
+        banner_offset_y,
         w,
         header_h,
         with_alpha(SURFACE_ELEVATED, 0.92),
     );
-    mesh.push_screen_rect(cam, 0.0, header_h - 2.0, w, 2.0, BORDER_SUBTLE);
+    mesh.push_screen_rect(
+        cam,
+        0.0,
+        banner_offset_y + header_h - 2.0,
+        w,
+        2.0,
+        BORDER_SUBTLE,
+    );
 
     // Contestant HUD cards in top header (symmetric height in Boss Mode; Row 4 `ULT` hidden when OFF).
     let bodies = ordered_hud_bodies(snapshot, contestant_map);
@@ -1603,7 +1644,8 @@ fn draw_hud_widescreen_16x9(
             );
 
             let (headline, effect_label) = format_ultimate_banner_lines(cfg);
-            let banner = ultimate_banner_rect(cam, cx, card_w, idx, count);
+            let mut banner = ultimate_banner_rect(cam, cx, card_w, idx, count);
+            banner.y += banner_offset_y;
             draw_ultimate_banner(
                 mesh,
                 cam,
