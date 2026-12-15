@@ -91,6 +91,8 @@ pub const BADGE_WIN_GREEN: LinearColor = srgb_hex(78, 154, 81, 1.0);
 pub const BADGE_ELIM_RED: LinearColor = srgb_hex(158, 42, 43, 1.0);
 /// Right colosseum banner & team accent steel blue (`#2A6D7A`).
 pub const ACCENT_STEEL_BLUE: LinearColor = srgb_hex(42, 109, 122, 1.0);
+/// Deep warm stone wall bottom edge for 9:16 `YouTube` Shorts safe zone (`#1E1711`).
+pub const SAFE_ZONE_WARM_DARK: LinearColor = srgb_hex(30, 23, 17, 1.0);
 
 /// Returns a copy of `color` with its alpha channel replaced.
 #[must_use]

@@ -18,7 +18,7 @@ use crate::fx::FxState;
 use crate::gpu::OffscreenRenderer;
 use crate::mesh::MeshBuilder;
 use crate::scene::hud_contestant_order;
-use crate::{AspectRatio, RenderConfig};
+use crate::{AspectRatio, RenderConfig, RenderTheme};
 
 /// Default post-KO tail duration in 60 Hz ticks (`1.5 s`).
 pub const DEFAULT_POST_KO_TICKS: u64 = 90;
@@ -46,6 +46,8 @@ static TEMP_WAV_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct ExportOptions {
     /// Target video aspect ratio (`16:9` or `9:16`).
     pub aspect: AspectRatio,
+    /// Visual presentation theme (defaults to `Colosseum` for 9:16 and `Dark` for 16:9).
+    pub theme: RenderTheme,
     /// Optional hard cap on simulation ticks before forcing stop (`None` = `max_duration_secs * 60`).
     pub max_ticks: Option<u64>,
     /// Extra ticks rendered after a KO so the victory moment is not cut abruptly.
@@ -86,6 +88,7 @@ impl ExportOptions {
     pub fn new(aspect: AspectRatio, out_path: PathBuf) -> Self {
         Self {
             aspect,
+            theme: RenderTheme::default_for_aspect(aspect),
             max_ticks: None,
             post_ko_ticks: DEFAULT_POST_KO_TICKS,
             enable_audio: true,
@@ -213,7 +216,7 @@ pub fn export_match_to_mp4(
     options: &ExportOptions,
 ) -> Result<ExportSummary, RenderError> {
     validate_export_options(options)?;
-    let render_config = RenderConfig::new(options.aspect);
+    let render_config = RenderConfig::new(options.aspect).with_theme(options.theme);
     let mut renderer = OffscreenRenderer::try_new(render_config)?;
     export_match_to_mp4_with_renderer(&mut renderer, config, seed, options)
 }

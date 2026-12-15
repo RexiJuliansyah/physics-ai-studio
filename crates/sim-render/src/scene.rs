@@ -8,6 +8,7 @@ use sim_core::{
     WeaponArchetype,
 };
 
+use crate::RenderTheme;
 use crate::camera::Camera2D;
 use crate::fx::{CalloutKind, FxState, ParticleKind, format_ultimate_banner_lines};
 use crate::mesh::MeshBuilder;
@@ -17,8 +18,8 @@ use crate::palette::{
     BADGE_WIN_GREEN, BG_SANDSTONE_DARK, BG_SANDSTONE_LIGHT, BG_SANDSTONE_MED, BORDER_SUBTLE,
     BRONZE_BORDER, ERROR, GOLD_ACCENT, LinearColor, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED,
     PARCHMENT_CREAM_TINT, PARCHMENT_IVORY, PARCHMENT_SHADOW, PRIMARY, PRIMARY_HOVER,
-    SANDSTONE_MORTAR, SANDSTONE_WARM_MID, SUCCESS, SURFACE_ELEVATED, SURFACE_PANEL, TERTIARY,
-    TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL, parse_hex_or, with_alpha,
+    SAFE_ZONE_WARM_DARK, SANDSTONE_MORTAR, SANDSTONE_WARM_MID, SUCCESS, SURFACE_ELEVATED,
+    SURFACE_PANEL, TERTIARY, TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL, parse_hex_or, with_alpha,
 };
 
 const DROP_SHADOW_OFFSET_M: [f32; 2] = [0.22, -0.22];
@@ -201,7 +202,16 @@ pub fn build_scene_mesh(
     snapshot: &RenderSnapshot,
     fx: &FxState,
 ) {
-    build_scene_mesh_with_banner(mesh, cam, arena, contestants, snapshot, fx, None);
+    build_scene_mesh_with_theme_and_banner(
+        mesh,
+        cam,
+        arena,
+        contestants,
+        snapshot,
+        fx,
+        RenderTheme::default_for_aspect(cam.aspect),
+        None,
+    );
 }
 
 /// Populates `mesh` with all layered colosseum geometry, FX, HUD, and an optional 16:9 top
@@ -215,6 +225,36 @@ pub fn build_scene_mesh_with_banner(
     fx: &FxState,
     match_banner: Option<&str>,
 ) {
+    let theme = if cam.aspect == crate::AspectRatio::Widescreen16x9 && match_banner.is_some() {
+        RenderTheme::Colosseum
+    } else {
+        RenderTheme::default_for_aspect(cam.aspect)
+    };
+    build_scene_mesh_with_theme_and_banner(
+        mesh,
+        cam,
+        arena,
+        contestants,
+        snapshot,
+        fx,
+        theme,
+        match_banner,
+    );
+}
+
+/// Populates `mesh` with all layered colosseum geometry, FX, HUD, explicit [`RenderTheme`],
+/// and optional top tournament banner strip.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_mesh_with_theme_and_banner(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    arena: &ArenaConfig,
+    contestants: &[ContestantConfig],
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+    theme: RenderTheme,
+    match_banner: Option<&str>,
+) {
     mesh.clear();
 
     let contestant_map: BTreeMap<&str, &ContestantConfig> =
@@ -225,9 +265,15 @@ pub fn build_scene_mesh_with_banner(
         .map(|p| (p.id.as_str(), (p.position, p.rotation_rad)))
         .collect();
 
-    // 0.5. 16:9 Tournament Colosseum outer stone tribunes, pillars, and left/right cloth banners.
-    if cam.aspect == crate::AspectRatio::Widescreen16x9 && match_banner.is_some() {
-        draw_tournament_colosseum_surroundings(mesh, cam);
+    // 0.5. Warm Sandstone Colosseum outer tribunes, pillars, and cloth banners.
+    match (cam.aspect, theme) {
+        (crate::AspectRatio::Widescreen16x9, RenderTheme::Colosseum) => {
+            draw_tournament_colosseum_surroundings(mesh, cam);
+        }
+        (crate::AspectRatio::Vertical9x16, RenderTheme::Colosseum) => {
+            draw_shorts_colosseum_surroundings(mesh, cam, &contestant_map, snapshot);
+        }
+        (_, RenderTheme::Dark) => {}
     }
 
     // 1. Colosseum stone floor & architectural rings.
@@ -267,7 +313,15 @@ pub fn build_scene_mesh_with_banner(
     draw_fx_layer(mesh, cam, fx);
 
     // 8. Clean non-neon HUD bars (top/bottom safe margins) & KO banner.
-    draw_hud(mesh, cam, &contestant_map, snapshot, fx, match_banner);
+    draw_hud(
+        mesh,
+        cam,
+        &contestant_map,
+        snapshot,
+        fx,
+        theme,
+        match_banner,
+    );
 }
 
 /// Draws the 16:9 Tournament Colosseum outer stone tribunes, architectural pillars, and left/right
@@ -677,6 +731,224 @@ fn draw_hanging_banner_trim(
         mesh.push_screen_circle(cam, [fx, rod_y + 5.0], 10.0, 14, PARCHMENT_SHADOW);
         mesh.push_screen_circle(cam, [fx, rod_y + 5.0], 7.0, 14, GOLD_ACCENT);
     }
+}
+
+/// Draws the 9:16 Shorts Warm Sandstone Colosseum surroundings (`0 <= y < 1498`),
+/// upper-wing stone pillars & cloth banners (`y < 900`, clear of the decagon bevel and the
+/// right `YouTube` Shorts action column), outer bronze-gold frame ending cleanly at `y = 1498`,
+/// and the warm dark stone wall bottom safe zone (`y >= 1498`).
+#[allow(clippy::too_many_lines)]
+fn draw_shorts_colosseum_surroundings(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+) {
+    let w = cam.width_px;
+    let h = cam.height_px;
+    let safe_y = 1498.0_f32;
+    let center = cam.screen_center_px;
+
+    // 1. Warm sandstone base (`0 <= y < 1498`) + radial glow around the decagon arena.
+    mesh.push_screen_rect(cam, 0.0, 0.0, w, safe_y, BG_SANDSTONE_DARK);
+    mesh.push_screen_radial_gradient(
+        cam,
+        center,
+        w * 0.72,
+        40,
+        BG_SANDSTONE_MED,
+        BG_SANDSTONE_DARK,
+    );
+
+    // 2. Concentric tiered Colosseum stone tribunes ringing the central arena.
+    let tribune_segs = 20_u16;
+    let start_a = PI / 20.0;
+    let tiers: [(f32, f32, LinearColor); 5] = [
+        (740.0, 865.0, BG_SANDSTONE_DARK),
+        (635.0, 740.0, BG_SANDSTONE_MED),
+        (540.0, 635.0, BG_SANDSTONE_LIGHT),
+        (465.0, 540.0, BG_SANDSTONE_MED),
+        (410.0, 465.0, SANDSTONE_WARM_MID),
+    ];
+    for &(r_in, r_out, col) in &tiers {
+        mesh.push_screen_polygon_ring(cam, center, r_in, r_out, tribune_segs, start_a, col);
+        mesh.push_screen_polygon_ring(
+            cam,
+            center,
+            r_in - 2.5,
+            r_in + 3.5,
+            tribune_segs,
+            start_a,
+            with_alpha(PARCHMENT_SHADOW, 0.60),
+        );
+        mesh.push_screen_polygon_ring(
+            cam,
+            center,
+            r_out - 4.0,
+            r_out,
+            tribune_segs,
+            start_a,
+            with_alpha(ARENA_STONE_BASE, 0.36),
+        );
+    }
+    for i in 0..tribune_segs {
+        let angle = start_a + (f32::from(i) / f32::from(tribune_segs)) * TAU;
+        let (s, c) = angle.sin_cos();
+        let p0 = [center[0] + c * 412.0, center[1] + s * 412.0];
+        let p1 = [center[0] + c * 860.0, center[1] + s * 860.0];
+        mesh.push_screen_segment(cam, p0, p1, 2.5, with_alpha(SANDSTONE_MORTAR, 0.48));
+    }
+
+    // 3. Slim stone pillars & hanging vertical banners in the open upper-left / upper-right
+    // pockets outside the Decagon wall (`y = 532..726 < 900`, 100% clear of the Ultimate banners
+    // at `y = 452..512` and the right YouTube Shorts action column at `x >= 910, y >= 950`).
+    let ordered = ordered_hud_bodies(snapshot, contestant_map);
+    let left_banner_color = ordered
+        .first()
+        .and_then(|b| contestant_map.get(b.id.as_str()))
+        .map_or(BADGE_ELIM_RED, |c| {
+            parse_hex_or(&c.weapon.color_hex, BADGE_ELIM_RED)
+        });
+    let right_banner_color = ordered
+        .get(1)
+        .and_then(|b| contestant_map.get(b.id.as_str()))
+        .map_or(ACCENT_STEEL_BLUE, |c| {
+            parse_hex_or(&c.weapon.color_hex, ACCENT_STEEL_BLUE)
+        });
+
+    draw_shorts_slim_pillar(mesh, cam, 114.0, 534.0, 34.0, 134.0);
+    draw_shorts_slim_pillar(mesh, cam, w - 114.0 - 34.0, 534.0, 34.0, 134.0);
+    draw_hanging_banner(mesh, cam, 34.0, 542.0, 64.0, 180.0, left_banner_color);
+    draw_hanging_banner(
+        mesh,
+        cam,
+        w - 34.0 - 64.0,
+        542.0,
+        64.0,
+        180.0,
+        right_banner_color,
+    );
+
+    // 4. YouTube Shorts Bottom Safe Zone (`y >= 1498`): warm dark stone wall (`#2A2119` -> `#1E1711`)
+    // cleanly clipping any lower tribune geometry and keeping white YouTube UI text high-contrast.
+    mesh.push_screen_quad_gradient(
+        cam,
+        [[0.0, safe_y], [w, safe_y], [w, h], [0.0, h]],
+        [
+            PARCHMENT_SHADOW,
+            PARCHMENT_SHADOW,
+            SAFE_ZONE_WARM_DARK,
+            SAFE_ZONE_WARM_DARK,
+        ],
+    );
+    // Ultra-subtle low-contrast warm stone courses inside bottom safe zone.
+    for row in 1..=4_u8 {
+        let ry = safe_y + f32::from(row) * 84.0;
+        mesh.push_screen_rect(cam, 0.0, ry, w, 1.5, with_alpha(BG_SANDSTONE_DARK, 0.22));
+    }
+    // Crisp horizontal stone ledge separating arena zone (`y < 1498`) from bottom safe zone.
+    mesh.push_screen_rect(cam, 0.0, safe_y - 4.0, w, 4.0, PARCHMENT_SHADOW);
+    mesh.push_screen_rect(cam, 0.0, safe_y - 3.0, w, 2.0, BRONZE_BORDER);
+
+    // 5. Outer bronze border & gold corner ornaments strictly above `y = 1498` (`y = 14..1494`).
+    let m = 14.0_f32;
+    let frame_bottom = safe_y - 4.0;
+    let frame_w = w - m * 2.0;
+    let frame_h = frame_bottom - m;
+    mesh.push_screen_rect(cam, m, m, frame_w, 2.5, BRONZE_BORDER);
+    mesh.push_screen_rect(cam, m, frame_bottom - 2.5, frame_w, 2.5, BRONZE_BORDER);
+    mesh.push_screen_rect(cam, m, m, 2.5, frame_h, BRONZE_BORDER);
+    mesh.push_screen_rect(cam, w - m - 2.5, m, 2.5, frame_h, BRONZE_BORDER);
+    draw_corner_brackets(mesh, cam, m, m, frame_w, frame_h, 24.0, 3.5, GOLD_ACCENT);
+}
+
+fn draw_shorts_slim_pillar(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+) {
+    // Solid 2D shadow
+    mesh.push_screen_rect(
+        cam,
+        left + 4.0,
+        top + 4.0,
+        width,
+        height,
+        with_alpha(PARCHMENT_SHADOW, 0.65),
+    );
+    // Dark outline + weathered sandstone column shaft
+    mesh.push_screen_rect(
+        cam,
+        left - 2.5,
+        top - 2.5,
+        width + 5.0,
+        height + 5.0,
+        PARCHMENT_SHADOW,
+    );
+    mesh.push_screen_rect(cam, left, top, width, height, ARENA_STONE_BASE);
+    mesh.push_screen_rect(
+        cam,
+        left + 5.0,
+        top + 14.0,
+        width - 10.0,
+        height - 28.0,
+        SANDSTONE_WARM_MID,
+    );
+    // Carved top capital & lower base cap
+    mesh.push_screen_rect(cam, left - 4.0, top, width + 8.0, 12.0, ARENA_STONE_LIGHT);
+    mesh.push_screen_rect(
+        cam,
+        left - 4.0,
+        top + height - 12.0,
+        width + 8.0,
+        12.0,
+        ARENA_STONE_SHADOW,
+    );
+    mesh.push_screen_rect(cam, left, top + 12.0, width, 2.5, BRONZE_BORDER);
+    mesh.push_screen_rect(cam, left, top + height - 14.5, width, 2.5, BRONZE_BORDER);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_corner_brackets(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    len: f32,
+    thick: f32,
+    color: LinearColor,
+) {
+    // Top-left
+    mesh.push_screen_rect(cam, left, top, len, thick, color);
+    mesh.push_screen_rect(cam, left, top, thick, len, color);
+    // Top-right
+    mesh.push_screen_rect(cam, left + width - len, top, len, thick, color);
+    mesh.push_screen_rect(cam, left + width - thick, top, thick, len, color);
+    // Bottom-left
+    mesh.push_screen_rect(cam, left, top + height - thick, len, thick, color);
+    mesh.push_screen_rect(cam, left, top + height - len, thick, len, color);
+    // Bottom-right
+    mesh.push_screen_rect(
+        cam,
+        left + width - len,
+        top + height - thick,
+        len,
+        thick,
+        color,
+    );
+    mesh.push_screen_rect(
+        cam,
+        left + width - thick,
+        top + height - len,
+        thick,
+        len,
+        color,
+    );
 }
 
 fn draw_arena_floor(
@@ -1535,14 +1807,15 @@ fn draw_hud(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
+    theme: RenderTheme,
     match_banner: Option<&str>,
 ) {
     match cam.aspect {
         crate::AspectRatio::Vertical9x16 => {
-            draw_hud_shorts_9x16(mesh, cam, contestant_map, snapshot, fx);
+            draw_hud_shorts_9x16(mesh, cam, contestant_map, snapshot, fx, theme, match_banner);
         }
         crate::AspectRatio::Widescreen16x9 => {
-            draw_hud_widescreen_16x9(mesh, cam, contestant_map, snapshot, fx, match_banner);
+            draw_hud_widescreen_16x9(mesh, cam, contestant_map, snapshot, fx, theme, match_banner);
         }
     }
 }
@@ -1550,10 +1823,10 @@ fn draw_hud(
 /// Renders the 9:16 `YouTube` Shorts Safe-Zone HUD (`1080x1920`) matching `DESIGN.md`:
 /// - `y = 0..=200`: Empty top safe margin (~10.4%)
 /// - `y = 204..=256`: Centered matchup header (`<LEFT> VS <RIGHT>`)
-/// - `y = 286..=436`: 2 flat dark-slate contestant cards side-by-side (accent strip, weapon icon badge,
-///   display name, compact passive stats `DMG` / `SPD` / `PARRY`, HP bar; no `ULT` bar in M4.5)
-/// - `y = 1404..=1476`: Compact stats pill (`TIME | PARRY | HITS`) directly below the circular arena
-/// - `y = 1498..=1920`: 100% unobstructed `#16191E` bottom safe zone (~22%)
+/// - `y = 274..=446` (or `286..=436` when ULT OFF): 2 contestant cards side-by-side (Parchment Ivory
+///   in `RenderTheme::Colosseum` or dark slate in `RenderTheme::Dark`)
+/// - `y = 1404..=1476`: Compact stats plaque (`TIME | PARRY | HITS`, right edge `<= 900`)
+/// - `y = 1498..=1920`: 100% unobstructed bottom safe zone (~22%)
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn draw_hud_shorts_9x16(
     mesh: &mut MeshBuilder,
@@ -1561,8 +1834,54 @@ fn draw_hud_shorts_9x16(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
+    theme: RenderTheme,
+    match_banner: Option<&str>,
 ) {
     let w = cam.width_px;
+    let is_colosseum = theme == RenderTheme::Colosseum;
+
+    // 0. Optional top bronze-gold tournament plaque if `match_banner` is set.
+    if let Some(banner_text) = match_banner {
+        let strip_h = 34.0_f32;
+        let strip_y = 156.0_f32;
+        let strip_x = SHORTS_HUD_MARGIN_X;
+        let strip_w = w - SHORTS_HUD_MARGIN_X * 2.0;
+        if is_colosseum {
+            mesh.push_screen_rect(
+                cam,
+                strip_x + 3.0,
+                strip_y + 3.0,
+                strip_w,
+                strip_h,
+                PARCHMENT_SHADOW,
+            );
+            mesh.push_screen_rect(
+                cam,
+                strip_x - 2.0,
+                strip_y - 2.0,
+                strip_w + 4.0,
+                strip_h + 4.0,
+                GOLD_ACCENT,
+            );
+            mesh.push_screen_rect(cam, strip_x, strip_y, strip_w, strip_h, BG_SANDSTONE_DARK);
+        } else {
+            mesh.push_screen_rect(cam, strip_x, strip_y, strip_w, strip_h, SURFACE_ELEVATED);
+        }
+        let b_px = MeshBuilder::fit_screen_text_size(banner_text, strip_w - 28.0, 2.3);
+        mesh.push_screen_text_centered(
+            cam,
+            banner_text,
+            w * 0.5,
+            strip_y + (strip_h - b_px * 7.0) * 0.5,
+            b_px,
+            if is_colosseum {
+                GOLD_ACCENT
+            } else {
+                PRIMARY_HOVER
+            },
+            Some(PARCHMENT_SHADOW),
+        );
+    }
 
     // 1. Matchup header (y = 204..=256), auto-scaled to fit cleanly within horizontal margins.
     let header_title = build_matchup_title(contestant_map, snapshot);
@@ -1570,20 +1889,36 @@ fn draw_hud_shorts_9x16(
     let max_title_w = w - 64.0;
     let title_px = (max_title_w / (char_count * 6.0)).clamp(3.2, 6.2);
     let title_y = 204.0 + (52.0 - title_px * 7.0).max(0.0) * 0.5;
+    if is_colosseum {
+        mesh.push_screen_text_centered(
+            cam,
+            &header_title,
+            w * 0.5 + 2.5,
+            title_y + 2.5,
+            title_px,
+            PARCHMENT_SHADOW,
+            None,
+        );
+    }
     mesh.push_screen_text_centered(
         cam,
         &header_title,
         w * 0.5,
         title_y,
         title_px,
-        PRIMARY_HOVER,
-        Some(ARENA_INK_OUTLINE),
+        if is_colosseum {
+            GOLD_ACCENT
+        } else {
+            PRIMARY_HOVER
+        },
+        Some(if is_colosseum {
+            PARCHMENT_SHADOW
+        } else {
+            ARENA_INK_OUTLINE
+        }),
     );
 
-    // 2. Side-by-side flat dark-slate contestant HUD cards:
-    // - All OFF: 3 rows (`y = 286..=436`, `h = 150`)
-    // - Any ON (including Boss Mode): symmetric outer height (`y = 274..=446`, `h = 172`),
-    //   with Row 4 `ULT` bar drawn ONLY on contestants whose `ultimate_enabled == true`.
+    // 2. Side-by-side contestant HUD cards (Parchment Ivory in Colosseum, dark slate in Dark).
     let any_ultimate_enabled = snapshot.bodies.iter().any(|b| b.ultimate_enabled);
     let bodies = ordered_hud_bodies(snapshot, contestant_map);
     let count = bodies.len().max(1);
@@ -1604,18 +1939,44 @@ fn draw_hud_shorts_9x16(
         let label = cfg.map_or(body.id.as_str(), |c| c.weapon.display_name.as_str());
         let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
 
-        // Card outer border + flat dark-slate surface + mirrored accent strip and weapon icon
-        // hugging each card's outer screen edge (text/bar block always faces the center gap).
         let layout = hud_card_layout(cam, cx, card_w, card_y, card_h, idx, count);
-        mesh.push_screen_rect(
-            cam,
-            cx - 2.0,
-            card_y - 2.0,
-            card_w + 4.0,
-            card_h + 4.0,
-            BORDER_SUBTLE,
-        );
-        mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, SURFACE_ELEVATED);
+        if is_colosseum {
+            mesh.push_screen_rect(
+                cam,
+                cx + 4.0,
+                card_y + 4.0,
+                card_w,
+                card_h,
+                PARCHMENT_SHADOW,
+            );
+            mesh.push_screen_rect(
+                cam,
+                cx - 3.5,
+                card_y - 3.5,
+                card_w + 7.0,
+                card_h + 7.0,
+                PARCHMENT_SHADOW,
+            );
+            mesh.push_screen_rect(
+                cam,
+                cx - 2.5,
+                card_y - 2.5,
+                card_w + 5.0,
+                card_h + 5.0,
+                BRONZE_BORDER,
+            );
+            mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, PARCHMENT_IVORY);
+        } else {
+            mesh.push_screen_rect(
+                cam,
+                cx - 2.0,
+                card_y - 2.0,
+                card_w + 4.0,
+                card_h + 4.0,
+                BORDER_SUBTLE,
+            );
+            mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, SURFACE_ELEVATED);
+        }
         mesh.push_screen_rect(
             cam,
             layout.accent_x,
@@ -1625,8 +1986,6 @@ fn draw_hud_shorts_9x16(
             accent,
         );
 
-        // Procedural weapon icon badge with flat 2D contestant-colored aura; the right-hand
-        // fighter's silhouette is horizontally mirrored so the blades face each other.
         let is_ult_ready_or_active = body.ultimate_enabled
             && (body.ultimate_active_ticks > 0 || body.ultimate_gauge >= 99.5);
         draw_weapon_icon_badge_framed(
@@ -1641,7 +2000,6 @@ fn draw_hud_shorts_9x16(
             layout.align_right,
         );
 
-        // Symmetric text & bar region between the outer card margin and the icon box.
         let content_x = layout.content_left;
         let content_right = layout.content_right;
         let content_w = layout.content_w().max(80.0);
@@ -1659,18 +2017,34 @@ fn draw_hud_shorts_9x16(
         } else {
             card_y + 18.0
         };
-        mesh.push_screen_text(cam, label, content_x, row1_y, name_px, ON_SURFACE, None);
+        mesh.push_screen_text(
+            cam,
+            label,
+            content_x,
+            row1_y,
+            name_px,
+            if is_colosseum {
+                TEXT_DARK_CHARCOAL
+            } else {
+                ON_SURFACE
+            },
+            None,
+        );
         mesh.push_screen_text(
             cam,
             &readout.dmg_label,
             dmg_x,
             row1_y + ((name_px - dmg_font_size) * 7.0 * 0.5).max(0.0),
             dmg_font_size,
-            ON_SURFACE_MUTED,
+            if is_colosseum {
+                BRONZE_BORDER
+            } else {
+                ON_SURFACE_MUTED
+            },
             None,
         );
 
-        // Row 2: Gold-bordered dark `[PASSIVE]` mini badge + live passive value.
+        // Row 2: Gold-bordered `[PASSIVE]` mini badge + live passive value.
         let (row2_y, badge_h) = if any_ultimate_enabled {
             (card_y + 50.0, 26.0_f32)
         } else {
@@ -1679,24 +2053,45 @@ fn draw_hud_shorts_9x16(
         let p_label_px = 1.9_f32;
         let p_label_w = MeshBuilder::screen_text_width("PASSIVE", p_label_px);
         let p_pill_w = p_label_w + 16.0;
-        mesh.push_screen_rect(
-            cam,
-            content_x - 1.5,
-            row2_y - 1.5,
-            p_pill_w + 3.0,
-            badge_h + 3.0,
-            PRIMARY,
-        );
-        mesh.push_screen_rect(cam, content_x, row2_y, p_pill_w, badge_h, SURFACE_PANEL);
-        mesh.push_screen_text(
-            cam,
-            "PASSIVE",
-            content_x + 8.0,
-            row2_y + (badge_h - p_label_px * 7.0) * 0.5,
-            p_label_px,
-            PRIMARY,
-            None,
-        );
+        if is_colosseum {
+            mesh.push_screen_rect(
+                cam,
+                content_x - 1.5,
+                row2_y - 1.5,
+                p_pill_w + 3.0,
+                badge_h + 3.0,
+                BRONZE_BORDER,
+            );
+            mesh.push_screen_rect(cam, content_x, row2_y, p_pill_w, badge_h, GOLD_ACCENT);
+            mesh.push_screen_text(
+                cam,
+                "PASSIVE",
+                content_x + 8.0,
+                row2_y + (badge_h - p_label_px * 7.0) * 0.5,
+                p_label_px,
+                TEXT_DARK_CHARCOAL,
+                None,
+            );
+        } else {
+            mesh.push_screen_rect(
+                cam,
+                content_x - 1.5,
+                row2_y - 1.5,
+                p_pill_w + 3.0,
+                badge_h + 3.0,
+                PRIMARY,
+            );
+            mesh.push_screen_rect(cam, content_x, row2_y, p_pill_w, badge_h, SURFACE_PANEL);
+            mesh.push_screen_text(
+                cam,
+                "PASSIVE",
+                content_x + 8.0,
+                row2_y + (badge_h - p_label_px * 7.0) * 0.5,
+                p_label_px,
+                PRIMARY,
+                None,
+            );
+        }
 
         let val_x = content_x + p_pill_w + 12.0;
         let val_max_w = (content_right - val_x).max(40.0);
@@ -1708,7 +2103,11 @@ fn draw_hud_shorts_9x16(
             val_x,
             row2_y + (badge_h - val_font_size * 7.0) * 0.5,
             val_font_size,
-            PRIMARY_HOVER,
+            if is_colosseum {
+                TEXT_DARK_CHARCOAL
+            } else {
+                PRIMARY_HOVER
+            },
             None,
         );
 
@@ -1724,7 +2123,11 @@ fn draw_hud_shorts_9x16(
             content_x,
             bar_y + (bar_h - hp_label_px * 7.0) * 0.5,
             hp_label_px,
-            SUCCESS,
+            if is_colosseum {
+                TEXT_DARK_CHARCOAL
+            } else {
+                SUCCESS
+            },
             None,
         );
         let bar_x = content_x + label_col_w;
@@ -1740,22 +2143,43 @@ fn draw_hud_shorts_9x16(
             bar_y - 2.0,
             bar_w + 4.0,
             bar_h + 4.0,
-            ARENA_INK_OUTLINE,
+            if is_colosseum {
+                PARCHMENT_SHADOW
+            } else {
+                ARENA_INK_OUTLINE
+            },
         );
-        mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
+        mesh.push_screen_rect(
+            cam,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            if is_colosseum {
+                BG_SANDSTONE_DARK
+            } else {
+                NEUTRAL
+            },
+        );
         let fill_color = if body.eliminated {
-            ERROR
+            if is_colosseum { BADGE_ELIM_RED } else { ERROR }
         } else if hp_ratio > 0.45 {
-            SUCCESS
+            if is_colosseum {
+                BADGE_WIN_GREEN
+            } else {
+                SUCCESS
+            }
         } else if hp_ratio > 0.20 {
-            PRIMARY
+            if is_colosseum { GOLD_ACCENT } else { PRIMARY }
+        } else if is_colosseum {
+            BADGE_ELIM_RED
         } else {
             ERROR
         };
         mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
 
         // Row 4: Conditional `ULT` gauge / active countdown drain bar (hidden completely when OFF),
-        // paired with a clean thin effect strip tucked directly beneath the card outside the arena arc.
+        // paired with a clean two-line effect banner directly beneath the card.
         if body.ultimate_enabled {
             draw_ultimate_bar_row(
                 mesh,
@@ -1769,40 +2193,93 @@ fn draw_hud_shorts_9x16(
                 24.0,
                 2.2,
                 2.0,
-                None,
+                is_colosseum.then_some(TEXT_DARK_CHARCOAL),
             );
 
             let (headline, effect_label) = format_ultimate_banner_lines(cfg);
             let banner = ultimate_banner_rect(cam, cx, card_w, idx, count);
-            draw_ultimate_banner(
-                mesh,
-                cam,
-                banner,
-                &headline,
-                &effect_label,
-                accent,
-                is_ult_ready_or_active,
-                3.2,
-                2.3,
-            );
+            if is_colosseum {
+                draw_tournament_ultimate_banner(
+                    mesh,
+                    cam,
+                    banner,
+                    &headline,
+                    &effect_label,
+                    accent,
+                    is_ult_ready_or_active,
+                    3.2,
+                    2.3,
+                );
+            } else {
+                draw_ultimate_banner(
+                    mesh,
+                    cam,
+                    banner,
+                    &headline,
+                    &effect_label,
+                    accent,
+                    is_ult_ready_or_active,
+                    3.2,
+                    2.3,
+                );
+            }
         }
     }
 
-    // 3. Compact stats pill directly below the circular arena (`y = 1404..=1476`),
-    // leaving `y = 1498..=1920` (22%) completely clean for YouTube Shorts UI overlays.
+    // 3. Compact stats plaque directly below the decagon (`y = 1404..=1476`, `x = 180..=900`),
+    // keeping `x <= 900` clear of YouTube right buttons and `y >= 1498` (22%) clean bottom safe zone.
     let pill_w = 720.0_f32;
     let pill_h = 72.0_f32;
     let pill_x = (w - pill_w) * 0.5;
     let pill_y = 1404.0_f32;
-    mesh.push_screen_rect(
-        cam,
-        pill_x - 2.0,
-        pill_y - 2.0,
-        pill_w + 4.0,
-        pill_h + 4.0,
-        BORDER_SUBTLE,
-    );
-    mesh.push_screen_rect(cam, pill_x, pill_y, pill_w, pill_h, SURFACE_ELEVATED);
+    if is_colosseum {
+        mesh.push_screen_rect(
+            cam,
+            pill_x + 4.0,
+            pill_y + 4.0,
+            pill_w,
+            pill_h,
+            PARCHMENT_SHADOW,
+        );
+        mesh.push_screen_rect(
+            cam,
+            pill_x - 3.5,
+            pill_y - 3.5,
+            pill_w + 7.0,
+            pill_h + 7.0,
+            PARCHMENT_SHADOW,
+        );
+        mesh.push_screen_rect(
+            cam,
+            pill_x - 2.5,
+            pill_y - 2.5,
+            pill_w + 5.0,
+            pill_h + 5.0,
+            BRONZE_BORDER,
+        );
+        mesh.push_screen_rect(cam, pill_x, pill_y, pill_w, pill_h, PARCHMENT_IVORY);
+        draw_corner_brackets(
+            mesh,
+            cam,
+            pill_x + 4.0,
+            pill_y + 4.0,
+            pill_w - 8.0,
+            pill_h - 8.0,
+            14.0,
+            3.0,
+            GOLD_ACCENT,
+        );
+    } else {
+        mesh.push_screen_rect(
+            cam,
+            pill_x - 2.0,
+            pill_y - 2.0,
+            pill_w + 4.0,
+            pill_h + 4.0,
+            BORDER_SUBTLE,
+        );
+        mesh.push_screen_rect(cam, pill_x, pill_y, pill_w, pill_h, SURFACE_ELEVATED);
+    }
 
     let pill_text = format!(
         "TIME {:.1}S   PARRY {}   HITS {}",
@@ -1815,7 +2292,11 @@ fn draw_hud_shorts_9x16(
         w * 0.5,
         pill_y + (pill_h - pill_text_size * 7.0) * 0.5,
         pill_text_size,
-        ON_SURFACE,
+        if is_colosseum {
+            TEXT_DARK_CHARCOAL
+        } else {
+            ON_SURFACE
+        },
         None,
     );
 
@@ -1829,10 +2310,18 @@ fn draw_hud_shorts_9x16(
             by,
             w,
             banner_h,
-            with_alpha(ARENA_INK_OUTLINE, 0.78),
+            with_alpha(
+                if is_colosseum {
+                    PARCHMENT_SHADOW
+                } else {
+                    ARENA_INK_OUTLINE
+                },
+                0.82,
+            ),
         );
-        mesh.push_screen_rect(cam, 0.0, by, w, 4.0, PRIMARY);
-        mesh.push_screen_rect(cam, 0.0, by + banner_h - 4.0, w, 4.0, PRIMARY);
+        let ko_rail = if is_colosseum { GOLD_ACCENT } else { PRIMARY };
+        mesh.push_screen_rect(cam, 0.0, by, w, 4.0, ko_rail);
+        mesh.push_screen_rect(cam, 0.0, by + banner_h - 4.0, w, 4.0, ko_rail);
         let ko_px = 12.0_f32;
         mesh.push_screen_text_centered(
             cam,
@@ -1840,7 +2329,11 @@ fn draw_hud_shorts_9x16(
             w * 0.5,
             by + (banner_h - ko_px * 7.0) * 0.5,
             ko_px,
-            PRIMARY_HOVER,
+            if is_colosseum {
+                GOLD_ACCENT
+            } else {
+                PRIMARY_HOVER
+            },
             Some(ARENA_INK_OUTLINE),
         );
     }
@@ -1854,11 +2347,12 @@ fn draw_hud_widescreen_16x9(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
+    theme: RenderTheme,
     match_banner: Option<&str>,
 ) {
     let w = cam.width_px;
     let h = cam.height_px;
-    let is_tournament = match_banner.is_some();
+    let is_tournament = theme == RenderTheme::Colosseum;
 
     let any_ultimate_enabled = snapshot.bodies.iter().any(|b| b.ultimate_enabled);
     let banner_offset_y = if let Some(banner_text) = match_banner {

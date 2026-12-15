@@ -3,15 +3,15 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use sim_core::{PrefabKind, SimulationWorld, default_colosseum_match};
+use sim_core::{PrefabKind, SimulationWorld, build_duel_match, default_colosseum_match};
 use sim_render::scene::{
     SHORTS_HUD_CARD_GAP, SHORTS_HUD_MARGIN_X, ULTIMATE_BANNER_Y_9X16, ULTIMATE_BANNER_Y_16X9,
     WIDESCREEN_HUD_CARD_GAP, WIDESCREEN_HUD_PAD, hud_card_layout, hud_contestant_order,
     hud_matchup_title, ultimate_banner_rect,
 };
 use sim_render::{
-    AspectRatio, AudioTrack, Camera2D, FxState, OffscreenRenderer, RenderConfig, SAMPLES_PER_TICK,
-    align_to_copy_row,
+    AspectRatio, AudioTrack, Camera2D, FxState, OffscreenRenderer, RenderConfig, RenderTheme,
+    SAMPLES_PER_TICK, align_to_copy_row,
 };
 
 #[test]
@@ -129,7 +129,7 @@ fn shorts_9x16_bottom_safe_zone_is_unobstructed() -> Result<(), Box<dyn std::err
     // Exercise maximum camera shake to guarantee zero pixels leak into bottom safe zone (y >= 1498).
     fx.shake_intensity = 1.0;
 
-    let render_cfg = RenderConfig::new(AspectRatio::Vertical9x16);
+    let render_cfg = RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark);
     let (width, height) = render_cfg.dimensions();
     let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
     let rgba = renderer.render_frame(&config.arena, &config.contestants, &latest, &fx)?;
@@ -514,7 +514,7 @@ fn ultimate_hud_bar_hidden_when_off_visible_when_on_and_safe_zone_stays_clean()
         fx_boss.rings.len()
     );
 
-    let render_9x16 = RenderConfig::new(AspectRatio::Vertical9x16);
+    let render_9x16 = RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark);
     let (width, height) = render_9x16.dimensions();
     let w_usize = usize::try_from(width)?;
     let h_usize = usize::try_from(height)?;
@@ -779,7 +779,7 @@ fn double_ultimate_emits_accented_shock_rings_without_arena_text_and_keeps_safe_
     );
 
     // Render 9:16 (charging + active announcement strip + shock rings + max shake) and verify safe zone.
-    let render_9x16 = RenderConfig::new(AspectRatio::Vertical9x16);
+    let render_9x16 = RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark);
     let (width, height) = render_9x16.dimensions();
     let w_usize = usize::try_from(width)?;
     let h_usize = usize::try_from(height)?;
@@ -881,7 +881,7 @@ fn ultimate_two_line_banners_show_two_rows_clear_arena_and_hide_when_off()
     fx_off.update(&snap_off);
 
     for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
-        let render_cfg = RenderConfig::new(aspect);
+        let render_cfg = RenderConfig::new(aspect).with_theme(RenderTheme::Dark);
         let (width, height) = render_cfg.dimensions();
         let stride = usize::try_from(width)?;
         let height_usize = usize::try_from(height)?;
@@ -1112,7 +1112,7 @@ fn hud_card_accents_hug_outer_screen_edges_in_both_aspects()
     fx.update_with_contestants(&snap, &cfg.contestants);
 
     for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
-        let render_cfg = RenderConfig::new(aspect);
+        let render_cfg = RenderConfig::new(aspect).with_theme(RenderTheme::Dark);
         let (width, height) = render_cfg.dimensions();
         let stride = usize::try_from(width)?;
         let height_usize = usize::try_from(height)?;
@@ -1243,7 +1243,7 @@ fn hud_cards_follow_spawn_x_order_and_mirror_right_icon() -> Result<(), Box<dyn 
     );
 
     for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
-        let render_cfg = RenderConfig::new(aspect);
+        let render_cfg = RenderConfig::new(aspect).with_theme(RenderTheme::Dark);
         let (width, height) = render_cfg.dimensions();
         let stride = usize::try_from(width)?;
         let height_usize = usize::try_from(height)?;
@@ -1511,8 +1511,8 @@ fn all_eight_weapons_and_projectiles_render_cleanly_in_9x16_and_16x9_with_safe_z
         ("titan_bow", "arcane_wand", "ARROWS 0", "ORBS 0"),
     ];
 
-    let render_9x16 = RenderConfig::new(AspectRatio::Vertical9x16);
-    let render_16x9 = RenderConfig::new(AspectRatio::Widescreen16x9);
+    let render_9x16 = RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark);
+    let render_16x9 = RenderConfig::new(AspectRatio::Widescreen16x9).with_theme(RenderTheme::Dark);
     let mut renderer_9x16 = OffscreenRenderer::try_new(render_9x16)?;
     let mut renderer_16x9 = OffscreenRenderer::try_new(render_16x9)?;
     let (w9, h9) = render_9x16.dimensions();
@@ -1666,4 +1666,101 @@ fn audio_projectile_sfx_is_deterministic_audible_and_clip_free() {
         peak > 0.08 && peak <= 1.5,
         "projectile SFX should be clearly audible and controlled, peak={peak}"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shorts_9x16_colosseum_theme_renders_warm_sandstone_parchment_and_clean_safe_zones()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cfg_9x16 = RenderConfig::new(AspectRatio::Vertical9x16);
+    assert_eq!(
+        cfg_9x16.theme,
+        RenderTheme::Colosseum,
+        "9:16 Shorts must default to RenderTheme::Colosseum"
+    );
+    assert_eq!(
+        RenderConfig::new(AspectRatio::Widescreen16x9).theme,
+        RenderTheme::Dark,
+        "non-tournament 16:9 must default to RenderTheme::Dark"
+    );
+    assert_eq!(RenderTheme::parse_str("colosseum")?, RenderTheme::Colosseum);
+    assert_eq!(RenderTheme::parse_str("dark")?, RenderTheme::Dark);
+    assert!(RenderTheme::parse_str("neon").is_err());
+
+    let mut match_cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    match_cfg.rules.ultimates_enabled = true;
+    let world = SimulationWorld::try_new(&match_cfg)?;
+    let mut snap = world.snapshot();
+    snap.tick = 120;
+    for body in &mut snap.bodies {
+        body.ultimate_enabled = true;
+        body.ultimate_gauge = 100.0;
+        body.ultimate_active_ticks = 60;
+        body.ultimate_duration_ticks = 120;
+    }
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &match_cfg.contestants);
+
+    let (width, height) = cfg_9x16.dimensions();
+    let stride = usize::try_from(width)?;
+    let height_usize = usize::try_from(height)?;
+    let mut renderer = OffscreenRenderer::try_new(cfg_9x16)?;
+    let rgba = renderer
+        .render_frame(&match_cfg.arena, &match_cfg.contestants, &snap, &fx)?
+        .to_vec();
+
+    let px = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * stride + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    };
+    let is_parchment = |c: [u8; 3]| -> bool { c[0] >= 225 && c[1] >= 218 && c[2] >= 200 };
+    let is_warm_sandstone = |c: [u8; 3]| -> bool { c[0] >= 48 && c[0] > c[1] && c[1] > c[2] };
+
+    // 1. Top HUD cards must use Parchment Ivory fill.
+    let left_hud_card = px(200, 282);
+    let right_hud_card = px(820, 282);
+    assert!(
+        is_parchment(left_hud_card) && is_parchment(right_hud_card),
+        "9:16 Colosseum top HUD cards must be parchment ivory, got left={left_hud_card:?} right={right_hud_card:?}"
+    );
+
+    // 2. Bottom stats plaque (`y = 1404..1476`, `x = 180..900`) must be Parchment Ivory.
+    let stats_plaque = px(210, 1418);
+    assert!(
+        is_parchment(stats_plaque),
+        "9:16 Colosseum bottom stats plaque must be parchment ivory, got {stats_plaque:?}"
+    );
+
+    // 3. Outer Colosseum arena surroundings (above arena & outside decagon) must be Warm Sandstone.
+    let outer_bg = px(540, 120);
+    assert!(
+        is_warm_sandstone(outer_bg),
+        "9:16 Colosseum backdrop must be warm sandstone, got {outer_bg:?}"
+    );
+
+    // 4. Bottom YouTube Shorts Safe Zone (`y >= 1502`) must be warm dark stone (low luminance,
+    // warmer than cool slate, zero bright parchment or gold leaks).
+    for y in (1502_usize..height_usize).step_by(3) {
+        for x in (0_usize..stride).step_by(3) {
+            let [r, g, b] = px(x, y);
+            assert!(
+                r <= 62 && g <= 52 && b <= 42 && r >= b,
+                "bottom safe zone ({x}, {y}) must remain warm dark stone, got [{r}, {g}, {b}]"
+            );
+        }
+    }
+
+    // 5. Right YouTube Shorts Action Column (`x >= 915`, `y = 1220..1490`) must have zero bright
+    // parchment cards, banners, or gold highlights.
+    for y in (1220_usize..1490_usize).step_by(3) {
+        for x in (915_usize..1050_usize).step_by(3) {
+            let c = px(x, y);
+            assert!(
+                !is_parchment(c),
+                "right YouTube Shorts action column ({x}, {y}) must stay free of parchment UI, got {c:?}"
+            );
+        }
+    }
+
+    Ok(())
 }

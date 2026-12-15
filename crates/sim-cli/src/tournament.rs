@@ -18,14 +18,14 @@ use sim_core::{
 };
 use sim_render::{
     AspectRatio, BracketSceneMode, BracketSceneSpec, ChampionSceneSpec, DEFAULT_POST_KO_TICKS,
-    ExportOptions, MatchIntroAnnouncer, OffscreenRenderer, RenderConfig, SceneAudioOptions,
-    SpotlightSceneSpec, TOURNAMENT_CHAMPION_BGM_START_SECS, TOURNAMENT_INTRO_BGM_START_SECS,
-    TOURNAMENT_MATCH_BGM_START_SECS, TOURNAMENT_SPOTLIGHT_BGM_START_SECS, concat_segments_to_mp4,
-    export_bracket_scene_to_mp4, export_bracket_scene_to_mp4_with_frames,
-    export_champion_scene_to_mp4, export_champion_scene_to_mp4_with_frames,
-    export_match_to_mp4_with_renderer, export_spotlight_scene_to_mp4,
-    export_spotlight_scene_to_mp4_with_frames, probe_media_av_duration_secs,
-    probe_media_duration_secs,
+    ExportOptions, MatchIntroAnnouncer, OffscreenRenderer, RenderConfig, RenderTheme,
+    SceneAudioOptions, SpotlightSceneSpec, TOURNAMENT_CHAMPION_BGM_START_SECS,
+    TOURNAMENT_INTRO_BGM_START_SECS, TOURNAMENT_MATCH_BGM_START_SECS,
+    TOURNAMENT_SPOTLIGHT_BGM_START_SECS, concat_segments_to_mp4, export_bracket_scene_to_mp4,
+    export_bracket_scene_to_mp4_with_frames, export_champion_scene_to_mp4,
+    export_champion_scene_to_mp4_with_frames, export_match_to_mp4_with_renderer,
+    export_spotlight_scene_to_mp4, export_spotlight_scene_to_mp4_with_frames,
+    probe_media_av_duration_secs, probe_media_duration_secs,
 };
 
 /// Atmospheric BGM start offsets (in seconds) rotated deterministically across
@@ -628,6 +628,7 @@ fn render_single_segment(
 
             let opts = ExportOptions {
                 aspect: AspectRatio::Widescreen16x9,
+                theme: RenderTheme::Colosseum,
                 max_ticks: args.max_ticks,
                 post_ko_ticks: DEFAULT_POST_KO_TICKS,
                 enable_audio: true,

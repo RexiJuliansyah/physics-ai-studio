@@ -730,3 +730,45 @@ fn cli_render_rejects_invalid_voice_bank_and_bgm_start() -> Result<(), Box<dyn s
     let _ = fs::remove_dir_all(&out_dir);
     Ok(())
 }
+
+#[test]
+fn cli_render_supports_theme_flag_for_colosseum_and_dark_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let out_dir = std::env::temp_dir().join(format!("sim_cli_render_theme_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir)?;
+    for theme in ["colosseum", "dark"] {
+        let out_mp4 = out_dir.join(format!("shorts_{theme}.mp4"));
+        let out_str = out_mp4.to_str().ok_or("non-utf8 out path")?;
+        let output = Command::new(sim_cli_bin())
+            .args([
+                "render",
+                "--left",
+                "demon_katana",
+                "--right",
+                "dragon_slayer",
+                "--seed",
+                "48351",
+                "--aspect",
+                "9:16",
+                "--theme",
+                theme,
+                "--max-ticks",
+                "20",
+                "--no-audio",
+                "--out",
+                out_str,
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "sim-cli render --theme {theme} failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(out_mp4.is_file(), "expected rendered MP4 for theme {theme}");
+    }
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

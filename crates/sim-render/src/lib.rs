@@ -78,6 +78,45 @@ impl AspectRatio {
     }
 }
 
+/// Visual theme for offscreen scene rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderTheme {
+    /// Warm Sandstone Colosseum + Parchment Ivory cards (default for 9:16 Shorts & 16:9 Tournament).
+    Colosseum,
+    /// Legacy dark studio slate theme (`#16191E` / `#1E2229`) for fallback and regression testing.
+    Dark,
+}
+
+impl RenderTheme {
+    /// Returns the default visual theme for a target [`AspectRatio`].
+    ///
+    /// `Vertical9x16` Shorts default to [`RenderTheme::Colosseum`]; non-tournament `Widescreen16x9`
+    /// studio renders default to [`RenderTheme::Dark`] (16:9 Tournament Mode with `match_banner`
+    /// automatically upgrades to [`RenderTheme::Colosseum`]).
+    #[must_use]
+    pub const fn default_for_aspect(aspect: AspectRatio) -> Self {
+        match aspect {
+            AspectRatio::Vertical9x16 => Self::Colosseum,
+            AspectRatio::Widescreen16x9 => Self::Dark,
+        }
+    }
+
+    /// Parses a CLI theme string (`"colosseum"` or `"dark"`).
+    ///
+    /// # Errors
+    /// Returns [`RenderError::InvalidConfig`] for unsupported theme names.
+    pub fn parse_str(value: &str) -> Result<Self, RenderError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "colosseum" | "sandstone" | "warm" => Ok(Self::Colosseum),
+            "dark" | "slate" | "legacy" => Ok(Self::Dark),
+            other => Err(RenderError::InvalidConfig {
+                field: "theme",
+                reason: format!("unsupported theme `{other}` (expected `colosseum` or `dark`)"),
+            }),
+        }
+    }
+}
+
 /// Configuration for deterministic offscreen rendering and FFmpeg export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderConfig {
@@ -85,13 +124,26 @@ pub struct RenderConfig {
     pub aspect: AspectRatio,
     /// Fixed output frame rate (locked to `60` FPS).
     pub fps: u32,
+    /// Visual presentation theme (`Colosseum` default for 9:16, `Dark` default for 16:9).
+    pub theme: RenderTheme,
 }
 
 impl RenderConfig {
-    /// Creates a new [`RenderConfig`] locked to 60 FPS for the requested aspect ratio.
+    /// Creates a new [`RenderConfig`] locked to 60 FPS with the default theme for `aspect`.
     #[must_use]
     pub const fn new(aspect: AspectRatio) -> Self {
-        Self { aspect, fps: 60 }
+        Self {
+            aspect,
+            fps: 60,
+            theme: RenderTheme::default_for_aspect(aspect),
+        }
+    }
+
+    /// Returns a copy of this configuration with an explicit [`RenderTheme`].
+    #[must_use]
+    pub const fn with_theme(mut self, theme: RenderTheme) -> Self {
+        self.theme = theme;
+        self
     }
 
     /// Returns the exact `(width, height)` pixel resolution for this configuration.

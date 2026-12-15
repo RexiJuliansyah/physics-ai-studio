@@ -4,13 +4,13 @@ use std::sync::mpsc;
 
 use sim_core::{ArenaConfig, ContestantConfig, RenderSnapshot};
 
-use crate::RenderConfig;
 use crate::camera::Camera2D;
 use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::mesh::{MeshBuilder, VERTEX_STRIDE_BYTES};
 use crate::palette::{BG_SANDSTONE_DARK, LinearColor, SURFACE};
-use crate::scene::build_scene_mesh_with_banner;
+use crate::scene::build_scene_mesh_with_theme_and_banner;
+use crate::{AspectRatio, RenderConfig, RenderTheme};
 
 const INITIAL_VERTEX_BYTES: usize = 512 * 1024;
 const INITIAL_INDEX_BYTES: usize = 256 * 1024;
@@ -238,21 +238,26 @@ impl OffscreenRenderer {
             Camera2D::fit_arena(self.config, arena)
         };
         cam.set_shake(snapshot.tick, fx.shake_intensity);
-        build_scene_mesh_with_banner(
+        let effective_theme =
+            if self.config.aspect == AspectRatio::Widescreen16x9 && match_banner.is_some() {
+                RenderTheme::Colosseum
+            } else {
+                self.config.theme
+            };
+        build_scene_mesh_with_theme_and_banner(
             &mut self.mesh,
             cam,
             arena,
             contestants,
             snapshot,
             fx,
+            effective_theme,
             match_banner,
         );
-        let clear_color =
-            if self.config.aspect == crate::AspectRatio::Widescreen16x9 && match_banner.is_some() {
-                BG_SANDSTONE_DARK
-            } else {
-                SURFACE
-            };
+        let clear_color = match effective_theme {
+            RenderTheme::Colosseum => BG_SANDSTONE_DARK,
+            RenderTheme::Dark => SURFACE,
+        };
         self.submit_current_mesh_and_readback(clear_color)
     }
 

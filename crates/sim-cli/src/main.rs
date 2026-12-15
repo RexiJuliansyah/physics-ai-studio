@@ -15,9 +15,27 @@ use sim_core::{
 };
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
-    DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, RenderConfig, export_match_to_mp4,
-    render_sfx_preview,
+    DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, RenderConfig, RenderTheme,
+    export_match_to_mp4, render_sfx_preview,
 };
+
+/// Visual theme CLI value (`colosseum` or `dark`) for `sim-cli render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ThemeArg {
+    /// Warm Sandstone Colosseum + Parchment Ivory cards (default for 9:16 Shorts).
+    Colosseum,
+    /// Legacy dark studio slate theme (`#16191E` / `#1E2229`).
+    Dark,
+}
+
+impl ThemeArg {
+    const fn into_render_theme(self) -> RenderTheme {
+        match self {
+            Self::Colosseum => RenderTheme::Colosseum,
+            Self::Dark => RenderTheme::Dark,
+        }
+    }
+}
 
 /// Binary CLI toggle value (`on` or `off`) for overriding boolean match rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -158,6 +176,9 @@ enum Commands {
         /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
         #[arg(long = "ultimates", value_enum)]
         ultimates: Option<ToggleArg>,
+        /// Visual presentation theme (`colosseum` or `dark`; defaults to `colosseum` for 9:16 and `dark` for 16:9).
+        #[arg(long = "theme", value_enum)]
+        theme: Option<ThemeArg>,
     },
     /// Render a demo `.wav` of every procedural SFX (0.4 s gaps) incl. a 6x rapid parry combo.
     SfxPreview {
@@ -241,6 +262,7 @@ fn main() -> Result<()> {
             announcer_db,
             no_loudnorm,
             ultimates,
+            theme,
         } => run_render(&RenderArgs {
             match_path,
             left,
@@ -259,6 +281,7 @@ fn main() -> Result<()> {
             announcer_db,
             loudnorm: !no_loudnorm,
             ultimates,
+            theme,
         }),
         Commands::SfxPreview { out, seed } => run_sfx_preview(&out, seed),
         Commands::Tournament {
@@ -555,11 +578,16 @@ struct RenderArgs {
     announcer_db: f32,
     loudnorm: bool,
     ultimates: Option<ToggleArg>,
+    theme: Option<ThemeArg>,
 }
 
 fn run_render(args: &RenderArgs) -> Result<()> {
     let aspect = AspectRatio::parse_str(&args.aspect)
         .with_context(|| format!("invalid --aspect argument `{}`", args.aspect))?;
+    let theme = args.theme.map_or_else(
+        || RenderTheme::default_for_aspect(aspect),
+        ThemeArg::into_render_theme,
+    );
     let (mut config, source_label) = resolve_match_config(
         args.match_path.as_deref(),
         args.left.as_deref(),
@@ -572,6 +600,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
 
     let options = ExportOptions {
         aspect,
+        theme,
         max_ticks: args.max_ticks,
         post_ko_ticks: DEFAULT_POST_KO_TICKS,
         enable_audio: args.enable_audio,
