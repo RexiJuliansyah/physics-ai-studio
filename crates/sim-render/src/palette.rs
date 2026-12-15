@@ -59,6 +59,39 @@ pub const ARENA_IMPACT_DUST: LinearColor = srgb_hex(0xEF, 0xE9, 0xDC, 1.0);
 /// Crisp cel-shaded manga ink outline (`#1B1917`).
 pub const ARENA_INK_OUTLINE: LinearColor = srgb_hex(0x1B, 0x19, 0x17, 1.0);
 
+// --- Warm Sandstone Colosseum + Parchment Tournament Theme (16:9 Option B) ---
+
+/// Outer warm sandstone backdrop edge (`#3D3125`).
+pub const BG_SANDSTONE_DARK: LinearColor = srgb_hex(61, 49, 37, 1.0);
+/// Mid warm sandstone backdrop & stone tribune tier (`#594A3B`).
+pub const BG_SANDSTONE_MED: LinearColor = srgb_hex(89, 74, 59, 1.0);
+/// Light warm sandstone concentric decagon relief & highlights (`#6B5948`).
+pub const BG_SANDSTONE_LIGHT: LinearColor = srgb_hex(107, 89, 72, 1.0);
+/// Sunlit warm sandstone tribune highlight bevel (`#846B51`).
+pub const SANDSTONE_WARM_MID: LinearColor = srgb_hex(132, 107, 81, 1.0);
+/// Deep sandstone masonry mortar groove (`#33291F`).
+pub const SANDSTONE_MORTAR: LinearColor = srgb_hex(51, 41, 31, 1.0);
+/// Parchment ivory card base surface (`#F8F3E8`).
+pub const PARCHMENT_IVORY: LinearColor = srgb_hex(248, 243, 232, 1.0);
+/// Recessed warm parchment tint for TBD slots, stat tracks, and skill wells (`#EAE0CB`).
+pub const PARCHMENT_CREAM_TINT: LinearColor = srgb_hex(234, 224, 203, 1.0);
+/// Solid 2D drop shadow beneath parchment cards (`#2A2119`).
+pub const PARCHMENT_SHADOW: LinearColor = srgb_hex(42, 33, 25, 1.0);
+/// Standard forged bronze card & plaque border (`#6E553A`).
+pub const BRONZE_BORDER: LinearColor = srgb_hex(110, 85, 58, 1.0);
+/// Warm hammered gold accent for titles, active frames, and ornaments (`#E8A838`).
+pub const GOLD_ACCENT: LinearColor = srgb_hex(232, 168, 56, 1.0);
+/// High-contrast dark charcoal ink over parchment surfaces (`#1E1813`).
+pub const TEXT_DARK_CHARCOAL: LinearColor = srgb_hex(30, 24, 19, 1.0);
+/// Warm cream light text over dark sandstone surfaces (`#F5ECD8`).
+pub const TEXT_CREAM_LIGHT: LinearColor = srgb_hex(245, 236, 216, 1.0);
+/// Tournament victory badge & sunlit HP bar green (`#4E9A51`).
+pub const BADGE_WIN_GREEN: LinearColor = srgb_hex(78, 154, 81, 1.0);
+/// Tournament eliminated badge & left colosseum banner crimson (`#9E2A2B`).
+pub const BADGE_ELIM_RED: LinearColor = srgb_hex(158, 42, 43, 1.0);
+/// Right colosseum banner & team accent steel blue (`#2A6D7A`).
+pub const ACCENT_STEEL_BLUE: LinearColor = srgb_hex(42, 109, 122, 1.0);
+
 /// Returns a copy of `color` with its alpha channel replaced.
 #[must_use]
 pub const fn with_alpha(color: LinearColor, alpha: f32) -> LinearColor {

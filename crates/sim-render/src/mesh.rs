@@ -712,6 +712,126 @@ impl MeshBuilder {
         self.push_triangle(idx[0], idx[2], idx[3]);
     }
 
+    /// Draws a screen-space quad with independent per-vertex colors (for gradients & sunbursts).
+    pub fn push_screen_quad_gradient(
+        &mut self,
+        cam: Camera2D,
+        pts_px: [[f32; 2]; 4],
+        colors: [LinearColor; 4],
+    ) {
+        let mut idx = [0_u32; 4];
+        for (slot, (pt, col)) in idx.iter_mut().zip(pts_px.into_iter().zip(colors)) {
+            *slot = self.push_ndc_vertex(cam.screen_px_to_ndc(pt), col);
+        }
+        self.push_triangle(idx[0], idx[1], idx[2]);
+        self.push_triangle(idx[0], idx[2], idx[3]);
+    }
+
+    /// Draws a filled regular N-gon in screen pixel coordinates (`+Y` down).
+    pub fn push_screen_polygon(
+        &mut self,
+        cam: Camera2D,
+        center_px: [f32; 2],
+        circumradius_px: f32,
+        segments: u16,
+        start_angle_rad: f32,
+        color: LinearColor,
+    ) {
+        let segs = segments.max(3);
+        if circumradius_px <= 0.0 {
+            return;
+        }
+        let center = self.push_ndc_vertex(cam.screen_px_to_ndc(center_px), color);
+        let first = self.vertex_count;
+        for i in 0..segs {
+            let angle = start_angle_rad + (f32::from(i) / f32::from(segs)) * TAU;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let pt = [
+                center_px[0] + cos_a * circumradius_px,
+                center_px[1] + sin_a * circumradius_px,
+            ];
+            self.push_ndc_vertex(cam.screen_px_to_ndc(pt), color);
+        }
+        for i in 0..u32::from(segs) {
+            let next = (i + 1) % u32::from(segs);
+            self.push_triangle(center, first + i, first + next);
+        }
+    }
+
+    /// Draws a thick regular N-gon ring/annulus in screen pixel coordinates (`+Y` down).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_screen_polygon_ring(
+        &mut self,
+        cam: Camera2D,
+        center_px: [f32; 2],
+        inner_circumradius_px: f32,
+        outer_circumradius_px: f32,
+        segments: u16,
+        start_angle_rad: f32,
+        color: LinearColor,
+    ) {
+        let segs = segments.max(3);
+        if outer_circumradius_px <= inner_circumradius_px || outer_circumradius_px <= 0.0 {
+            return;
+        }
+        let inner_r = inner_circumradius_px.max(0.0);
+        let first = self.vertex_count;
+        for i in 0..segs {
+            let angle = start_angle_rad + (f32::from(i) / f32::from(segs)) * TAU;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let inner = [
+                center_px[0] + cos_a * inner_r,
+                center_px[1] + sin_a * inner_r,
+            ];
+            let outer = [
+                center_px[0] + cos_a * outer_circumradius_px,
+                center_px[1] + sin_a * outer_circumradius_px,
+            ];
+            self.push_ndc_vertex(cam.screen_px_to_ndc(inner), color);
+            self.push_ndc_vertex(cam.screen_px_to_ndc(outer), color);
+        }
+        for i in 0..u32::from(segs) {
+            let next = (i + 1) % u32::from(segs);
+            let i0 = first + i * 2;
+            let o0 = i0 + 1;
+            let i1 = first + next * 2;
+            let o1 = i1 + 1;
+            self.push_triangle(i0, o0, o1);
+            self.push_triangle(i0, o1, i1);
+        }
+    }
+
+    /// Draws a smooth radial gradient disc in screen pixel coordinates (`+Y` down).
+    pub fn push_screen_radial_gradient(
+        &mut self,
+        cam: Camera2D,
+        center_px: [f32; 2],
+        radius_px: f32,
+        segments: u16,
+        inner_color: LinearColor,
+        outer_color: LinearColor,
+    ) {
+        let segs = segments.max(8);
+        if radius_px <= 0.0 {
+            return;
+        }
+        let center = self.push_ndc_vertex(cam.screen_px_to_ndc(center_px), inner_color);
+        let first = self.vertex_count;
+        for i in 0..segs {
+            let angle = (f32::from(i) / f32::from(segs)) * TAU;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let pt = [
+                center_px[0] + cos_a * radius_px,
+                center_px[1] + sin_a * radius_px,
+            ];
+            self.push_ndc_vertex(cam.screen_px_to_ndc(pt), outer_color);
+        }
+        for i in 0..u32::from(segs) {
+            let next = (i + 1) % u32::from(segs);
+            self.push_triangle(center, first + i, first + next);
+        }
+    }
+
     /// Draws a straight line segment with explicit pixel thickness in screen space (`+Y` down).
     pub fn push_screen_segment(
         &mut self,

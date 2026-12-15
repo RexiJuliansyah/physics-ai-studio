@@ -18,7 +18,11 @@ use sim_render::{
     build_bracket_scene_mesh, build_champion_scene_mesh, build_spotlight_scene_mesh,
     concat_segments_to_mp4, export_bracket_scene_to_mp4, export_champion_scene_to_mp4,
     export_custom_scene_to_mp4, export_match_to_mp4_with_renderer, export_spotlight_scene_to_mp4,
-    palette::{ON_PRIMARY, PRIMARY, SURFACE_ELEVATED},
+    palette::{
+        ACCENT_STEEL_BLUE, BADGE_ELIM_RED, BADGE_WIN_GREEN, BG_SANDSTONE_DARK, BG_SANDSTONE_LIGHT,
+        BG_SANDSTONE_MED, BRONZE_BORDER, GOLD_ACCENT, ON_PRIMARY, PARCHMENT_IVORY,
+        PARCHMENT_SHADOW, PRIMARY, SURFACE_ELEVATED, TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL,
+    },
     probe_media_duration_secs, resolve_spotlight_frames,
 };
 
@@ -844,6 +848,303 @@ fn bo3_scoreboard_pips_light_up_accurately_and_clear_score_text_for_all_states()
                 );
             }
         }
+    }
+
+    Ok(())
+}
+
+fn is_warm_sandstone(rgb: [u8; 3]) -> bool {
+    // Warm sandstone always leans amber-brown (R > G > B) and never cool dark slate (#16191E).
+    rgb[0] >= 48 && rgb[0] > rgb[1] && rgb[1] > rgb[2]
+}
+
+fn is_parchment_ivory(rgb: [u8; 3]) -> bool {
+    rgb[0] >= 225 && rgb[1] >= 218 && rgb[2] >= 200 && rgb[0] >= rgb[2]
+}
+
+#[test]
+fn warm_sandstone_palette_constants_have_valid_linear_channels() {
+    let tokens = [
+        BG_SANDSTONE_DARK,
+        BG_SANDSTONE_MED,
+        BG_SANDSTONE_LIGHT,
+        PARCHMENT_IVORY,
+        PARCHMENT_SHADOW,
+        BRONZE_BORDER,
+        GOLD_ACCENT,
+        TEXT_DARK_CHARCOAL,
+        TEXT_CREAM_LIGHT,
+        BADGE_WIN_GREEN,
+        BADGE_ELIM_RED,
+        ACCENT_STEEL_BLUE,
+    ];
+    for c in tokens {
+        for ch in c {
+            assert!(
+                (0.0..=1.0).contains(&ch),
+                "palette channel out of range: {c:?}"
+            );
+        }
+        assert!(
+            (c[3] - 1.0).abs() < 1e-6,
+            "opaque token must have alpha 1.0"
+        );
+    }
+    // Warm sandstone dark must be warmer (R > B) and parchment much brighter than shadow.
+    const {
+        assert!(BG_SANDSTONE_DARK[0] > BG_SANDSTONE_DARK[2]);
+        assert!(PARCHMENT_IVORY[0] > PARCHMENT_SHADOW[0] + 0.5);
+        assert!(GOLD_ACCENT[0] > GOLD_ACCENT[2] + 0.3);
+        assert!(BADGE_WIN_GREEN[1] > BADGE_WIN_GREEN[0]);
+        assert!(BADGE_ELIM_RED[0] > BADGE_ELIM_RED[2]);
+        assert!(ACCENT_STEEL_BLUE[2] > ACCENT_STEEL_BLUE[0]);
+    }
+}
+
+#[test]
+fn tournament_scenes_render_warm_sandstone_backdrop_and_parchment_cards()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bracket = sample_bo3_bracket();
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))?;
+
+    // 1. BracketScene: warm sandstone backdrop + parchment participant card + parchment footer.
+    let bracket_spec = BracketSceneSpec {
+        bracket: &bracket,
+        mode: BracketSceneMode::Intro,
+    };
+    let b_frame = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_bracket_scene_mesh(
+                mesh,
+                cam,
+                &bracket_spec,
+                BRACKET_INTRO_FRAMES / 2,
+                BRACKET_INTRO_FRAMES,
+            );
+        })?
+        .to_vec();
+    let b_bg = pixel_rgb_at(&b_frame, 1920, 8, 540)?;
+    assert!(
+        is_warm_sandstone(b_bg),
+        "bracket backdrop edge must be warm sandstone, got {b_bg:?}"
+    );
+    // Inside QF1 top-left card parchment area (right half of card, away from icon & text).
+    let b_card = pixel_rgb_at(&b_frame, 1920, 330, 252)?;
+    assert!(
+        is_parchment_ivory(b_card),
+        "bracket slot card must use parchment ivory fill, got {b_card:?}"
+    );
+    // Inside bottom parchment banner (left padding clear of centered text).
+    let b_footer = pixel_rgb_at(&b_frame, 1920, 210, 1010)?;
+    assert!(
+        is_parchment_ivory(b_footer),
+        "bracket bottom banner must use parchment ivory fill, got {b_footer:?}"
+    );
+
+    // 2. SpotlightScene: warm sandstone backdrop + parchment left/right cards.
+    let qf1 = bracket.matches.first().ok_or("missing QF1")?;
+    let spot_spec = SpotlightSceneSpec {
+        title: &bracket.title,
+        record: qf1,
+        ultimates: true,
+        grand_final_format: GrandFinalFormat::Bo3,
+        prior_series_score: None,
+    };
+    let s_frame = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_spotlight_scene_mesh(mesh, cam, &spot_spec, 90, SPOTLIGHT_BASE_FRAMES);
+        })?
+        .to_vec();
+    let s_bg = pixel_rgb_at(&s_frame, 1920, 10, 540)?;
+    assert!(
+        is_warm_sandstone(s_bg),
+        "spotlight backdrop edge must be warm sandstone, got {s_bg:?}"
+    );
+    // Left & right parchment card interior near top corners (away from medallion and text).
+    let s_left_card = pixel_rgb_at(&s_frame, 1920, 145, 260)?;
+    let s_right_card = pixel_rgb_at(&s_frame, 1920, 1775, 260)?;
+    assert!(
+        is_parchment_ivory(s_left_card),
+        "spotlight left card must be parchment ivory, got {s_left_card:?}"
+    );
+    assert!(
+        is_parchment_ivory(s_right_card),
+        "spotlight right card must be parchment ivory, got {s_right_card:?}"
+    );
+
+    // 3. ChampionScene: warm sandstone backdrop + parchment bottom stat card.
+    let champ_spec = ChampionSceneSpec { bracket: &bracket };
+    let c_frame = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_champion_scene_mesh(mesh, cam, &champ_spec, 150, CHAMPION_PODIUM_FRAMES);
+        })?
+        .to_vec();
+    let c_bg = pixel_rgb_at(&c_frame, 1920, 10, 540)?;
+    assert!(
+        is_warm_sandstone(c_bg),
+        "champion backdrop edge must be warm sandstone, got {c_bg:?}"
+    );
+    // Inside first bottom stat card parchment interior (top-left padding away from text).
+    let c_stat = pixel_rgb_at(&c_frame, 1920, 130, 886)?;
+    assert!(
+        is_parchment_ivory(c_stat),
+        "champion stat card must use parchment ivory fill, got {c_stat:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn match_arena_16x9_tournament_mode_renders_sandstone_tribunes_and_hanging_banners()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = build_duel_match(48_209, "dragon_slayer", "titan_bow")?;
+    cfg.rules.ultimates_enabled = true;
+    let world = sim_core::SimulationWorld::try_new(&cfg)?;
+    let snap = world.snapshot();
+    let mut fx = sim_render::FxState::default();
+    fx.update_with_contestants(&snap, &cfg.contestants);
+
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))?;
+    let frame = renderer
+        .render_frame_with_banner(
+            &cfg.arena,
+            &cfg.contestants,
+            &snap,
+            &fx,
+            Some("SEASON 1 CHAMPIONSHIP | GRAND FINAL - GAME 3 (1-1)"),
+        )?
+        .to_vec();
+
+    // Outer left/right tribune tiers between side pillars and the decagon must be warm sandstone.
+    let left_tribune_px = pixel_rgb_at(&frame, 1920, 420, 540)?;
+    let right_tribune_px = pixel_rgb_at(&frame, 1920, 1500, 540)?;
+    assert!(
+        is_warm_sandstone(left_tribune_px) && is_warm_sandstone(right_tribune_px),
+        "tournament 16:9 match arena outer tribunes must be warm sandstone, got left={left_tribune_px:?} right={right_tribune_px:?}"
+    );
+
+    // Left vertical banner zone must contain crimson cloth pixels (`BADGE_ELIM_RED`).
+    let mut red_banner_px = 0_usize;
+    for y in 420_usize..660_usize {
+        for x in 45_usize..175_usize {
+            let [r, g, b] = pixel_rgb_at(&frame, 1920, x, y)?;
+            if r >= 120 && r > g.saturating_add(45) && r > b.saturating_add(45) {
+                red_banner_px += 1;
+            }
+        }
+    }
+    assert!(
+        red_banner_px > 2_000,
+        "expected left crimson colosseum banner in tournament 16:9 arena, found {red_banner_px} px"
+    );
+
+    // Right vertical banner zone must contain steel-blue cloth pixels (`ACCENT_STEEL_BLUE`).
+    let mut blue_banner_px = 0_usize;
+    for y in 420_usize..660_usize {
+        for x in 1745_usize..1875_usize {
+            let [r, g, b] = pixel_rgb_at(&frame, 1920, x, y)?;
+            if b >= 95 && b > r.saturating_add(35) && g > r.saturating_add(25) {
+                blue_banner_px += 1;
+            }
+        }
+    }
+    assert!(
+        blue_banner_px > 2_000,
+        "expected right steel-blue colosseum banner in tournament 16:9 arena, found {blue_banner_px} px"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn bracket_up_next_badge_and_champion_stat_sublabels_have_high_dark_contrast()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bracket = sample_bo3_bracket();
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))?;
+
+    let is_dark_charcoal = |rgb: [u8; 3]| -> bool { rgb[0] <= 50 && rgb[1] <= 45 && rgb[2] <= 40 };
+
+    // 1. BracketScene Intro (QF1 UP NEXT badge) & Transition (GF-G2 -> GF-G3 UP NEXT finalist badge):
+    // crisp 2x2-aligned dark charcoal glyph strokes inside the gold UP NEXT pill.
+    let intro_spec = BracketSceneSpec {
+        bracket: &bracket,
+        mode: BracketSceneMode::Intro,
+    };
+    let intro_frame = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_bracket_scene_mesh(
+                mesh,
+                cam,
+                &intro_spec,
+                BRACKET_INTRO_FRAMES / 2,
+                BRACKET_INTRO_FRAMES,
+            );
+        })?
+        .to_vec();
+    let mut qf_up_next_dark_px = 0_usize;
+    for y in 244_usize..264_usize {
+        for x in 126_usize..222_usize {
+            if is_dark_charcoal(pixel_rgb_at(&intro_frame, 1920, x, y)?) {
+                qf_up_next_dark_px += 1;
+            }
+        }
+    }
+    assert!(
+        qf_up_next_dark_px >= 220,
+        "QF1 UP NEXT badge must render crisp bold dark charcoal text, found {qf_up_next_dark_px} px"
+    );
+
+    let gf_spec = BracketSceneSpec {
+        bracket: &bracket,
+        mode: BracketSceneMode::Transition {
+            completed_match_index: 7,
+        },
+    };
+    let gf_frame = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_bracket_scene_mesh(
+                mesh,
+                cam,
+                &gf_spec,
+                BRACKET_TRANSITION_FRAMES - 1,
+                BRACKET_TRANSITION_FRAMES,
+            );
+        })?
+        .to_vec();
+    let mut gf_up_next_dark_px = 0_usize;
+    for y in 428_usize..448_usize {
+        for x in 884_usize..980_usize {
+            if is_dark_charcoal(pixel_rgb_at(&gf_frame, 1920, x, y)?) {
+                gf_up_next_dark_px += 1;
+            }
+        }
+    }
+    assert!(
+        gf_up_next_dark_px >= 220,
+        "Grand Final UP NEXT badge must render crisp bold dark charcoal text, found {gf_up_next_dark_px} px"
+    );
+
+    // 2. ChampionScene: all 4 bottom stat card sub-labels must use high-contrast dark charcoal
+    // over PARCHMENT_IVORY (not faint green/terracotta accent tones).
+    let champ_spec = ChampionSceneSpec { bracket: &bracket };
+    let champ_frame = renderer
+        .render_custom_frame(|mesh, cam| {
+            build_champion_scene_mesh(mesh, cam, &champ_spec, 150, CHAMPION_PODIUM_FRAMES);
+        })?
+        .to_vec();
+    for (card_idx, card_left) in [102_usize, 538, 974, 1410].into_iter().enumerate() {
+        let mut dark_sub_px = 0_usize;
+        for y in 964_usize..992_usize {
+            for x in (card_left + 16)..(card_left + 392) {
+                if is_dark_charcoal(pixel_rgb_at(&champ_frame, 1920, x, y)?) {
+                    dark_sub_px += 1;
+                }
+            }
+        }
+        assert!(
+            dark_sub_px >= 120,
+            "ChampionScene stat card {card_idx} sub-label must use high-contrast dark charcoal over parchment, found {dark_sub_px} px"
+        );
     }
 
     Ok(())

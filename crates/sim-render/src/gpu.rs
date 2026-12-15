@@ -9,7 +9,7 @@ use crate::camera::Camera2D;
 use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::mesh::{MeshBuilder, VERTEX_STRIDE_BYTES};
-use crate::palette::SURFACE;
+use crate::palette::{BG_SANDSTONE_DARK, LinearColor, SURFACE};
 use crate::scene::build_scene_mesh_with_banner;
 
 const INITIAL_VERTEX_BYTES: usize = 512 * 1024;
@@ -247,7 +247,13 @@ impl OffscreenRenderer {
             fx,
             match_banner,
         );
-        self.submit_current_mesh_and_readback()
+        let clear_color =
+            if self.config.aspect == crate::AspectRatio::Widescreen16x9 && match_banner.is_some() {
+                BG_SANDSTONE_DARK
+            } else {
+                SURFACE
+            };
+        self.submit_current_mesh_and_readback(clear_color)
     }
 
     /// Renders a custom screen-space scene constructed by `build_fn` into the internal tightly
@@ -262,11 +268,14 @@ impl OffscreenRenderer {
         self.mesh.clear();
         let cam = Camera2D::screen_only(self.config);
         build_fn(&mut self.mesh, cam);
-        self.submit_current_mesh_and_readback()
+        self.submit_current_mesh_and_readback(SURFACE)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn submit_current_mesh_and_readback(&mut self) -> Result<&[u8], RenderError> {
+    fn submit_current_mesh_and_readback(
+        &mut self,
+        clear_color: LinearColor,
+    ) -> Result<&[u8], RenderError> {
         let v_bytes = self.mesh.vertex_bytes();
         let i_bytes = self.mesh.index_bytes();
         let index_count = self.mesh.index_count();
@@ -311,9 +320,9 @@ impl OffscreenRenderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(SURFACE[0]),
-                            g: f64::from(SURFACE[1]),
-                            b: f64::from(SURFACE[2]),
+                            r: f64::from(clear_color[0]),
+                            g: f64::from(clear_color[1]),
+                            b: f64::from(clear_color[2]),
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,

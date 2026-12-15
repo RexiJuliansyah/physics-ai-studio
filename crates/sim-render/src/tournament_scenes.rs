@@ -6,7 +6,7 @@
 #![allow(clippy::cast_precision_loss)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f32::consts::{FRAC_PI_4, TAU};
+use std::f32::consts::{FRAC_PI_4, FRAC_PI_8, PI, TAU};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -23,10 +23,11 @@ use crate::export::{SceneAudioOptions, SceneExportSummary, export_custom_scene_t
 use crate::gpu::OffscreenRenderer;
 use crate::mesh::MeshBuilder;
 use crate::palette::{
-    ARENA_BRONZE_GUARD, ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_STONE_BASE,
-    ARENA_STONE_LIGHT, ARENA_STONE_SHADOW, BORDER_STRONG, BORDER_SUBTLE, ERROR, LinearColor,
-    NEUTRAL, ON_PRIMARY, ON_SURFACE, ON_SURFACE_MUTED, PRIMARY, PRIMARY_HOVER, SECONDARY, SUCCESS,
-    SURFACE, SURFACE_ELEVATED, SURFACE_PANEL, TERTIARY, parse_hex_or, with_alpha,
+    ACCENT_STEEL_BLUE, ARENA_BRONZE_GUARD, ARENA_IMPACT_SPARK, ARENA_STONE_BASE, ARENA_STONE_LIGHT,
+    ARENA_STONE_SHADOW, BADGE_ELIM_RED, BADGE_WIN_GREEN, BG_SANDSTONE_DARK, BG_SANDSTONE_LIGHT,
+    BG_SANDSTONE_MED, BRONZE_BORDER, GOLD_ACCENT, LinearColor, PARCHMENT_CREAM_TINT,
+    PARCHMENT_IVORY, PARCHMENT_SHADOW, PRIMARY, SANDSTONE_MORTAR, SANDSTONE_WARM_MID, TERTIARY,
+    TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL, parse_hex_or, with_alpha,
 };
 
 /// Fixed frame count for the opening full-bracket intro (`4.0 s` at `60 FPS`).
@@ -328,6 +329,35 @@ fn archetype_label(archetype: WeaponArchetype) -> &'static str {
     }
 }
 
+fn passive_description(archetype: WeaponArchetype) -> &'static str {
+    match archetype {
+        WeaponArchetype::RapidSlash => "STACKING SPIN SPEED ON HIT",
+        WeaponArchetype::HeavyCrush => "+DMG ON HEAVY IMPACT",
+        WeaponArchetype::ChargeParry => "PARRY BOOSTS TEMPO + GUARD",
+        WeaponArchetype::BattleAxe => "BONUS EXECUTE ON LOW HP FOES",
+        WeaponArchetype::Spear => "EXTENDS REACH ON EVERY STRIKE",
+        WeaponArchetype::Shield => "REFLECTS IRON THORNS ON CLASH",
+        WeaponArchetype::Bow => "RAPID MULTI-ARROW VOLLEY",
+        WeaponArchetype::Wand => "RICOCHET ARCANE ORB BURST",
+    }
+}
+
+fn format_champion_heading(title: &str) -> String {
+    let upper = title.trim().to_ascii_uppercase();
+    if let Some(prefix) = upper.strip_suffix("SHIP")
+        && prefix.ends_with("CHAMPION")
+    {
+        return prefix.to_owned();
+    }
+    if upper.contains("CHAMPION") {
+        String::from("TOURNAMENT CHAMPION")
+    } else if upper.is_empty() {
+        String::from("SEASON 1 CHAMPION")
+    } else {
+        format!("{upper} CHAMPION")
+    }
+}
+
 fn ease_out_cubic(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     let inv = 1.0 - x;
@@ -339,15 +369,215 @@ fn frame_progress(frame_idx: u64, total_frames: u64) -> f32 {
     (frame_idx as f32 / denom).clamp(0.0, 1.0)
 }
 
-fn draw_backdrop_grid(mesh: &mut MeshBuilder, cam: Camera2D) {
+/// Draws the Warm Sandstone Colosseum backdrop (`BG_SANDSTONE_DARK` -> `BG_SANDSTONE_MED`),
+/// concentric sandstone decagon masonry relief (`BG_SANDSTONE_LIGHT`), and bronze-gold
+/// architectural border with stepped corner ornaments.
+#[allow(clippy::too_many_lines)]
+fn draw_sandstone_backdrop(mesh: &mut MeshBuilder, cam: Camera2D) {
     let w = cam.width_px;
     let h = cam.height_px;
-    mesh.push_screen_rect(cam, 0.0, 0.0, w, h, SURFACE);
-    // Subtle architectural Colosseum framing border & top/bottom accent bars (strictly non-neon).
-    mesh.push_screen_rect(cam, 20.0, 20.0, w - 40.0, 2.0, BORDER_SUBTLE);
-    mesh.push_screen_rect(cam, 20.0, h - 22.0, w - 40.0, 2.0, BORDER_SUBTLE);
-    mesh.push_screen_rect(cam, 20.0, 20.0, 2.0, h - 40.0, BORDER_SUBTLE);
-    mesh.push_screen_rect(cam, w - 22.0, 20.0, 2.0, h - 40.0, BORDER_SUBTLE);
+    let center = [w * 0.5, h * 0.5];
+
+    // 1. Base outer warm sandstone matte & smooth radial center glow.
+    mesh.push_screen_rect(cam, 0.0, 0.0, w, h, BG_SANDSTONE_DARK);
+    mesh.push_screen_radial_gradient(
+        cam,
+        center,
+        w * 0.62,
+        40,
+        BG_SANDSTONE_MED,
+        BG_SANDSTONE_DARK,
+    );
+    mesh.push_screen_radial_gradient(
+        cam,
+        center,
+        h * 0.58,
+        36,
+        with_alpha(BG_SANDSTONE_LIGHT, 0.68),
+        with_alpha(BG_SANDSTONE_MED, 0.0),
+    );
+
+    // 2. Concentric decagon architectural stone masonry pattern.
+    let segs = 10_u16;
+    let start_angle = PI / 10.0;
+    let ring_radii = [210.0_f32, 360.0, 520.0, 695.0, 885.0];
+
+    // Radial stone block seams between concentric rings.
+    for i in 0..segs {
+        let angle = start_angle + (f32::from(i) / f32::from(segs)) * TAU;
+        let (s, c) = angle.sin_cos();
+        let p0 = [center[0] + c * 210.0, center[1] + s * 210.0];
+        let p1 = [center[0] + c * 960.0, center[1] + s * 960.0];
+        mesh.push_screen_segment(cam, p0, p1, 3.0, with_alpha(SANDSTONE_MORTAR, 0.42));
+        mesh.push_screen_segment(
+            cam,
+            [p0[0] + 1.5, p0[1] + 1.5],
+            [p1[0] + 1.5, p1[1] + 1.5],
+            1.5,
+            with_alpha(SANDSTONE_WARM_MID, 0.24),
+        );
+
+        // Staggered mid-facet masonry joints on alternating bands.
+        let mid_angle = angle + PI / 10.0;
+        let (ms, mc) = mid_angle.sin_cos();
+        for (r0, r1) in [(210.0_f32, 360.0_f32), (520.0, 695.0)] {
+            mesh.push_screen_segment(
+                cam,
+                [center[0] + mc * r0, center[1] + ms * r0],
+                [center[0] + mc * r1, center[1] + ms * r1],
+                2.5,
+                with_alpha(SANDSTONE_MORTAR, 0.34),
+            );
+        }
+    }
+
+    for &r in &ring_radii {
+        mesh.push_screen_polygon_ring(
+            cam,
+            center,
+            r - 5.0,
+            r + 2.0,
+            segs,
+            start_angle,
+            with_alpha(SANDSTONE_MORTAR, 0.42),
+        );
+        mesh.push_screen_polygon_ring(
+            cam,
+            center,
+            r - 2.0,
+            r + 5.0,
+            segs,
+            start_angle,
+            with_alpha(BG_SANDSTONE_LIGHT, 0.72),
+        );
+    }
+
+    // 3. Outer bronze-gold architectural frame & stepped Colosseum corner ornaments.
+    let m = 18.0_f32;
+    let outer_w = w - m * 2.0;
+    let outer_h = h - m * 2.0;
+    // Shadow backing for crisp edge definition.
+    mesh.push_screen_rect(cam, m - 2.0, m - 2.0, outer_w + 4.0, 7.0, PARCHMENT_SHADOW);
+    mesh.push_screen_rect(
+        cam,
+        m - 2.0,
+        h - m - 5.0,
+        outer_w + 4.0,
+        7.0,
+        PARCHMENT_SHADOW,
+    );
+    mesh.push_screen_rect(cam, m - 2.0, m - 2.0, 7.0, outer_h + 4.0, PARCHMENT_SHADOW);
+    mesh.push_screen_rect(
+        cam,
+        w - m - 5.0,
+        m - 2.0,
+        7.0,
+        outer_h + 4.0,
+        PARCHMENT_SHADOW,
+    );
+
+    // Primary gold border rails.
+    mesh.push_screen_rect(cam, m, m, outer_w, 3.0, GOLD_ACCENT);
+    mesh.push_screen_rect(cam, m, h - m - 3.0, outer_w, 3.0, GOLD_ACCENT);
+    mesh.push_screen_rect(cam, m, m, 3.0, outer_h, GOLD_ACCENT);
+    mesh.push_screen_rect(cam, w - m - 3.0, m, 3.0, outer_h, GOLD_ACCENT);
+
+    // Secondary bronze inset rail.
+    let m2 = m + 8.0;
+    let w2 = w - m2 * 2.0;
+    let h2 = h - m2 * 2.0;
+    mesh.push_screen_rect(cam, m2, m2, w2, 1.5, with_alpha(BRONZE_BORDER, 0.75));
+    mesh.push_screen_rect(
+        cam,
+        m2,
+        h - m2 - 1.5,
+        w2,
+        1.5,
+        with_alpha(BRONZE_BORDER, 0.75),
+    );
+    mesh.push_screen_rect(cam, m2, m2, 1.5, h2, with_alpha(BRONZE_BORDER, 0.75));
+    mesh.push_screen_rect(
+        cam,
+        w - m2 - 1.5,
+        m2,
+        1.5,
+        h2,
+        with_alpha(BRONZE_BORDER, 0.75),
+    );
+
+    // Stepped Greek-key corner ornaments at all 4 screen corners.
+    draw_screen_corner_ornament(mesh, cam, m, m, 1.0, 1.0);
+    draw_screen_corner_ornament(mesh, cam, w - m, m, -1.0, 1.0);
+    draw_screen_corner_ornament(mesh, cam, m, h - m, 1.0, -1.0);
+    draw_screen_corner_ornament(mesh, cam, w - m, h - m, -1.0, -1.0);
+}
+
+fn draw_screen_corner_ornament(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    ox: f32,
+    oy: f32,
+    sx: f32,
+    sy: f32,
+) {
+    let rect = |mesh: &mut MeshBuilder, x0: f32, y0: f32, rw: f32, rh: f32, col: LinearColor| {
+        let px0 = ox + sx * x0;
+        let py0 = oy + sy * y0;
+        let px1 = ox + sx * (x0 + rw);
+        let py1 = oy + sy * (y0 + rh);
+        let rx = px0.min(px1);
+        let ry = py0.min(py1);
+        mesh.push_screen_rect(cam, rx, ry, (px1 - px0).abs(), (py1 - py0).abs(), col);
+    };
+    // Recessed bronze square backing + stepped gold fretwork.
+    rect(mesh, 0.0, 0.0, 48.0, 48.0, PARCHMENT_SHADOW);
+    rect(mesh, 2.0, 2.0, 44.0, 44.0, BG_SANDSTONE_DARK);
+    rect(mesh, 0.0, 0.0, 48.0, 4.0, GOLD_ACCENT);
+    rect(mesh, 0.0, 0.0, 4.0, 48.0, GOLD_ACCENT);
+    rect(mesh, 10.0, 10.0, 34.0, 4.0, GOLD_ACCENT);
+    rect(mesh, 10.0, 10.0, 4.0, 34.0, GOLD_ACCENT);
+    rect(mesh, 10.0, 40.0, 22.0, 4.0, GOLD_ACCENT);
+    rect(mesh, 40.0, 10.0, 4.0, 22.0, GOLD_ACCENT);
+    rect(mesh, 22.0, 22.0, 10.0, 10.0, GOLD_ACCENT);
+    rect(mesh, 25.0, 25.0, 4.0, 4.0, BG_SANDSTONE_DARK);
+}
+
+/// Draws geometric golden sunburst rays radiating from `center` behind featured emblems.
+#[allow(clippy::too_many_arguments)]
+fn draw_geometric_sunburst(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    inner_r: f32,
+    outer_r: f32,
+    ray_count: u16,
+    rotation_rad: f32,
+    inner_color: LinearColor,
+) {
+    let rays = ray_count.max(6);
+    let step = TAU / f32::from(rays);
+    let outer_transparent = with_alpha(inner_color, 0.0);
+    for i in 0..rays {
+        let base_a = rotation_rad + f32::from(i) * step;
+        let a0 = base_a - step * 0.24;
+        let a1 = base_a + step * 0.24;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let p0 = [center[0] + c0 * inner_r, center[1] + s0 * inner_r];
+        let p1 = [center[0] + c1 * inner_r, center[1] + s1 * inner_r];
+        let p2 = [center[0] + c1 * outer_r, center[1] + s1 * outer_r];
+        let p3 = [center[0] + c0 * outer_r, center[1] + s0 * outer_r];
+        mesh.push_screen_quad_gradient(
+            cam,
+            [p0, p1, p2, p3],
+            [
+                inner_color,
+                inner_color,
+                outer_transparent,
+                outer_transparent,
+            ],
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,6 +601,149 @@ fn draw_framed_box(
         border,
     );
     mesh.push_screen_rect(cam, x, y, w, h, fill);
+}
+
+/// Draws a parchment card with solid 2D `PARCHMENT_SHADOW` drop shadow (`+shadow_px, +shadow_px`),
+/// crisp dark ink hairline, bronze/gold border, and parchment ivory fill.
+#[allow(clippy::too_many_arguments)]
+fn draw_parchment_card(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    border_w: f32,
+    border: LinearColor,
+    fill: LinearColor,
+    shadow_px: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.01 {
+        return;
+    }
+    let ink_pad = border_w + 1.5;
+    if shadow_px > 0.0 {
+        mesh.push_screen_rect(
+            cam,
+            x - ink_pad + shadow_px,
+            y - ink_pad + shadow_px,
+            w + ink_pad * 2.0,
+            h + ink_pad * 2.0,
+            with_alpha(PARCHMENT_SHADOW, 0.88 * alpha),
+        );
+    }
+    mesh.push_screen_rect(
+        cam,
+        x - ink_pad,
+        y - ink_pad,
+        w + ink_pad * 2.0,
+        h + ink_pad * 2.0,
+        with_alpha(PARCHMENT_SHADOW, alpha),
+    );
+    mesh.push_screen_rect(
+        cam,
+        x - border_w,
+        y - border_w,
+        w + border_w * 2.0,
+        h + border_w * 2.0,
+        with_alpha(border, alpha),
+    );
+    mesh.push_screen_rect(cam, x, y, w, h, with_alpha(fill, alpha));
+}
+
+/// Draws small golden L-brackets on the 4 corners of featured parchment cards and plaques.
+#[allow(clippy::too_many_arguments)]
+fn draw_card_corner_brackets(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    len: f32,
+    thick: f32,
+    color: LinearColor,
+) {
+    // Top-left
+    mesh.push_screen_rect(cam, x, y, len, thick, color);
+    mesh.push_screen_rect(cam, x, y, thick, len, color);
+    // Top-right
+    mesh.push_screen_rect(cam, x + w - len, y, len, thick, color);
+    mesh.push_screen_rect(cam, x + w - thick, y, thick, len, color);
+    // Bottom-left
+    mesh.push_screen_rect(cam, x, y + h - thick, len, thick, color);
+    mesh.push_screen_rect(cam, x, y + h - len, thick, len, color);
+    // Bottom-right
+    mesh.push_screen_rect(cam, x + w - len, y + h - thick, len, thick, color);
+    mesh.push_screen_rect(cam, x + w - thick, y + h - len, thick, len, color);
+}
+
+/// Draws a beveled octagonal stone medallion housing a procedural weapon icon.
+#[allow(clippy::too_many_arguments)]
+fn draw_octagonal_stone_medallion(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    radius: f32,
+    archetype: WeaponArchetype,
+    accent: LinearColor,
+    mirror_x: bool,
+) {
+    let segs = 8_u16;
+    let start_a = FRAC_PI_8;
+    // Drop shadow
+    mesh.push_screen_polygon(
+        cam,
+        [center[0] + 4.0, center[1] + 5.0],
+        radius + 4.0,
+        segs,
+        start_a,
+        with_alpha(PARCHMENT_SHADOW, 0.55),
+    );
+    // Dark ink outer octagon
+    mesh.push_screen_polygon(cam, center, radius + 4.0, segs, start_a, PARCHMENT_SHADOW);
+    // Beveled stone outer plate
+    mesh.push_screen_polygon(cam, center, radius, segs, start_a, ARENA_STONE_BASE);
+    mesh.push_screen_polygon_ring(
+        cam,
+        center,
+        radius * 0.88,
+        radius,
+        segs,
+        start_a,
+        ARENA_STONE_LIGHT,
+    );
+    // Bronze inlay ring
+    mesh.push_screen_polygon_ring(
+        cam,
+        center,
+        radius * 0.78,
+        radius * 0.88,
+        segs,
+        start_a,
+        BRONZE_BORDER,
+    );
+    // Recessed dark stone well so procedural weapon icon pops cleanly
+    mesh.push_screen_polygon(cam, center, radius * 0.78, segs, start_a, BG_SANDSTONE_DARK);
+    mesh.push_screen_oriented_rect(
+        cam,
+        center,
+        radius * 0.36,
+        radius * 0.36,
+        FRAC_PI_4,
+        with_alpha(accent, 0.24),
+    );
+    let icon_size = radius * 1.38;
+    mesh.push_weapon_icon_badge(
+        cam,
+        center[0] - icon_size * 0.5,
+        center[1] - icon_size * 0.5,
+        icon_size,
+        archetype,
+        accent,
+        mirror_x,
+    );
 }
 
 /// Draws a connected polyline up to fractional length `progress` (`0.0..=1.0`) for flowing gold lines.
@@ -626,7 +999,7 @@ pub fn build_bracket_scene_mesh(
     let progress = frame_progress(frame_idx, total_frames);
     let pulse = 0.5 + 0.5 * ((frame_idx as f32) * 0.14).sin();
 
-    draw_backdrop_grid(mesh, cam);
+    draw_sandstone_backdrop(mesh, cam);
 
     // Determine visible match progress depending on Intro vs Transition.
     let (completed_count, active_transition_idx) = match spec.mode {
@@ -654,17 +1027,26 @@ pub fn build_bracket_scene_mesh(
         BracketSceneMode::Transition { .. } => progress >= 0.56,
     };
 
-    // Header strip.
+    // Header strip (bold hammered gold title over dark warm sandstone).
     let title_upper = bracket.title.to_ascii_uppercase();
     let title_px = MeshBuilder::fit_screen_text_size(&title_upper, 1360.0, 6.2);
+    mesh.push_screen_text_centered(
+        cam,
+        &title_upper,
+        cam.width_px * 0.5 + 3.0,
+        43.0,
+        title_px,
+        PARCHMENT_SHADOW,
+        None,
+    );
     mesh.push_screen_text_centered(
         cam,
         &title_upper,
         cam.width_px * 0.5,
         40.0,
         title_px,
-        PRIMARY_HOVER,
-        Some(ARENA_INK_OUTLINE),
+        GOLD_ACCENT,
+        Some(PARCHMENT_SHADOW),
     );
 
     let subtitle = match active_transition_idx.and_then(|idx| bracket.matches.get(idx)) {
@@ -689,14 +1071,23 @@ pub fn build_bracket_scene_mesh(
         cam,
         &subtitle,
         cam.width_px * 0.5,
-        104.0,
+        102.0,
         sub_px,
-        ON_SURFACE_MUTED,
-        None,
+        TEXT_CREAM_LIGHT,
+        Some(PARCHMENT_SHADOW),
     );
-    mesh.push_screen_rect(cam, 140.0, 138.0, cam.width_px - 280.0, 2.0, BORDER_STRONG);
+    mesh.push_screen_rect(cam, 140.0, 137.0, cam.width_px - 280.0, 2.5, GOLD_ACCENT);
+    mesh.push_screen_oriented_rect(cam, [140.0, 138.0], 5.0, 5.0, FRAC_PI_4, GOLD_ACCENT);
+    mesh.push_screen_oriented_rect(
+        cam,
+        [cam.width_px - 140.0, 138.0],
+        5.0,
+        5.0,
+        FRAC_PI_4,
+        GOLD_ACCENT,
+    );
 
-    // Column labels.
+    // Column labels in crisp warm cream over sandstone.
     for (label, cx) in [
         ("QUARTERFINALS", 202.0_f32),
         ("SEMIFINALS", 571.0_f32),
@@ -704,7 +1095,15 @@ pub fn build_bracket_scene_mesh(
         ("SEMIFINALS", 1349.0_f32),
         ("QUARTERFINALS", 1718.0_f32),
     ] {
-        mesh.push_screen_text_centered(cam, label, cx, 158.0, 2.2, SECONDARY, None);
+        mesh.push_screen_text_centered(
+            cam,
+            label,
+            cx,
+            156.0,
+            2.2,
+            TEXT_CREAM_LIGHT,
+            Some(PARCHMENT_SHADOW),
+        );
     }
 
     // Derive eliminated weapon set and populated SF / GF / Champion slots from completed matches.
@@ -920,17 +1319,20 @@ fn draw_bracket_connectors(
     active_transition_idx: Option<usize>,
     flow_progress: f32,
 ) {
-    // 1. Base muted lines for all QF -> SF and SF -> GF routes.
+    // 1. Base solid 90-degree bronze-gold connectors with dark shadow outline for sandstone contrast.
+    let base_line = GOLD_ACCENT;
     for qf_idx in 0..4_usize {
         for is_bottom in [false, true] {
             let pts = qf_to_sf_polyline(layout, qf_idx, is_bottom);
-            draw_flowing_polyline(mesh, cam, &pts, 3.0, BORDER_SUBTLE, 1.0);
+            draw_flowing_polyline(mesh, cam, &pts, 6.0, PARCHMENT_SHADOW, 1.0);
+            draw_flowing_polyline(mesh, cam, &pts, 3.2, with_alpha(base_line, 0.72), 1.0);
         }
     }
     for sf_idx in 0..2_usize {
         for is_bottom in [false, true] {
             let pts = sf_to_gf_polyline(layout, sf_idx, is_bottom);
-            draw_flowing_polyline(mesh, cam, &pts, 3.0, BORDER_SUBTLE, 1.0);
+            draw_flowing_polyline(mesh, cam, &pts, 6.0, PARCHMENT_SHADOW, 1.0);
+            draw_flowing_polyline(mesh, cam, &pts, 3.2, with_alpha(base_line, 0.72), 1.0);
         }
     }
     // GF -> Champion vertical stem.
@@ -938,18 +1340,26 @@ fn draw_bracket_connectors(
         [960.0, layout.gf_box[1] + layout.gf_box[3]],
         [960.0, layout.champ_box[1]],
     ];
-    draw_flowing_polyline(mesh, cam, &champ_stem, 4.0, BORDER_SUBTLE, 1.0);
+    draw_flowing_polyline(mesh, cam, &champ_stem, 7.0, PARCHMENT_SHADOW, 1.0);
+    draw_flowing_polyline(
+        mesh,
+        cam,
+        &champ_stem,
+        4.0,
+        with_alpha(base_line, 0.80),
+        1.0,
+    );
 
-    // 2. Golden lines for completed advancements & flowing animation for the active transition.
+    // 2. Highlighted solid gold connectors for completed advancements & flowing transition spark.
     for (idx, m) in bracket.matches.iter().take(completed_count).enumerate() {
         let is_animating = active_transition_idx == Some(idx);
         let p = if is_animating { flow_progress } else { 1.0 };
         let color = if is_animating {
             ARENA_IMPACT_SPARK
         } else {
-            PRIMARY
+            GOLD_ACCENT
         };
-        let thickness = if is_animating { 5.5 } else { 4.0 };
+        let thickness = if is_animating { 5.5 } else { 4.2 };
         let winner_is_bottom = m.winner_id == m.right_id;
 
         match m.round {
@@ -996,33 +1406,35 @@ fn draw_bracket_slot_card(
     let is_up_next = status == SlotStatus::UpNext;
     let is_winner = status == SlotStatus::Winner;
 
-    let border_color = if is_up_next {
-        with_alpha(
-            if pulse > 0.5 {
-                ARENA_IMPACT_SPARK
-            } else {
-                PRIMARY
-            },
-            (0.75 + 0.25 * pulse) * alpha,
-        )
-    } else if is_winner {
-        with_alpha(PRIMARY, alpha)
+    // Warm golden outer highlight halo on the active UP NEXT match cards.
+    if is_up_next {
+        let halo_pad = 8.0_f32;
+        mesh.push_screen_rect(
+            cam,
+            rect.x - halo_pad,
+            rect.y - halo_pad,
+            rect.w + halo_pad * 2.0,
+            rect.h + halo_pad * 2.0,
+            with_alpha(GOLD_ACCENT, (0.28 + 0.18 * pulse) * alpha),
+        );
+    }
+
+    let border_color = if is_up_next || is_winner {
+        GOLD_ACCENT
     } else if is_elim {
-        with_alpha(BORDER_SUBTLE, 0.55 * alpha)
+        with_alpha(BRONZE_BORDER, 0.75)
     } else {
-        with_alpha(BORDER_STRONG, alpha)
+        BRONZE_BORDER
     };
 
-    let fill_color = if is_elim {
-        with_alpha(SURFACE_ELEVATED, 0.60 * alpha)
-    } else if is_up_next {
-        with_alpha(SURFACE_PANEL, alpha)
+    let fill_color = if weapon_id.is_none() || is_elim {
+        PARCHMENT_CREAM_TINT
     } else {
-        with_alpha(SURFACE_ELEVATED, alpha)
+        PARCHMENT_IVORY
     };
 
-    let border_w = if is_up_next { 3.0 } else { 2.0 };
-    draw_framed_box(
+    let border_w = if is_up_next { 3.5 } else { 2.5 };
+    draw_parchment_card(
         mesh,
         cam,
         rect.x,
@@ -1032,6 +1444,8 @@ fn draw_bracket_slot_card(
         border_w,
         border_color,
         fill_color,
+        4.0,
+        alpha,
     );
 
     let Some(id) = weapon_id else {
@@ -1041,14 +1455,14 @@ fn draw_bracket_slot_card(
             rect.x + rect.w * 0.5,
             rect.y + (rect.h - 16.0) * 0.5,
             2.2,
-            with_alpha(ON_SURFACE_MUTED, 0.5 * alpha),
+            with_alpha(TEXT_DARK_CHARCOAL, 0.65 * alpha),
             None,
         );
         return;
     };
 
     let accent = weapon_accent(catalog, id);
-    let accent_alpha = if is_elim { 0.30 * alpha } else { alpha };
+    let accent_alpha = if is_elim { 0.40 * alpha } else { alpha };
     let accent_w = 6.0_f32;
     let accent_x = if rect.mirror_right {
         rect.x + rect.w - accent_w
@@ -1064,7 +1478,7 @@ fn draw_bracket_slot_card(
         with_alpha(accent, accent_alpha),
     );
 
-    // Weapon icon badge.
+    // Weapon icon badge inside dark stone inset well for crisp contrast over parchment.
     let icon_size = (rect.h - 16.0).clamp(36.0, 52.0);
     let icon_x = if rect.mirror_right {
         rect.x + rect.w - accent_w - 10.0 - icon_size
@@ -1072,13 +1486,19 @@ fn draw_bracket_slot_card(
         rect.x + accent_w + 10.0
     };
     let icon_y = rect.y + (rect.h - icon_size) * 0.5;
-    mesh.push_screen_rect(
+    draw_framed_box(
+        mesh,
         cam,
         icon_x,
         icon_y,
         icon_size,
         icon_size,
-        with_alpha(SURFACE_PANEL, if is_elim { 0.45 * alpha } else { alpha }),
+        1.5,
+        with_alpha(BRONZE_BORDER, alpha),
+        with_alpha(
+            BG_SANDSTONE_DARK,
+            if is_elim { 0.65 * alpha } else { alpha },
+        ),
     );
     mesh.push_weapon_icon_badge(
         cam,
@@ -1106,9 +1526,9 @@ fn draw_bracket_slot_card(
     let name = weapon_display_name(catalog, id).to_ascii_uppercase();
     let name_px = MeshBuilder::fit_screen_text_size(&name, text_w, 2.2);
     let name_color = if is_elim {
-        with_alpha(ON_SURFACE_MUTED, 0.55 * alpha)
+        with_alpha(TEXT_DARK_CHARCOAL, 0.52 * alpha)
     } else {
-        with_alpha(ON_SURFACE, alpha)
+        with_alpha(TEXT_DARK_CHARCOAL, alpha)
     };
     let name_y = if status == SlotStatus::Pending || status == SlotStatus::ActiveFinalist {
         rect.y + (rect.h - name_px * 7.0) * 0.5
@@ -1118,23 +1538,45 @@ fn draw_bracket_slot_card(
     mesh.push_screen_text(cam, &name, text_left, name_y, name_px, name_color, None);
 
     // Status pill row (WIN / ELIMINATED / UP NEXT).
-    let badge: Option<(&str, LinearColor, LinearColor)> = match status {
-        SlotStatus::Winner => Some(("WIN", SUCCESS, ON_PRIMARY)),
-        SlotStatus::Eliminated => Some(("ELIMINATED", ERROR, ON_SURFACE)),
-        SlotStatus::UpNext => Some(("UP NEXT", PRIMARY, ON_PRIMARY)),
+    let badge: Option<(&str, LinearColor, LinearColor, f32)> = match status {
+        SlotStatus::Winner => Some(("WIN", BADGE_WIN_GREEN, TEXT_CREAM_LIGHT, 1.7)),
+        SlotStatus::Eliminated => Some(("ELIMINATED", BADGE_ELIM_RED, TEXT_CREAM_LIGHT, 1.6)),
+        // Snap UP NEXT glyphs to exact 2.0px integer blocks in full TEXT_DARK_CHARCOAL so
+        // 4:2:0 H.264 chroma subsampling never softens dark text over bright GOLD_ACCENT.
+        SlotStatus::UpNext => Some(("UP NEXT", GOLD_ACCENT, TEXT_DARK_CHARCOAL, 2.0)),
         SlotStatus::Pending | SlotStatus::ActiveFinalist => None,
     };
-    if let Some((tag, bg, fg)) = badge {
-        let tag_px = 1.5_f32;
-        let tag_w = MeshBuilder::screen_text_width(tag, tag_px) + 12.0;
-        let tag_h = 20.0_f32;
-        let tag_y = rect.y + rect.h - tag_h - 8.0;
-        mesh.push_screen_rect(cam, text_left, tag_y, tag_w, tag_h, with_alpha(bg, alpha));
+    if let Some((tag, bg, fg, tag_px)) = badge {
+        let tag_x = text_left.round();
+        let pad_x = if status == SlotStatus::UpNext {
+            8.0
+        } else {
+            6.0
+        };
+        let tag_w = (MeshBuilder::screen_text_width(tag, tag_px) + pad_x * 2.0).round();
+        let tag_h = 22.0_f32;
+        let tag_y = (rect.y + rect.h - tag_h - 6.0).round();
+        let border_alpha = if status == SlotStatus::UpNext {
+            0.95 * alpha
+        } else {
+            0.65 * alpha
+        };
+        draw_framed_box(
+            mesh,
+            cam,
+            tag_x,
+            tag_y,
+            tag_w,
+            tag_h,
+            1.5,
+            with_alpha(PARCHMENT_SHADOW, border_alpha),
+            with_alpha(bg, alpha),
+        );
         mesh.push_screen_text(
             cam,
             tag,
-            text_left + 6.0,
-            tag_y + (tag_h - tag_px * 7.0) * 0.5,
+            (tag_x + pad_x).round(),
+            (tag_y + (tag_h - tag_px * 7.0) * 0.5).round(),
             tag_px,
             with_alpha(fg, alpha),
             None,
@@ -1149,7 +1591,7 @@ fn draw_bracket_slot_card(
             name_y + name_px * 3.2,
             MeshBuilder::screen_text_width(&name, name_px).min(text_w),
             2.0,
-            with_alpha(ERROR, 0.75 * alpha),
+            with_alpha(BADGE_ELIM_RED, 0.85 * alpha),
         );
     }
 }
@@ -1172,13 +1614,63 @@ fn draw_grand_final_center_panel(
     let gf_is_up_next = up_next_idx
         .and_then(|i| bracket.matches.get(i))
         .is_some_and(|m| m.round == TournamentRound::GrandFinal);
+    if gf_is_up_next {
+        mesh.push_screen_rect(
+            cam,
+            gx - 10.0,
+            gy - 10.0,
+            gw + 20.0,
+            gh + 20.0,
+            with_alpha(GOLD_ACCENT, 0.28 + 0.16 * pulse),
+        );
+    }
     let gf_border = if gf_is_up_next {
         ARENA_IMPACT_SPARK
     } else {
-        PRIMARY
+        GOLD_ACCENT
     };
-    draw_framed_box(mesh, cam, gx, gy, gw, gh, 3.0, gf_border, SURFACE_PANEL);
+    draw_parchment_card(
+        mesh,
+        cam,
+        gx,
+        gy,
+        gw,
+        gh,
+        4.0,
+        gf_border,
+        PARCHMENT_IVORY,
+        5.0,
+        1.0,
+    );
+    draw_card_corner_brackets(
+        mesh,
+        cam,
+        gx + 4.0,
+        gy + 4.0,
+        gw - 8.0,
+        gh - 8.0,
+        18.0,
+        3.5,
+        BRONZE_BORDER,
+    );
 
+    // Ornate header plaque inside GRAND FINAL box.
+    mesh.push_screen_rect(
+        cam,
+        gx + 14.0,
+        gy + 10.0,
+        gw - 28.0,
+        34.0,
+        with_alpha(GOLD_ACCENT, 0.25),
+    );
+    mesh.push_screen_rect(
+        cam,
+        gx + 14.0,
+        gy + 44.0,
+        gw - 28.0,
+        1.5,
+        with_alpha(BRONZE_BORDER, 0.65),
+    );
     let gf_heading = match bracket.grand_final_format {
         GrandFinalFormat::Bo3 => "GRAND FINAL (BO3)",
         GrandFinalFormat::Bo1 => "GRAND FINAL (BO1)",
@@ -1187,9 +1679,9 @@ fn draw_grand_final_center_panel(
         cam,
         gf_heading,
         gx + gw * 0.5,
-        gy + 18.0,
+        gy + 19.0,
         2.4,
-        PRIMARY_HOVER,
+        TEXT_DARK_CHARCOAL,
         None,
     );
 
@@ -1218,19 +1710,19 @@ fn draw_grand_final_center_panel(
         gx + gw * 0.5,
         score_y + 10.0,
         3.4,
-        ARENA_IMPACT_SPARK,
-        Some(ARENA_INK_OUTLINE),
+        TEXT_DARK_CHARCOAL,
+        None,
     );
 
     if bracket.grand_final_format == GrandFinalFormat::Bo3 {
         let (lw, rw) = current_gf_score.unwrap_or((0, 0));
-        // Left finalist pips (2 pips left of center) and right finalist pips (2 pips right).
+        // Left finalist pips (x=830, 854, y=495) and right finalist pips (x=1090, 1066, y=495).
         for pip in 0..2_u8 {
             let lx = gx + 36.0 + f32::from(pip) * 24.0;
             let l_col = if pip < lw {
                 ARENA_IMPACT_SPARK
             } else {
-                NEUTRAL
+                PARCHMENT_CREAM_TINT
             };
             draw_framed_box(
                 mesh,
@@ -1240,7 +1732,7 @@ fn draw_grand_final_center_panel(
                 16.0,
                 16.0,
                 1.5,
-                PRIMARY,
+                BRONZE_BORDER,
                 l_col,
             );
 
@@ -1248,7 +1740,7 @@ fn draw_grand_final_center_panel(
             let r_col = if pip < rw {
                 ARENA_IMPACT_SPARK
             } else {
-                NEUTRAL
+                PARCHMENT_CREAM_TINT
             };
             draw_framed_box(
                 mesh,
@@ -1258,72 +1750,127 @@ fn draw_grand_final_center_panel(
                 16.0,
                 16.0,
                 1.5,
-                PRIMARY,
+                BRONZE_BORDER,
                 r_col,
             );
         }
     }
 
-    // Champion podium box directly below Grand Final.
+    // Champion gold-framed parchment plaque directly below Grand Final.
     let [cx, cy, cw, ch] = layout.champ_box;
     let champ_border = if champion_revealed.is_some() {
         ARENA_IMPACT_SPARK
     } else {
-        BORDER_STRONG
+        GOLD_ACCENT
     };
-    draw_framed_box(
+    draw_parchment_card(
         mesh,
         cam,
         cx,
         cy,
         cw,
         ch,
-        3.0,
+        3.5,
         champ_border,
-        SURFACE_ELEVATED,
+        PARCHMENT_IVORY,
+        5.0,
+        1.0,
+    );
+    draw_card_corner_brackets(
+        mesh,
+        cam,
+        cx + 4.0,
+        cy + 4.0,
+        cw - 8.0,
+        ch - 8.0,
+        16.0,
+        3.0,
+        GOLD_ACCENT,
+    );
+    // Gold ribbon plaque header for "CHAMPION".
+    let ribbon_w = 172.0_f32;
+    let ribbon_x = cx + (cw - ribbon_w) * 0.5;
+    draw_framed_box(
+        mesh,
+        cam,
+        ribbon_x,
+        cy + 10.0,
+        ribbon_w,
+        28.0,
+        1.5,
+        BRONZE_BORDER,
+        GOLD_ACCENT,
     );
     mesh.push_screen_text_centered(
         cam,
         "CHAMPION",
         cx + cw * 0.5,
-        cy + 14.0,
-        2.2,
-        PRIMARY,
+        cy + 17.0,
+        2.1,
+        TEXT_DARK_CHARCOAL,
         None,
     );
 
     if let Some(champ_id) = champion_revealed {
         let accent = weapon_accent(catalog, champ_id);
-        let icon_s = 56.0_f32;
+        let icon_s = 54.0_f32;
+        draw_framed_box(
+            mesh,
+            cam,
+            cx + 18.0,
+            cy + 52.0,
+            icon_s,
+            icon_s,
+            1.5,
+            BRONZE_BORDER,
+            BG_SANDSTONE_DARK,
+        );
         mesh.push_weapon_icon_badge(
             cam,
             cx + 18.0,
-            cy + 48.0,
+            cy + 52.0,
             icon_s,
             weapon_archetype(catalog, champ_id),
             accent,
             false,
         );
         let name = weapon_display_name(catalog, champ_id).to_ascii_uppercase();
-        let name_px = MeshBuilder::fit_screen_text_size(&name, cw - 96.0, 2.8);
+        let name_px = MeshBuilder::fit_screen_text_size(&name, cw - 96.0, 2.7);
         mesh.push_screen_text(
             cam,
             &name,
             cx + 84.0,
-            cy + 48.0 + (icon_s - name_px * 7.0) * 0.5,
+            cy + 52.0 + (icon_s - name_px * 7.0) * 0.5,
             name_px,
-            ARENA_IMPACT_DUST,
-            Some(ARENA_INK_OUTLINE),
+            TEXT_DARK_CHARCOAL,
+            None,
         );
     } else {
         mesh.push_screen_text_centered(
             cam,
             "CROWN AWAITS",
             cx + cw * 0.5,
-            cy + 66.0,
+            cy + 70.0,
             2.4,
-            ON_SURFACE_MUTED,
+            TEXT_DARK_CHARCOAL,
             None,
+        );
+        // Subtle gold laurel-style side accent diamonds flanking "CROWN AWAITS".
+        mesh.push_screen_oriented_rect(
+            cam,
+            [cx + 30.0, cy + 78.0],
+            6.0,
+            6.0,
+            FRAC_PI_4,
+            GOLD_ACCENT,
+        );
+        mesh.push_screen_oriented_rect(
+            cam,
+            [cx + cw - 30.0, cy + 78.0],
+            6.0,
+            6.0,
+            FRAC_PI_4,
+            GOLD_ACCENT,
         );
     }
 }
@@ -1342,11 +1889,38 @@ fn draw_bracket_footer(
     let fw = cam.width_px - 320.0;
     let fh = 64.0_f32;
     let border = if up_next_idx.is_some() || champion_revealed.is_some() {
-        with_alpha(PRIMARY, 0.70 + 0.30 * pulse)
+        if pulse > 0.5 {
+            ARENA_IMPACT_SPARK
+        } else {
+            GOLD_ACCENT
+        }
     } else {
-        BORDER_SUBTLE
+        BRONZE_BORDER
     };
-    draw_framed_box(mesh, cam, fx, fy, fw, fh, 2.5, border, SURFACE_ELEVATED);
+    draw_parchment_card(
+        mesh,
+        cam,
+        fx,
+        fy,
+        fw,
+        fh,
+        3.5,
+        border,
+        PARCHMENT_IVORY,
+        4.0,
+        1.0,
+    );
+    draw_card_corner_brackets(
+        mesh,
+        cam,
+        fx + 4.0,
+        fy + 4.0,
+        fw - 8.0,
+        fh - 8.0,
+        14.0,
+        3.0,
+        BRONZE_BORDER,
+    );
 
     let footer_text = if let Some(next_match) = up_next_idx.and_then(|i| bracket.matches.get(i)) {
         let left_name = weapon_display_name(catalog, &next_match.left_id).to_ascii_uppercase();
@@ -1364,14 +1938,14 @@ fn draw_bracket_footer(
         String::from("ADVANCING BRACKET...")
     };
 
-    let px = MeshBuilder::fit_screen_text_size(&footer_text, fw - 48.0, 3.0);
+    let px = MeshBuilder::fit_screen_text_size(&footer_text, fw - 64.0, 3.0);
     mesh.push_screen_text_centered(
         cam,
         &footer_text,
         cam.width_px * 0.5,
         fy + (fh - px * 7.0) * 0.5,
         px,
-        PRIMARY_HOVER,
+        TEXT_DARK_CHARCOAL,
         None,
     );
 }
@@ -1415,35 +1989,86 @@ pub fn build_spotlight_scene_mesh(
     let enter_t = ease_out_cubic(((frame_idx as f32) / 24.0).clamp(0.0, 1.0));
     let vs_t = ease_out_cubic((((frame_idx as f32) - 10.0) / 18.0).clamp(0.0, 1.0));
     let pulse = 0.5 + 0.5 * ((frame_idx as f32) * 0.12).sin();
+    let sunburst_rot = (frame_idx as f32) * 0.004;
     let _ = total_frames;
 
-    draw_backdrop_grid(mesh, cam);
+    draw_sandstone_backdrop(mesh, cam);
 
-    // Top tournament title + round header badge.
+    let card_w = 754.0_f32;
+    let card_h = 700.0_f32;
+    let card_y = 216.0_f32;
+    let center = [w * 0.5, card_y + card_h * 0.48];
+
+    // Geometric warm golden sunburst radiating behind the VS medallion.
+    draw_geometric_sunburst(
+        mesh,
+        cam,
+        center,
+        46.0,
+        355.0,
+        16,
+        sunburst_rot,
+        with_alpha(GOLD_ACCENT, 0.42 + 0.10 * pulse),
+    );
+    mesh.push_screen_radial_gradient(
+        cam,
+        center,
+        245.0,
+        36,
+        with_alpha(ARENA_IMPACT_SPARK, 0.34),
+        with_alpha(GOLD_ACCENT, 0.0),
+    );
+
+    // Top bronze-gold championship plaque & bold round sub-header.
     let title_upper = spec.title.to_ascii_uppercase();
+    let title_px = MeshBuilder::fit_screen_text_size(&title_upper, 1180.0, 3.6);
+    let plaque_w = (MeshBuilder::screen_text_width(&title_upper, title_px) + 56.0).min(1260.0);
+    let plaque_x = (w - plaque_w) * 0.5;
+    draw_parchment_card(
+        mesh,
+        cam,
+        plaque_x,
+        32.0,
+        plaque_w,
+        40.0,
+        2.5,
+        GOLD_ACCENT,
+        BG_SANDSTONE_DARK,
+        3.0,
+        1.0,
+    );
     mesh.push_screen_text_centered(
         cam,
         &title_upper,
         w * 0.5,
-        42.0,
-        2.6,
-        ON_SURFACE_MUTED,
-        None,
+        32.0 + (40.0 - title_px * 7.0) * 0.5,
+        title_px,
+        GOLD_ACCENT,
+        Some(PARCHMENT_SHADOW),
     );
 
     let round_heading = format_round_heading(spec.record, spec.grand_final_format);
-    let heading_px = MeshBuilder::fit_screen_text_size(&round_heading, 1400.0, 6.2);
+    let heading_px = MeshBuilder::fit_screen_text_size(&round_heading, 1400.0, 5.8);
+    mesh.push_screen_text_centered(
+        cam,
+        &round_heading,
+        w * 0.5 + 3.0,
+        89.0,
+        heading_px,
+        PARCHMENT_SHADOW,
+        None,
+    );
     mesh.push_screen_text_centered(
         cam,
         &round_heading,
         w * 0.5,
-        82.0,
+        86.0,
         heading_px,
-        PRIMARY_HOVER,
-        Some(ARENA_INK_OUTLINE),
+        GOLD_ACCENT,
+        Some(PARCHMENT_SHADOW),
     );
 
-    // Optional BO3 series score pill in Grand Final.
+    // Optional BO3 series score gold ribbon plaque in Grand Final.
     if spec.record.round == TournamentRound::GrandFinal
         && spec.grand_final_format == GrandFinalFormat::Bo3
     {
@@ -1455,28 +2080,57 @@ pub fn build_spotlight_scene_mesh(
         } else {
             format!("BEST OF 3  |  SERIES {lw} - {rw}")
         };
-        let pill_w = MeshBuilder::screen_text_width(&tag, 2.4) + 44.0;
+        let pill_w = MeshBuilder::screen_text_width(&tag, 2.4) + 54.0;
         let pill_x = (w - pill_w) * 0.5;
-        draw_framed_box(
+        let pill_y = 148.0_f32;
+        let pill_h = 38.0_f32;
+        // Ribbon swallowtail ends.
+        mesh.push_screen_quad(
+            cam,
+            [
+                [pill_x - 24.0, pill_y + 5.0],
+                [pill_x + 4.0, pill_y + 5.0],
+                [pill_x + 4.0, pill_y + pill_h + 4.0],
+                [pill_x - 24.0, pill_y + pill_h + 4.0],
+            ],
+            BRONZE_BORDER,
+        );
+        mesh.push_screen_quad(
+            cam,
+            [
+                [pill_x + pill_w - 4.0, pill_y + 5.0],
+                [pill_x + pill_w + 24.0, pill_y + 5.0],
+                [pill_x + pill_w + 24.0, pill_y + pill_h + 4.0],
+                [pill_x + pill_w - 4.0, pill_y + pill_h + 4.0],
+            ],
+            BRONZE_BORDER,
+        );
+        draw_parchment_card(
             mesh,
             cam,
             pill_x,
-            148.0,
+            pill_y,
             pill_w,
-            40.0,
-            2.0,
-            ARENA_IMPACT_SPARK,
-            SURFACE_PANEL,
+            pill_h,
+            2.5,
+            BRONZE_BORDER,
+            GOLD_ACCENT,
+            4.0,
+            1.0,
         );
-        mesh.push_screen_text_centered(cam, &tag, w * 0.5, 160.0, 2.4, ARENA_IMPACT_SPARK, None);
+        mesh.push_screen_text_centered(
+            cam,
+            &tag,
+            w * 0.5,
+            pill_y + (pill_h - 2.4 * 7.0) * 0.5,
+            2.4,
+            TEXT_DARK_CHARCOAL,
+            None,
+        );
     }
 
-    // Two large symmetrical VS cards sliding in from outer screen edges.
+    // Two large symmetrical Parchment VS cards sliding in from outer screen edges.
     let slide_offset = (1.0 - enter_t) * 240.0;
-    let card_w = 754.0_f32;
-    let card_h = 700.0_f32;
-    let card_y = 216.0_f32;
-
     draw_spotlight_fighter_card(
         mesh,
         cam,
@@ -1502,9 +2156,8 @@ pub fn build_spotlight_scene_mesh(
         true,
     );
 
-    // Center Colosseum VS medallion with impact slam.
-    let center = [w * 0.5, card_y + card_h * 0.48];
-    let ring_r = 78.0 + (1.0 - vs_t) * 56.0;
+    // Center golden Colosseum VS coin medallion with impact slam.
+    let ring_r = 92.0 + (1.0 - vs_t) * 56.0;
     mesh.push_screen_ring(
         cam,
         center,
@@ -1513,12 +2166,24 @@ pub fn build_spotlight_scene_mesh(
         36,
         with_alpha(
             ARENA_IMPACT_SPARK,
-            (0.35 + 0.45 * vs_t) * (0.75 + 0.25 * pulse),
+            (0.42 + 0.45 * vs_t) * (0.75 + 0.25 * pulse),
         ),
     );
-    mesh.push_screen_circle(cam, center, 72.0, 36, ARENA_INK_OUTLINE);
-    mesh.push_screen_circle(cam, center, 64.0, 36, SURFACE_PANEL);
-    mesh.push_screen_ring(cam, center, 56.0, 64.0, 36, PRIMARY);
+    // Solid drop shadow + ornate octagonal/circular gold seal.
+    mesh.push_screen_circle(
+        cam,
+        [center[0] + 5.0, center[1] + 6.0],
+        84.0,
+        36,
+        with_alpha(PARCHMENT_SHADOW, 0.72),
+    );
+    mesh.push_screen_polygon(cam, center, 86.0, 12, FRAC_PI_8, PARCHMENT_SHADOW);
+    mesh.push_screen_polygon(cam, center, 81.0, 12, FRAC_PI_8, BRONZE_BORDER);
+    mesh.push_screen_circle(cam, center, 74.0, 36, PARCHMENT_SHADOW);
+    mesh.push_screen_circle(cam, center, 70.0, 36, GOLD_ACCENT);
+    mesh.push_screen_ring(cam, center, 56.0, 64.0, 36, BRONZE_BORDER);
+    mesh.push_screen_circle(cam, center, 56.0, 36, ARENA_BRONZE_GUARD);
+
     let vs_px = (7.2 + (1.0 - vs_t) * 3.0).clamp(6.0, 10.2);
     mesh.push_screen_text_centered_layered(
         cam,
@@ -1526,12 +2191,12 @@ pub fn build_spotlight_scene_mesh(
         center[0],
         center[1] - vs_px * 3.5,
         vs_px,
-        ARENA_IMPACT_DUST,
-        ARENA_INK_OUTLINE,
-        PRIMARY,
+        TEXT_CREAM_LIGHT,
+        PARCHMENT_SHADOW,
+        GOLD_ACCENT,
     );
 
-    // Subtle footer rule strip.
+    // Subtle warm cream footer rule strip over dark sandstone.
     let rule_text = if spec.ultimates {
         "COLOSSEUM DUEL  |  ULTIMATES: ON  |  FIRST TO KO"
     } else {
@@ -1543,8 +2208,8 @@ pub fn build_spotlight_scene_mesh(
         w * 0.5,
         h - 74.0,
         2.4,
-        ON_SURFACE_MUTED,
-        None,
+        TEXT_CREAM_LIGHT,
+        Some(PARCHMENT_SHADOW),
     );
 }
 
@@ -1562,137 +2227,154 @@ fn draw_spotlight_fighter_card(
     mirror_right: bool,
 ) {
     let cfg = catalog.get(weapon_id);
-    let accent = weapon_accent(catalog, weapon_id);
+    let weapon_col = weapon_accent(catalog, weapon_id);
+    let team_accent = if mirror_right {
+        ACCENT_STEEL_BLUE
+    } else {
+        BADGE_ELIM_RED
+    };
     let name = weapon_display_name(catalog, weapon_id).to_ascii_uppercase();
     let archetype = weapon_archetype(catalog, weapon_id);
 
-    draw_framed_box(mesh, cam, x, y, w, h, 3.0, BORDER_STRONG, SURFACE_ELEVATED);
-
-    // Outer screen-edge accent strip matching M5A.2 HUD grammar.
-    let strip_w = 14.0_f32;
-    let strip_x = if mirror_right { x + w - strip_w } else { x };
-    mesh.push_screen_rect(cam, strip_x, y, strip_w, h, accent);
-
-    // Large centered weapon emblem medallion in upper half.
-    let inner_x = if mirror_right {
-        x + 28.0
-    } else {
-        x + strip_w + 28.0
-    };
-    let inner_w = w - strip_w - 56.0;
-    let card_center_x = inner_x + inner_w * 0.5;
-
-    let icon_size = 188.0_f32;
-    let icon_x = card_center_x - icon_size * 0.5;
-    let icon_y = y + 36.0;
-    draw_framed_box(
+    // Large Parchment Ivory panel with solid 2D shadow, bronze-gold frame & corner ornaments.
+    draw_parchment_card(
         mesh,
         cam,
-        icon_x,
-        icon_y,
-        icon_size,
-        icon_size,
-        3.0,
-        with_alpha(accent, 0.85),
-        SURFACE_PANEL,
+        x,
+        y,
+        w,
+        h,
+        4.0,
+        GOLD_ACCENT,
+        PARCHMENT_IVORY,
+        6.0,
+        1.0,
     );
-    let icon_center = [icon_x + icon_size * 0.5, icon_y + icon_size * 0.5];
-    mesh.push_screen_oriented_rect(
+    draw_card_corner_brackets(
+        mesh,
         cam,
-        icon_center,
-        icon_size * 0.30,
-        icon_size * 0.30,
-        FRAC_PI_4,
-        with_alpha(accent, 0.22),
+        x + 6.0,
+        y + 6.0,
+        w - 12.0,
+        h - 12.0,
+        22.0,
+        3.5,
+        BRONZE_BORDER,
     );
-    mesh.push_weapon_icon_badge(
+
+    // Vertical outer team color accent strip (Crimson left / Steel Blue right).
+    let strip_w = 16.0_f32;
+    let strip_x = if mirror_right { x + w - strip_w } else { x };
+    mesh.push_screen_rect(cam, strip_x, y, strip_w, h, team_accent);
+    let trim_x = if mirror_right {
+        strip_x - 2.0
+    } else {
+        strip_x + strip_w
+    };
+    mesh.push_screen_rect(cam, trim_x, y, 2.0, h, BRONZE_BORDER);
+
+    let inner_x = if mirror_right {
+        x + 32.0
+    } else {
+        x + strip_w + 32.0
+    };
+    let inner_w = w - strip_w - 64.0;
+    let card_center_x = inner_x + inner_w * 0.5;
+
+    // Octagonal stone medallion housing the procedural weapon icon.
+    draw_octagonal_stone_medallion(
+        mesh,
         cam,
-        icon_x,
-        icon_y,
-        icon_size,
+        [card_center_x, y + 122.0],
+        84.0,
         archetype,
-        accent,
+        weapon_col,
         mirror_right,
     );
 
-    // Weapon display name.
-    let name_px = MeshBuilder::fit_screen_text_size(&name, inner_w, 4.6);
+    // Weapon display name in dark charcoal over parchment.
+    let name_px = MeshBuilder::fit_screen_text_size(&name, inner_w, 4.4);
     mesh.push_screen_text_centered(
         cam,
         &name,
         card_center_x,
-        y + 252.0,
+        y + 226.0,
         name_px,
-        ON_SURFACE,
-        Some(ARENA_INK_OUTLINE),
+        TEXT_DARK_CHARCOAL,
+        None,
     );
 
-    // Archetype / Class badge.
+    // Archetype / Class badge pill.
     let class_str = archetype_label(archetype);
-    let class_px = MeshBuilder::fit_screen_text_size(class_str, inner_w - 24.0, 2.3);
+    let class_px = MeshBuilder::fit_screen_text_size(class_str, inner_w - 28.0, 2.2);
     let class_pill_w = MeshBuilder::screen_text_width(class_str, class_px) + 28.0;
     draw_framed_box(
         mesh,
         cam,
         card_center_x - class_pill_w * 0.5,
-        y + 306.0,
+        y + 276.0,
         class_pill_w,
-        34.0,
+        32.0,
         1.5,
-        with_alpha(accent, 0.75),
-        SURFACE_PANEL,
+        BRONZE_BORDER,
+        PARCHMENT_CREAM_TINT,
     );
     mesh.push_screen_text_centered(
         cam,
         class_str,
         card_center_x,
-        y + 306.0 + (34.0 - class_px * 7.0) * 0.5,
+        y + 276.0 + (32.0 - class_px * 7.0) * 0.5,
         class_px,
-        PRIMARY_HOVER,
+        TEXT_DARK_CHARCOAL,
         None,
     );
 
-    // Stat bars: HP (out of 260 max roster HP) and BASE DMG (out of 16 max).
+    // Stat bars: HP (green) and DMG (orange-terracotta) with right-aligned values.
     let hp = cfg.map_or(200.0, |c| c.base_hp);
     let dmg = cfg.map_or(10.0, |c| c.base_damage);
     draw_stat_bar_row(
         mesh,
         cam,
         inner_x,
-        y + 370.0,
+        y + 336.0,
         inner_w,
-        &format!("HP  {hp:.0}"),
+        "HP",
+        &format!("{hp:.0}"),
         (hp / 260.0).clamp(0.0, 1.0),
-        SUCCESS,
+        BADGE_WIN_GREEN,
     );
     draw_stat_bar_row(
         mesh,
         cam,
         inner_x,
-        y + 422.0,
+        y + 382.0,
         inner_w,
-        &format!("DMG {dmg:.0}"),
+        "DMG",
+        &format!("{dmg:.0}"),
         (dmg / 16.0).clamp(0.0, 1.0),
         TERTIARY,
     );
 
-    // Passive box.
+    // Passive box (label badge + 2-line name & effect description).
     let passive_name = cfg
         .and_then(|c| c.passive.as_ref())
         .map_or("COLOSSEUM MASTERY", |p| p.name.as_str())
         .to_ascii_uppercase();
+    let passive_desc = passive_description(archetype);
     draw_skill_info_box(
         mesh,
         cam,
         inner_x,
-        y + 482.0,
+        y + 436.0,
         inner_w,
-        74.0,
+        104.0,
         "PASSIVE",
         &passive_name,
-        None,
-        BORDER_STRONG,
-        PRIMARY,
+        Some(passive_desc),
+        BRONZE_BORDER,
+        PARCHMENT_CREAM_TINT,
+        GOLD_ACCENT,
+        false,
     );
 
     // Conditional Ultimate Skill box (hidden when ultimates == false per DESIGN.md).
@@ -1710,14 +2392,16 @@ fn draw_spotlight_fighter_card(
             mesh,
             cam,
             inner_x,
-            y + 574.0,
+            y + 560.0,
             inner_w,
-            96.0,
+            112.0,
             "ULTIMATE",
             &ult_name,
             Some(&ult_desc),
-            PRIMARY,
-            ARENA_IMPACT_SPARK,
+            GOLD_ACCENT,
+            PARCHMENT_CREAM_TINT,
+            GOLD_ACCENT,
+            true,
         );
     }
 }
@@ -1730,14 +2414,17 @@ fn draw_stat_bar_row(
     y: f32,
     w: f32,
     label: &str,
+    value_text: &str,
     ratio: f32,
     fill_color: LinearColor,
 ) {
-    let label_col = 152.0_f32;
+    let label_col = 78.0_f32;
+    let value_col = 74.0_f32;
     let bar_x = x + label_col;
-    let bar_w = (w - label_col).max(60.0);
+    let bar_w = (w - label_col - value_col).max(80.0);
     let bar_h = 22.0_f32;
-    mesh.push_screen_text(cam, label, x, y + 3.0, 2.4, ON_SURFACE, None);
+
+    mesh.push_screen_text(cam, label, x, y + 3.0, 2.5, TEXT_DARK_CHARCOAL, None);
     draw_framed_box(
         mesh,
         cam,
@@ -1746,10 +2433,21 @@ fn draw_stat_bar_row(
         bar_w,
         bar_h,
         2.0,
-        ARENA_INK_OUTLINE,
-        NEUTRAL,
+        PARCHMENT_SHADOW,
+        PARCHMENT_CREAM_TINT,
     );
     mesh.push_screen_rect(cam, bar_x, y, bar_w * ratio, bar_h, fill_color);
+    let val_px = 2.6_f32;
+    let val_w = MeshBuilder::screen_text_width(value_text, val_px);
+    mesh.push_screen_text(
+        cam,
+        value_text,
+        x + w - val_w,
+        y + 2.0,
+        val_px,
+        fill_color,
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1764,26 +2462,52 @@ fn draw_skill_info_box(
     headline: &str,
     subline: Option<&str>,
     border: LinearColor,
+    fill: LinearColor,
     tag_color: LinearColor,
+    ornate_gold: bool,
 ) {
-    draw_framed_box(mesh, cam, x, y, w, h, 2.0, border, SURFACE_PANEL);
+    draw_framed_box(mesh, cam, x, y, w, h, 2.5, border, fill);
+    if ornate_gold {
+        mesh.push_screen_rect(cam, x, y, w, h, with_alpha(GOLD_ACCENT, 0.14));
+        draw_card_corner_brackets(
+            mesh,
+            cam,
+            x + 4.0,
+            y + 4.0,
+            w - 8.0,
+            h - 8.0,
+            12.0,
+            2.5,
+            BRONZE_BORDER,
+        );
+    }
     let tag_px = 1.9_f32;
     let tag_w = MeshBuilder::screen_text_width(tag, tag_px) + 18.0;
-    let tag_h = 26.0_f32;
-    let tag_y = y + 12.0;
-    mesh.push_screen_rect(cam, x + 14.0, tag_y, tag_w, tag_h, tag_color);
+    let tag_h = 28.0_f32;
+    let tag_y = y + 14.0;
+    draw_framed_box(
+        mesh,
+        cam,
+        x + 16.0,
+        tag_y,
+        tag_w,
+        tag_h,
+        1.5,
+        BRONZE_BORDER,
+        tag_color,
+    );
     mesh.push_screen_text(
         cam,
         tag,
-        x + 23.0,
+        x + 25.0,
         tag_y + (tag_h - tag_px * 7.0) * 0.5,
         tag_px,
-        ON_PRIMARY,
+        TEXT_DARK_CHARCOAL,
         None,
     );
 
-    let head_x = x + 14.0 + tag_w + 16.0;
-    let head_max_w = (x + w - 16.0 - head_x).max(60.0);
+    let head_x = x + 16.0 + tag_w + 16.0;
+    let head_max_w = (x + w - 18.0 - head_x).max(60.0);
     let title_font_px = MeshBuilder::fit_screen_text_size(headline, head_max_w, 2.7);
     mesh.push_screen_text(
         cam,
@@ -1791,19 +2515,19 @@ fn draw_skill_info_box(
         head_x,
         tag_y + (tag_h - title_font_px * 7.0) * 0.5,
         title_font_px,
-        ARENA_IMPACT_DUST,
+        TEXT_DARK_CHARCOAL,
         None,
     );
 
     if let Some(desc) = subline {
-        let desc_px = MeshBuilder::fit_screen_text_size(desc, w - 32.0, 2.3);
-        mesh.push_screen_text(
+        let desc_px = MeshBuilder::fit_screen_text_size(desc, w - 36.0, 2.2);
+        mesh.push_screen_text_centered(
             cam,
             desc,
-            x + 16.0,
-            y + h - 34.0,
+            x + w * 0.5,
+            y + h - 36.0,
             desc_px,
-            PRIMARY_HOVER,
+            TEXT_DARK_CHARCOAL,
             None,
         );
     }
@@ -1828,55 +2552,72 @@ pub fn build_champion_scene_mesh(
     let cx = w * 0.5;
     let enter_t = ease_out_cubic(((frame_idx as f32) / 36.0).clamp(0.0, 1.0));
     let pulse = 0.5 + 0.5 * ((frame_idx as f32) * 0.09).sin();
+    let sunburst_rot = (frame_idx as f32) * 0.003;
     let _ = total_frames;
 
-    draw_backdrop_grid(mesh, cam);
+    draw_sandstone_backdrop(mesh, cam);
 
-    // Deterministic rising golden spark & stone dust particles behind the podium.
-    draw_champion_particles(mesh, cam, frame_idx);
-
-    // Header: Tournament Title + CHAMPION crown banner (avoid duplicating "CHAMPIONSHIP CHAMPION").
-    let title_upper = bracket.title.to_ascii_uppercase();
-    mesh.push_screen_text_centered(cam, &title_upper, cx, 36.0, 2.8, ON_SURFACE_MUTED, None);
-
-    let banner = if title_upper.contains("CHAMPION") {
-        String::from("TOURNAMENT CHAMPION")
-    } else {
-        format!("{title_upper} CHAMPION")
-    };
-    let banner_px = MeshBuilder::fit_screen_text_size(&banner, 1520.0, 6.0);
-    mesh.push_screen_text_centered_layered(
-        cam,
-        &banner,
-        cx,
-        78.0,
-        banner_px,
-        ARENA_IMPACT_SPARK,
-        ARENA_INK_OUTLINE,
-        PRIMARY,
-    );
-
-    // Flat 2D Colosseum Stone Podium centerpiece.
     let champ_id = &bracket.champion_id;
     let champ_accent = weapon_accent(catalog, champ_id);
     let champ_name = weapon_display_name(catalog, champ_id).to_ascii_uppercase();
     let runner_up_name = weapon_display_name(catalog, &bracket.runner_up_id).to_ascii_uppercase();
 
-    let emblem_y = 380.0 + (1.0 - enter_t) * 44.0;
+    let emblem_y = 376.0 + (1.0 - enter_t) * 44.0;
     let emblem_center = [cx, emblem_y];
 
-    // Stepped ancient stone pedestal directly beneath champion crest (clean clearance below aura).
+    // Celebratory warm golden sunburst behind the champion medallion & crown.
+    draw_geometric_sunburst(
+        mesh,
+        cam,
+        emblem_center,
+        92.0,
+        490.0,
+        18,
+        sunburst_rot,
+        with_alpha(GOLD_ACCENT, 0.36 + 0.12 * pulse),
+    );
+
+    // Deterministic rising golden sparkle & cream dust particles behind the podium.
+    draw_champion_particles(mesh, cam, frame_idx);
+
+    // Header: "SEASON 1 CHAMPION" in bold hammered gold with crisp dark outline.
+    let banner = format_champion_heading(&bracket.title);
+    let banner_px = MeshBuilder::fit_screen_text_size(&banner, 1500.0, 6.6);
+    mesh.push_screen_text_centered(
+        cam,
+        &banner,
+        cx + 3.0,
+        59.0,
+        banner_px,
+        PARCHMENT_SHADOW,
+        None,
+    );
+    mesh.push_screen_text_centered_layered(
+        cam,
+        &banner,
+        cx,
+        56.0,
+        banner_px,
+        GOLD_ACCENT,
+        PARCHMENT_SHADOW,
+        BRONZE_BORDER,
+    );
+    mesh.push_screen_rect(cam, 280.0, 122.0, w - 560.0, 2.5, GOLD_ACCENT);
+    mesh.push_screen_oriented_rect(cam, [280.0, 123.0], 5.0, 5.0, FRAC_PI_4, GOLD_ACCENT);
+    mesh.push_screen_oriented_rect(cam, [w - 280.0, 123.0], 5.0, 5.0, FRAC_PI_4, GOLD_ACCENT);
+
+    // Stepped ancient sandstone pedestal directly beneath champion medallion.
     draw_stone_podium(mesh, cam, cx, 574.0);
 
-    // Flat 2D concentric aura rings (non-neon forged amber + weapon accent).
+    // Concentric forged gold aura rings around champion medallion.
     let aura_r = 148.0 + pulse * 10.0;
     mesh.push_screen_ring(
         cam,
         emblem_center,
         aura_r + 14.0,
-        aura_r + 26.0,
+        aura_r + 25.0,
         48,
-        with_alpha(champ_accent, 0.55 + 0.25 * pulse),
+        with_alpha(GOLD_ACCENT, 0.50 + 0.22 * pulse),
     );
     mesh.push_screen_ring(
         cam,
@@ -1887,11 +2628,13 @@ pub fn build_champion_scene_mesh(
         with_alpha(ARENA_IMPACT_SPARK, 0.72 + 0.20 * pulse),
     );
 
-    // Circular champion medallion + large weapon icon.
-    mesh.push_screen_circle(cam, emblem_center, 134.0, 48, ARENA_INK_OUTLINE);
-    mesh.push_screen_circle(cam, emblem_center, 124.0, 48, SURFACE_PANEL);
-    mesh.push_screen_ring(cam, emblem_center, 110.0, 124.0, 48, champ_accent);
-    let icon_size = 188.0_f32;
+    // Ornate octagonal + circular stone-and-gold champion medallion with weapon icon.
+    mesh.push_screen_polygon(cam, emblem_center, 140.0, 12, FRAC_PI_8, PARCHMENT_SHADOW);
+    mesh.push_screen_polygon(cam, emblem_center, 134.0, 12, FRAC_PI_8, GOLD_ACCENT);
+    mesh.push_screen_circle(cam, emblem_center, 124.0, 48, PARCHMENT_SHADOW);
+    mesh.push_screen_circle(cam, emblem_center, 118.0, 48, BG_SANDSTONE_DARK);
+    mesh.push_screen_ring(cam, emblem_center, 106.0, 118.0, 48, champ_accent);
+    let icon_size = 184.0_f32;
     mesh.push_weapon_icon_badge(
         cam,
         cx - icon_size * 0.5,
@@ -1903,19 +2646,47 @@ pub fn build_champion_scene_mesh(
     );
 
     // Vector 2D golden Colosseum crown perched above the medallion.
-    draw_vector_crown(mesh, cam, cx, emblem_y - 166.0, 118.0, 52.0);
+    draw_vector_crown(mesh, cam, cx, emblem_y - 168.0, 122.0, 54.0);
 
-    // Champion nameplate & Grand Final result line over podium face.
-    let name_px = MeshBuilder::fit_screen_text_size(&champ_name, 1120.0, 5.8);
-    mesh.push_screen_text_centered_layered(
+    // Golden-framed Parchment Nameplate Plaque mounted on the stepped stone podium.
+    let plaque_w = 640.0_f32;
+    let plaque_h = 114.0_f32;
+    let plaque_x = cx - plaque_w * 0.5;
+    let plaque_y = 608.0_f32;
+    draw_parchment_card(
+        mesh,
+        cam,
+        plaque_x,
+        plaque_y,
+        plaque_w,
+        plaque_h,
+        4.0,
+        GOLD_ACCENT,
+        PARCHMENT_IVORY,
+        5.0,
+        1.0,
+    );
+    draw_card_corner_brackets(
+        mesh,
+        cam,
+        plaque_x + 6.0,
+        plaque_y + 6.0,
+        plaque_w - 12.0,
+        plaque_h - 12.0,
+        16.0,
+        3.0,
+        BRONZE_BORDER,
+    );
+
+    let name_px = MeshBuilder::fit_screen_text_size(&champ_name, plaque_w - 56.0, 5.4);
+    mesh.push_screen_text_centered(
         cam,
         &champ_name,
         cx,
-        610.0,
+        plaque_y + 18.0,
         name_px,
-        ARENA_IMPACT_DUST,
-        ARENA_INK_OUTLINE,
-        champ_accent,
+        TEXT_DARK_CHARCOAL,
+        None,
     );
 
     let gf_line = match bracket.grand_final_score {
@@ -1925,10 +2696,18 @@ pub fn build_champion_scene_mesh(
         }
         None => format!("DEFEATED {runner_up_name} IN THE GRAND FINAL"),
     };
-    let gf_px = MeshBuilder::fit_screen_text_size(&gf_line, 1200.0, 2.7);
-    mesh.push_screen_text_centered(cam, &gf_line, cx, 684.0, gf_px, PRIMARY_HOVER, None);
+    let gf_px = MeshBuilder::fit_screen_text_size(&gf_line, plaque_w - 48.0, 2.3);
+    mesh.push_screen_text_centered(
+        cam,
+        &gf_line,
+        cx,
+        plaque_y + 78.0,
+        gf_px,
+        BRONZE_BORDER,
+        None,
+    );
 
-    // Bottom 4-card aggregate tournament stats strip.
+    // Bottom 4-card Parchment aggregate tournament stats strip.
     let stats = &bracket.stats;
     let fastest_winner =
         weapon_display_name(catalog, &stats.fastest_ko_winner_id).to_ascii_uppercase();
@@ -1941,13 +2720,13 @@ pub fn build_champion_scene_mesh(
                 "FORMAT {}",
                 bracket.grand_final_format.as_str().to_ascii_uppercase()
             ),
-            PRIMARY,
+            GOLD_ACCENT,
         ),
         (
             "TOTAL PARRIES",
             stats.total_parries.to_string(),
             format!("{} TOTAL HITS", stats.total_hits),
-            ARENA_IMPACT_SPARK,
+            ACCENT_STEEL_BLUE,
         ),
         (
             "TOTAL ULTIMATES",
@@ -1963,7 +2742,7 @@ pub fn build_champion_scene_mesh(
             "FASTEST KO",
             format!("{:.1}S", stats.fastest_ko_secs),
             fastest_sub,
-            SUCCESS,
+            BADGE_WIN_GREEN,
         ),
     ];
 
@@ -1974,27 +2753,29 @@ pub fn build_champion_scene_mesh(
     let start_x = (w - total_w) * 0.5;
     let card_y = 856.0_f32;
 
-    for (idx, (label, value, sub, accent)) in stat_cards.iter().enumerate() {
+    for (idx, (label, value, sub, bar_accent)) in stat_cards.iter().enumerate() {
         let sx = start_x + (idx as f32) * (card_w + gap);
-        draw_framed_box(
+        draw_parchment_card(
             mesh,
             cam,
             sx,
             card_y,
             card_w,
             card_h,
-            2.5,
-            BORDER_STRONG,
-            SURFACE_ELEVATED,
+            3.0,
+            BRONZE_BORDER,
+            PARCHMENT_IVORY,
+            4.0,
+            1.0,
         );
-        mesh.push_screen_rect(cam, sx, card_y, card_w, 6.0, *accent);
+        mesh.push_screen_rect(cam, sx, card_y, card_w, 7.0, *bar_accent);
         mesh.push_screen_text_centered(
             cam,
             label,
             sx + card_w * 0.5,
             card_y + 20.0,
             2.1,
-            ON_SURFACE_MUTED,
+            BRONZE_BORDER,
             None,
         );
         let val_px = MeshBuilder::fit_screen_text_size(value, card_w - 36.0, 5.0);
@@ -2004,71 +2785,95 @@ pub fn build_champion_scene_mesh(
             sx + card_w * 0.5,
             card_y + 52.0,
             val_px,
-            ON_SURFACE,
-            Some(ARENA_INK_OUTLINE),
+            TEXT_DARK_CHARCOAL,
+            None,
         );
-        let sub_px = MeshBuilder::fit_screen_text_size(sub, card_w - 28.0, 1.8);
+        let sub_px = MeshBuilder::fit_screen_text_size(sub, card_w - 28.0, 2.0);
         mesh.push_screen_text_centered(
             cam,
             sub,
             sx + card_w * 0.5,
             card_y + 114.0,
             sub_px,
-            *accent,
+            TEXT_DARK_CHARCOAL,
             None,
         );
     }
 }
 
 fn draw_stone_podium(mesh: &mut MeshBuilder, cam: Camera2D, cx: f32, top_y: f32) {
-    // Upper stone cap slab.
-    draw_framed_box(
-        mesh,
-        cam,
-        cx - 410.0,
-        top_y,
-        820.0,
-        24.0,
-        3.0,
-        ARENA_INK_OUTLINE,
-        ARENA_STONE_LIGHT,
-    );
-    // Main weathered stone plinth.
-    draw_framed_box(
-        mesh,
-        cam,
-        cx - 372.0,
-        top_y + 24.0,
-        744.0,
-        142.0,
-        3.0,
-        ARENA_INK_OUTLINE,
-        SURFACE_ELEVATED,
-    );
-    // Flanking stone column strips.
-    mesh.push_screen_rect(cam, cx - 372.0, top_y + 24.0, 28.0, 142.0, ARENA_STONE_BASE);
-    mesh.push_screen_rect(cam, cx + 344.0, top_y + 24.0, 28.0, 142.0, ARENA_STONE_BASE);
-    // Lower step base.
-    draw_framed_box(
-        mesh,
-        cam,
-        cx - 456.0,
-        top_y + 166.0,
-        912.0,
-        26.0,
-        3.0,
-        ARENA_INK_OUTLINE,
-        ARENA_STONE_SHADOW,
-    );
-    // Bronze trim rule.
+    // Solid ground shadow beneath podium.
     mesh.push_screen_rect(
         cam,
-        cx - 344.0,
-        top_y + 24.0,
-        688.0,
-        4.0,
-        ARENA_BRONZE_GUARD,
+        cx - 456.0 + 6.0,
+        top_y + 166.0 + 6.0,
+        912.0,
+        28.0,
+        with_alpha(PARCHMENT_SHADOW, 0.72),
     );
+    // Upper sunlit sandstone cap slab.
+    draw_framed_box(
+        mesh,
+        cam,
+        cx - 416.0,
+        top_y,
+        832.0,
+        24.0,
+        3.0,
+        PARCHMENT_SHADOW,
+        ARENA_STONE_LIGHT,
+    );
+    // Main weathered sandstone plinth.
+    draw_framed_box(
+        mesh,
+        cam,
+        cx - 378.0,
+        top_y + 24.0,
+        756.0,
+        142.0,
+        3.0,
+        PARCHMENT_SHADOW,
+        BG_SANDSTONE_MED,
+    );
+    // Flanking carved stone column strips.
+    mesh.push_screen_rect(
+        cam,
+        cx - 378.0,
+        top_y + 24.0,
+        32.0,
+        142.0,
+        SANDSTONE_WARM_MID,
+    );
+    mesh.push_screen_rect(
+        cam,
+        cx + 346.0,
+        top_y + 24.0,
+        32.0,
+        142.0,
+        SANDSTONE_WARM_MID,
+    );
+    // Lower sandstone step base.
+    draw_framed_box(
+        mesh,
+        cam,
+        cx - 462.0,
+        top_y + 166.0,
+        924.0,
+        28.0,
+        3.0,
+        PARCHMENT_SHADOW,
+        BG_SANDSTONE_DARK,
+    );
+    mesh.push_screen_rect(
+        cam,
+        cx - 462.0,
+        top_y + 166.0,
+        924.0,
+        5.0,
+        ARENA_STONE_SHADOW,
+    );
+    // Forged gold molding rule.
+    mesh.push_screen_rect(cam, cx - 346.0, top_y + 24.0, 692.0, 5.0, GOLD_ACCENT);
 }
 
 fn draw_vector_crown(
@@ -2083,7 +2888,7 @@ fn draw_vector_crown(
     let base_y = top_y + height;
     let band_y = base_y - height * 0.28;
 
-    // 3 crown spires drawn with ink outline + forged gold fill.
+    // 3 crown spires drawn with ink outline + hammered gold fill.
     let left_spike = [
         [cx - hw, band_y],
         [cx - hw * 0.92, top_y + height * 0.12],
@@ -2110,8 +2915,8 @@ fn draw_vector_crown(
             [spike[2][0], spike[2][1] + 4.0],
             [spike[3][0], spike[3][1] + 4.0],
         ];
-        mesh.push_screen_quad(cam, out, ARENA_INK_OUTLINE);
-        mesh.push_screen_quad(cam, spike, ARENA_IMPACT_SPARK);
+        mesh.push_screen_quad(cam, out, PARCHMENT_SHADOW);
+        mesh.push_screen_quad(cam, spike, GOLD_ACCENT);
     }
 
     draw_framed_box(
@@ -2122,8 +2927,8 @@ fn draw_vector_crown(
         width,
         base_y - band_y,
         3.0,
-        ARENA_INK_OUTLINE,
-        PRIMARY,
+        PARCHMENT_SHADOW,
+        ARENA_IMPACT_SPARK,
     );
     // Crown tip jewels.
     for tip in [
@@ -2131,14 +2936,14 @@ fn draw_vector_crown(
         [cx, top_y],
         [cx + hw * 0.92, top_y + height * 0.12],
     ] {
-        mesh.push_screen_circle(cam, tip, 7.0, 12, ARENA_INK_OUTLINE);
-        mesh.push_screen_circle(cam, tip, 4.5, 12, ARENA_IMPACT_DUST);
+        mesh.push_screen_circle(cam, tip, 7.5, 12, PARCHMENT_SHADOW);
+        mesh.push_screen_circle(cam, tip, 4.8, 12, TEXT_CREAM_LIGHT);
     }
 }
 
 fn draw_champion_particles(mesh: &mut MeshBuilder, cam: Camera2D, frame_idx: u64) {
     let t = frame_idx as f32;
-    for i in 0..28_u32 {
+    for i in 0..34_u32 {
         let fi = i as f32;
         // Deterministic quasi-random horizontal spread & gentle upward float.
         let base_x = 120.0 + ((fi * 271.3) % (cam.width_px - 240.0).max(1.0));
@@ -2147,13 +2952,35 @@ fn draw_champion_particles(mesh: &mut MeshBuilder, cam: Camera2D, frame_idx: u64
         let y = 840.0 - phase;
         let sway = ((t * 0.04 + fi * 1.1) % TAU).sin() * 14.0;
         let x = base_x + sway;
-        let alpha = (1.0 - (phase / 860.0)).clamp(0.0, 1.0) * 0.55;
-        let radius = 3.0 + (fi % 3.0) * 1.6;
+        let alpha = (1.0 - (phase / 860.0)).clamp(0.0, 1.0) * 0.72;
+        let radius = 3.2 + (fi % 3.0) * 1.8;
         let color = if i % 3 == 0 {
-            with_alpha(ARENA_IMPACT_DUST, alpha)
+            with_alpha(TEXT_CREAM_LIGHT, alpha)
+        } else if i % 2 == 0 {
+            with_alpha(GOLD_ACCENT, alpha)
         } else {
             with_alpha(ARENA_IMPACT_SPARK, alpha)
         };
-        mesh.push_screen_circle(cam, [x, y], radius, 8, color);
+        if i % 4 == 0 {
+            // Crisp diamond sparkle glint.
+            mesh.push_screen_oriented_rect(
+                cam,
+                [x, y],
+                radius * 1.4,
+                radius * 0.55,
+                FRAC_PI_4,
+                color,
+            );
+            mesh.push_screen_oriented_rect(
+                cam,
+                [x, y],
+                radius * 0.55,
+                radius * 1.4,
+                FRAC_PI_4,
+                color,
+            );
+        } else {
+            mesh.push_screen_circle(cam, [x, y], radius, 8, color);
+        }
     }
 }
