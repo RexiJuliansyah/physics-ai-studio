@@ -179,6 +179,15 @@ enum Commands {
         /// Visual presentation theme (`colosseum` or `dark`; defaults to `colosseum` for 9:16 and `dark` for 16:9).
         #[arg(long = "theme", value_enum)]
         theme: Option<ThemeArg>,
+        /// Optional lead time in seconds retained before first combat contact (e.g. `0.25` for Shorts retention hook).
+        #[arg(long = "pre-contact-lead", allow_hyphen_values = true)]
+        pre_contact_lead: Option<f32>,
+        /// Optional opening on-screen retention hook callout text displayed for `1.5 s` (e.g. `"PICK YOUR WINNER!"`).
+        #[arg(long = "hook-callout")]
+        hook_callout: Option<String>,
+        /// Optional explicit post-KO tail duration in seconds (defaults to `3.5 s` with `--voice-bank`, `1.5 s` without).
+        #[arg(long = "post-ko-secs", allow_hyphen_values = true)]
+        post_ko_secs: Option<f32>,
     },
     /// Render a demo `.wav` of every procedural SFX (0.4 s gaps) incl. a 6x rapid parry combo.
     SfxPreview {
@@ -263,6 +272,9 @@ fn main() -> Result<()> {
             no_loudnorm,
             ultimates,
             theme,
+            pre_contact_lead,
+            hook_callout,
+            post_ko_secs,
         } => run_render(&RenderArgs {
             match_path,
             left,
@@ -282,6 +294,9 @@ fn main() -> Result<()> {
             loudnorm: !no_loudnorm,
             ultimates,
             theme,
+            pre_contact_lead,
+            hook_callout,
+            post_ko_secs,
         }),
         Commands::SfxPreview { out, seed } => run_sfx_preview(&out, seed),
         Commands::Tournament {
@@ -579,6 +594,9 @@ struct RenderArgs {
     loudnorm: bool,
     ultimates: Option<ToggleArg>,
     theme: Option<ThemeArg>,
+    pre_contact_lead: Option<f32>,
+    hook_callout: Option<String>,
+    post_ko_secs: Option<f32>,
 }
 
 fn run_render(args: &RenderArgs) -> Result<()> {
@@ -612,6 +630,9 @@ fn run_render(args: &RenderArgs) -> Result<()> {
         sfx_db: args.sfx_db,
         announcer_db: args.announcer_db,
         loudnorm: args.loudnorm,
+        pre_contact_lead_secs: args.pre_contact_lead,
+        hook_callout: args.hook_callout.clone(),
+        post_ko_secs: args.post_ko_secs,
         ..ExportOptions::new(aspect, args.out.clone())
     };
 
@@ -622,12 +643,13 @@ fn run_render(args: &RenderArgs) -> Result<()> {
 
     let winner = summary.winner_id.as_deref().unwrap_or("-");
     println!(
-        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} duration={:.2}s winner={} audio={} ultimates={} elapsed={:.2}s",
+        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} start_tick={} duration={:.2}s winner={} audio={} ultimates={} hash={} elapsed={:.2}s",
         summary.out_path.display(),
         summary.seed,
         summary.width,
         summary.height,
         summary.total_frames,
+        summary.start_tick,
         summary.duration_secs,
         winner,
         if summary.audio_enabled { "on" } else { "off" },
@@ -636,6 +658,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
         } else {
             "off"
         },
+        summary.final_state_hash,
         elapsed.as_secs_f64()
     );
     Ok(())

@@ -40,6 +40,73 @@ pub const SHORTS_HUD_CARD_GAP: f32 = 24.0;
 pub const WIDESCREEN_HUD_PAD: f32 = 28.0;
 /// Gap between the two 16:9 HUD cards.
 pub const WIDESCREEN_HUD_CARD_GAP: f32 = 20.0;
+/// Default display duration for the opening retention hook callout banner (`1.5 s`).
+pub const DEFAULT_HOOK_CALLOUT_DURATION_SECS: f32 = 1.5;
+/// Smooth fade-out tail duration at the end of the hook callout (`0.25 s`: `1.25 s .. 1.50 s`).
+pub const HOOK_CALLOUT_FADE_OUT_SECS: f32 = 0.25;
+
+/// Optional opening on-screen retention hook callout banner (e.g. `"PICK YOUR WINNER!"`).
+///
+/// Driven by output video time `output_t_secs = (frame_idx - start_tick) / 60.0` so pre-contact
+/// trimming never prematurely ages or hides the banner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HookCalloutOverlay<'a> {
+    /// Callout headline text rendered inside the parchment-gold plaque.
+    pub text: &'a str,
+    /// Elapsed output video time in seconds (`>= 0.0`).
+    pub output_t_secs: f32,
+    /// Total visible duration in output seconds (default [`DEFAULT_HOOK_CALLOUT_DURATION_SECS`]).
+    pub duration_secs: f32,
+}
+
+/// Computes the opacity (`0.0..=1.0`) of an opening hook callout at `output_t_secs`.
+///
+/// Holds solid `1.0` for `0.0 ..= (duration - 0.25) s`, fades smoothly to `0.0` over the final
+/// `0.25 s`, and returns `0.0` for `output_t_secs >= duration_secs` or non-finite inputs.
+#[must_use]
+pub fn hook_callout_alpha(output_t_secs: f32, duration_secs: f32) -> f32 {
+    if !output_t_secs.is_finite()
+        || !duration_secs.is_finite()
+        || duration_secs <= 0.0
+        || output_t_secs < 0.0
+        || output_t_secs >= duration_secs
+    {
+        return 0.0;
+    }
+    let fade_dur = HOOK_CALLOUT_FADE_OUT_SECS.min(duration_secs);
+    let fade_start = (duration_secs - fade_dur).max(0.0);
+    if output_t_secs <= fade_start || fade_dur <= 0.0 {
+        1.0
+    } else {
+        ((duration_secs - output_t_secs) / fade_dur).clamp(0.0, 1.0)
+    }
+}
+
+/// Returns the centered `[x, y, width, height]` screen-space rectangle of the opening hook callout
+/// plaque for the active aspect ratio.
+///
+/// In `9:16` Shorts (`1080x1920`), places a wide `640x64` plaque at `x = 220..860`, `y = 532..596`,
+/// cleanly below the Ultimate banners (`y <= 515`), far above the central cog (`y ≈ 816..1016`),
+/// and strictly clear of the right `YouTube` Shorts action column (`x >= 910`) and bottom safe zone.
+#[must_use]
+pub fn hook_callout_rect(cam: Camera2D) -> [f32; 4] {
+    match cam.aspect {
+        crate::AspectRatio::Vertical9x16 => {
+            let w = 640.0_f32.min(cam.width_px - 120.0);
+            let h = 64.0_f32;
+            let x = (cam.width_px - w) * 0.5;
+            let y = 532.0_f32;
+            [x, y, w, h]
+        }
+        crate::AspectRatio::Widescreen16x9 => {
+            let w = 560.0_f32.min(cam.width_px - 240.0);
+            let h = 52.0_f32;
+            let x = (cam.width_px - w) * 0.5;
+            let y = 126.0_f32;
+            [x, y, w, h]
+        }
+    }
+}
 
 /// Screen-space rectangle of a two-line Ultimate banner beneath one HUD card.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,6 +322,33 @@ pub fn build_scene_mesh_with_theme_and_banner(
     theme: RenderTheme,
     match_banner: Option<&str>,
 ) {
+    build_scene_mesh_with_overlays(
+        mesh,
+        cam,
+        arena,
+        contestants,
+        snapshot,
+        fx,
+        theme,
+        match_banner,
+        None,
+    );
+}
+
+/// Populates `mesh` with all layered colosseum geometry, FX, HUD, explicit [`RenderTheme`],
+/// optional top tournament banner strip, and optional opening [`HookCalloutOverlay`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_mesh_with_overlays(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    arena: &ArenaConfig,
+    contestants: &[ContestantConfig],
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+    theme: RenderTheme,
+    match_banner: Option<&str>,
+    hook_callout: Option<HookCalloutOverlay<'_>>,
+) {
     mesh.clear();
 
     let contestant_map: BTreeMap<&str, &ContestantConfig> =
@@ -312,7 +406,7 @@ pub fn build_scene_mesh_with_theme_and_banner(
     // 7. Dynamic FX (shock rings, sparks, dust puffs, floating callouts).
     draw_fx_layer(mesh, cam, fx);
 
-    // 8. Clean non-neon HUD bars (top/bottom safe margins) & KO banner.
+    // 8. Clean non-neon HUD bars (top/bottom safe margins), hook callout & KO banner.
     draw_hud(
         mesh,
         cam,
@@ -321,6 +415,7 @@ pub fn build_scene_mesh_with_theme_and_banner(
         fx,
         theme,
         match_banner,
+        hook_callout,
     );
 }
 
@@ -1800,7 +1895,11 @@ pub fn hud_contestant_order(
         .collect()
 }
 
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
 fn draw_hud(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -1809,13 +1908,32 @@ fn draw_hud(
     fx: &FxState,
     theme: RenderTheme,
     match_banner: Option<&str>,
+    hook_callout: Option<HookCalloutOverlay<'_>>,
 ) {
     match cam.aspect {
         crate::AspectRatio::Vertical9x16 => {
-            draw_hud_shorts_9x16(mesh, cam, contestant_map, snapshot, fx, theme, match_banner);
+            draw_hud_shorts_9x16(
+                mesh,
+                cam,
+                contestant_map,
+                snapshot,
+                fx,
+                theme,
+                match_banner,
+                hook_callout,
+            );
         }
         crate::AspectRatio::Widescreen16x9 => {
-            draw_hud_widescreen_16x9(mesh, cam, contestant_map, snapshot, fx, theme, match_banner);
+            draw_hud_widescreen_16x9(
+                mesh,
+                cam,
+                contestant_map,
+                snapshot,
+                fx,
+                theme,
+                match_banner,
+                hook_callout,
+            );
         }
     }
 }
@@ -1827,7 +1945,11 @@ fn draw_hud(
 ///   in `RenderTheme::Colosseum` or dark slate in `RenderTheme::Dark`)
 /// - `y = 1404..=1476`: Compact stats plaque (`TIME | PARRY | HITS`, right edge `<= 900`)
 /// - `y = 1498..=1920`: 100% unobstructed bottom safe zone (~22%)
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
 fn draw_hud_shorts_9x16(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -1836,6 +1958,7 @@ fn draw_hud_shorts_9x16(
     fx: &FxState,
     theme: RenderTheme,
     match_banner: Option<&str>,
+    hook_callout: Option<HookCalloutOverlay<'_>>,
 ) {
     let w = cam.width_px;
     let is_colosseum = theme == RenderTheme::Colosseum;
@@ -2300,9 +2423,21 @@ fn draw_hud_shorts_9x16(
         None,
     );
 
-    // 4. KO victory banner centered over the circular arena (`y ≈ 916`).
+    // 3.5. Optional opening retention hook callout plaque (e.g. `"PICK YOUR WINNER!"`)
+    // placed cleanly at `x ≈ 220..860`, `y ≈ 532..596` beneath Ultimate banners.
+    if let Some(overlay) = hook_callout {
+        draw_hook_callout_plaque(mesh, cam, theme, overlay, 0.0);
+    }
+
+    // 4. KO victory banner centered over the circular arena (`y ≈ 916`), immediately displaying
+    // both `KO!` and `<WINNER> WINS!` so the winner reads clearly inside short 1.4s post-KO tails.
     if let Some(banner) = &fx.ko_banner {
-        let banner_h = 146.0_f32;
+        let winner_line = resolve_winner_callout_line(contestant_map, snapshot);
+        let banner_h = if winner_line.is_some() {
+            180.0_f32
+        } else {
+            146.0_f32
+        };
         let by = cam.screen_center_px[1] - banner_h * 0.5;
         mesh.push_screen_rect(
             cam,
@@ -2316,31 +2451,66 @@ fn draw_hud_shorts_9x16(
                 } else {
                     ARENA_INK_OUTLINE
                 },
-                0.82,
+                0.86,
             ),
         );
         let ko_rail = if is_colosseum { GOLD_ACCENT } else { PRIMARY };
         mesh.push_screen_rect(cam, 0.0, by, w, 4.0, ko_rail);
         mesh.push_screen_rect(cam, 0.0, by + banner_h - 4.0, w, 4.0, ko_rail);
-        let ko_px = 12.0_f32;
-        mesh.push_screen_text_centered(
-            cam,
-            banner,
-            w * 0.5,
-            by + (banner_h - ko_px * 7.0) * 0.5,
-            ko_px,
-            if is_colosseum {
-                GOLD_ACCENT
-            } else {
-                PRIMARY_HOVER
-            },
-            Some(ARENA_INK_OUTLINE),
-        );
+        if let Some(win_text) = winner_line {
+            let ko_px = 10.5_f32;
+            mesh.push_screen_text_centered(
+                cam,
+                banner,
+                w * 0.5,
+                by + 20.0,
+                ko_px,
+                if is_colosseum {
+                    GOLD_ACCENT
+                } else {
+                    PRIMARY_HOVER
+                },
+                Some(ARENA_INK_OUTLINE),
+            );
+            let win_px = MeshBuilder::fit_screen_text_size(&win_text, w - 96.0, 5.2);
+            mesh.push_screen_text_centered(
+                cam,
+                &win_text,
+                w * 0.5,
+                by + 112.0 + (46.0 - win_px * 7.0).max(0.0) * 0.5,
+                win_px,
+                if is_colosseum {
+                    TEXT_CREAM_LIGHT
+                } else {
+                    ON_SURFACE
+                },
+                Some(ARENA_INK_OUTLINE),
+            );
+        } else {
+            let ko_px = 12.0_f32;
+            mesh.push_screen_text_centered(
+                cam,
+                banner,
+                w * 0.5,
+                by + (banner_h - ko_px * 7.0) * 0.5,
+                ko_px,
+                if is_colosseum {
+                    GOLD_ACCENT
+                } else {
+                    PRIMARY_HOVER
+                },
+                Some(ARENA_INK_OUTLINE),
+            );
+        }
     }
 }
 
 /// Renders the clean widescreen `16:9` HUD (`1920x1080`) with zero arena/HUD overlap.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
 fn draw_hud_widescreen_16x9(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -2349,6 +2519,7 @@ fn draw_hud_widescreen_16x9(
     fx: &FxState,
     theme: RenderTheme,
     match_banner: Option<&str>,
+    hook_callout: Option<HookCalloutOverlay<'_>>,
 ) {
     let w = cam.width_px;
     let h = cam.height_px;
@@ -2739,9 +2910,19 @@ fn draw_hud_widescreen_16x9(
         None,
     );
 
+    // Optional opening retention hook callout plaque in 16:9.
+    if let Some(overlay) = hook_callout {
+        draw_hook_callout_plaque(mesh, cam, theme, overlay, banner_offset_y);
+    }
+
     // KO victory banner when match finishes.
     if let Some(banner) = &fx.ko_banner {
-        let banner_h = 120.0_f32;
+        let winner_line = resolve_winner_callout_line(contestant_map, snapshot);
+        let banner_h = if winner_line.is_some() {
+            156.0_f32
+        } else {
+            120.0_f32
+        };
         let by = (h - banner_h) * 0.5;
         mesh.push_screen_rect(
             cam,
@@ -2755,25 +2936,185 @@ fn draw_hud_widescreen_16x9(
                 } else {
                     ARENA_INK_OUTLINE
                 },
-                0.82,
+                0.86,
             ),
         );
         let ko_rail = if is_tournament { GOLD_ACCENT } else { PRIMARY };
         mesh.push_screen_rect(cam, 0.0, by, w, 4.0, ko_rail);
         mesh.push_screen_rect(cam, 0.0, by + banner_h - 4.0, w, 4.0, ko_rail);
-        let ko_px = 10.0_f32;
-        mesh.push_screen_text_centered(
-            cam,
-            banner,
-            w * 0.5,
-            by + (banner_h - ko_px * 7.0) * 0.5,
-            ko_px,
-            if is_tournament {
-                GOLD_ACCENT
+        if let Some(win_text) = winner_line {
+            let ko_px = 9.0_f32;
+            mesh.push_screen_text_centered(
+                cam,
+                banner,
+                w * 0.5,
+                by + 16.0,
+                ko_px,
+                if is_tournament {
+                    GOLD_ACCENT
+                } else {
+                    PRIMARY_HOVER
+                },
+                Some(ARENA_INK_OUTLINE),
+            );
+            let win_px = MeshBuilder::fit_screen_text_size(&win_text, w - 160.0, 4.6);
+            mesh.push_screen_text_centered(
+                cam,
+                &win_text,
+                w * 0.5,
+                by + 96.0 + (40.0 - win_px * 7.0).max(0.0) * 0.5,
+                win_px,
+                if is_tournament {
+                    TEXT_CREAM_LIGHT
+                } else {
+                    ON_SURFACE
+                },
+                Some(ARENA_INK_OUTLINE),
+            );
+        } else {
+            let ko_px = 10.0_f32;
+            mesh.push_screen_text_centered(
+                cam,
+                banner,
+                w * 0.5,
+                by + (banner_h - ko_px * 7.0) * 0.5,
+                ko_px,
+                if is_tournament {
+                    GOLD_ACCENT
+                } else {
+                    PRIMARY_HOVER
+                },
+                Some(ARENA_INK_OUTLINE),
+            );
+        }
+    }
+}
+
+fn resolve_winner_callout_line(
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+) -> Option<String> {
+    let winner_id = snapshot.stats.winner_id.as_deref()?;
+    let display = contestant_map
+        .get(winner_id)
+        .map_or(winner_id, |c| c.weapon.display_name.as_str())
+        .to_ascii_uppercase();
+    Some(format!("{display} WINS!"))
+}
+
+/// Renders the centered parchment-gold opening retention hook plaque with fade-out animation.
+fn draw_hook_callout_plaque(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    theme: RenderTheme,
+    overlay: HookCalloutOverlay<'_>,
+    y_offset: f32,
+) {
+    let text = overlay.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let alpha = hook_callout_alpha(overlay.output_t_secs, overlay.duration_secs);
+    if alpha <= 0.001 {
+        return;
+    }
+
+    let [x, base_y, w, h] = hook_callout_rect(cam);
+    let y = base_y + y_offset;
+    let is_colosseum = theme == RenderTheme::Colosseum;
+
+    // 1. Offset 2D drop shadow + outer dark ink rim + thick hammered gold frame.
+    let shadow_col = with_alpha(
+        if is_colosseum {
+            PARCHMENT_SHADOW
+        } else {
+            ARENA_INK_OUTLINE
+        },
+        0.82 * alpha,
+    );
+    mesh.push_screen_rect(cam, x + 5.0, y + 6.0, w, h, shadow_col);
+    mesh.push_screen_rect(
+        cam,
+        x - 6.0,
+        y - 6.0,
+        w + 12.0,
+        h + 12.0,
+        with_alpha(
+            if is_colosseum {
+                PARCHMENT_SHADOW
             } else {
-                PRIMARY_HOVER
+                ARENA_INK_OUTLINE
             },
-            Some(ARENA_INK_OUTLINE),
+            alpha,
+        ),
+    );
+    mesh.push_screen_rect(
+        cam,
+        x - 4.0,
+        y - 4.0,
+        w + 8.0,
+        h + 8.0,
+        with_alpha(GOLD_ACCENT, alpha),
+    );
+
+    if is_colosseum {
+        mesh.push_screen_rect(
+            cam,
+            x - 1.0,
+            y - 1.0,
+            w + 2.0,
+            h + 2.0,
+            with_alpha(BRONZE_BORDER, alpha),
+        );
+        mesh.push_screen_rect(cam, x, y, w, h, with_alpha(PARCHMENT_IVORY, alpha));
+        draw_corner_brackets(
+            mesh,
+            cam,
+            x + 5.0,
+            y + 5.0,
+            w - 10.0,
+            h - 10.0,
+            14.0,
+            3.0,
+            with_alpha(GOLD_ACCENT, alpha),
+        );
+    } else {
+        mesh.push_screen_rect(cam, x, y, w, h, with_alpha(SURFACE_ELEVATED, alpha));
+    }
+
+    // 2. Large bold centered hook text fitted cleanly within the wide plaque.
+    let max_px = match cam.aspect {
+        crate::AspectRatio::Vertical9x16 => 5.4_f32,
+        crate::AspectRatio::Widescreen16x9 => 4.2_f32,
+    };
+    let text_px = MeshBuilder::fit_screen_text_size(text, w - 48.0, max_px);
+    if text_px <= 0.0 {
+        return;
+    }
+    let text_y = y + (h - text_px * 7.0) * 0.5;
+    if is_colosseum {
+        // Bold dark charcoal ink over Parchment Ivory (slight stroke thickening for mobile punch).
+        let ink = with_alpha(TEXT_DARK_CHARCOAL, alpha);
+        mesh.push_screen_text_centered_with_pad(
+            cam,
+            text,
+            x + w * 0.5,
+            text_y,
+            text_px,
+            ink,
+            ink,
+            0.65,
+        );
+    } else {
+        mesh.push_screen_text_centered_with_pad(
+            cam,
+            text,
+            x + w * 0.5,
+            text_y,
+            text_px,
+            with_alpha(ON_SURFACE, alpha),
+            with_alpha(ARENA_INK_OUTLINE, alpha),
+            1.4,
         );
     }
 }

@@ -627,7 +627,6 @@ fn render_single_segment(
             let banner = build_match_banner_text(bracket, record, prior_score);
 
             let opts = ExportOptions {
-                aspect: AspectRatio::Widescreen16x9,
                 theme: RenderTheme::Colosseum,
                 max_ticks: args.max_ticks,
                 post_ko_ticks: DEFAULT_POST_KO_TICKS,
@@ -642,7 +641,7 @@ fn render_single_segment(
                 loudnorm: args.loudnorm,
                 intro_announcer: MatchIntroAnnouncer::FightOnly,
                 match_banner: Some(banner),
-                out_path: tmp_path.to_path_buf(),
+                ..ExportOptions::new(AspectRatio::Widescreen16x9, tmp_path.to_path_buf())
             };
             export_match_to_mp4_with_renderer(renderer, &match_cfg, record.seed, &opts)?;
         }

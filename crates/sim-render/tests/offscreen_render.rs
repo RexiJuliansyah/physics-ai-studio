@@ -1764,3 +1764,254 @@ fn shorts_9x16_colosseum_theme_renders_warm_sandstone_parchment_and_clean_safe_z
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn hook_callout_banner_renders_at_t0_fades_by_t150_hides_at_t200_and_respects_safe_zones()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_render::scene::{
+        DEFAULT_HOOK_CALLOUT_DURATION_SECS, HookCalloutOverlay, hook_callout_alpha,
+        hook_callout_rect,
+    };
+
+    // 1. Alpha curve invariants: solid 0.0..=1.25s, smooth fade 1.25..1.50s, gone >= 1.50s.
+    assert_eq!(
+        hook_callout_alpha(0.0, DEFAULT_HOOK_CALLOUT_DURATION_SECS),
+        1.0
+    );
+    assert_eq!(
+        hook_callout_alpha(1.25, DEFAULT_HOOK_CALLOUT_DURATION_SECS),
+        1.0
+    );
+    let mid_fade = hook_callout_alpha(1.375, DEFAULT_HOOK_CALLOUT_DURATION_SECS);
+    assert!(
+        (mid_fade - 0.5).abs() < 0.01,
+        "expected ~0.5 alpha at 1.375s, got {mid_fade}"
+    );
+    assert_eq!(
+        hook_callout_alpha(1.50, DEFAULT_HOOK_CALLOUT_DURATION_SECS),
+        0.0
+    );
+    assert_eq!(
+        hook_callout_alpha(2.00, DEFAULT_HOOK_CALLOUT_DURATION_SECS),
+        0.0
+    );
+
+    // 2. Geometry invariants in 9:16: wide plaque (`x ≈ 220..860`, `y ≈ 530..598`), strictly clear
+    // of Ultimate banners (`y <= 515`), right action column (`x >= 910`), and bottom safe zone (`y >= 1498`).
+    let cfg_9x16 = RenderConfig::new(AspectRatio::Vertical9x16);
+    let mut match_cfg = build_duel_match(49_883, "demon_katana", "executioner_axe")?;
+    match_cfg.rules.ultimates_enabled = true;
+    let cam = Camera2D::fit_arena(cfg_9x16, &match_cfg.arena);
+    let [hx, hy, hw, hh] = hook_callout_rect(cam);
+    assert!(
+        hx >= 200.0 && hx + hw <= 880.0,
+        "hook plaque x={hx}..{} must stay well clear of x>=910",
+        hx + hw
+    );
+    assert!(
+        hw >= 600.0,
+        "hook plaque should be wide (~640px) for mobile legibility, got {hw}"
+    );
+    assert!(
+        hy >= 526.0 && hy + hh <= 604.0,
+        "hook plaque y={hy}..{} must sit in y≈530..598",
+        hy + hh
+    );
+
+    let world = SimulationWorld::try_new(&match_cfg)?;
+    let snap = world.snapshot();
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &match_cfg.contestants);
+
+    let (width, height) = cfg_9x16.dimensions();
+    let stride = usize::try_from(width)?;
+    let height_usize = usize::try_from(height)?;
+    let mut renderer = OffscreenRenderer::try_new(cfg_9x16)?;
+
+    let frame_none = renderer
+        .render_frame(&match_cfg.arena, &match_cfg.contestants, &snap, &fx)?
+        .to_vec();
+    let frame_t0 = renderer
+        .render_frame_with_overlays(
+            &match_cfg.arena,
+            &match_cfg.contestants,
+            &snap,
+            &fx,
+            None,
+            Some(HookCalloutOverlay {
+                text: "PICK YOUR WINNER!",
+                output_t_secs: 0.0,
+                duration_secs: DEFAULT_HOOK_CALLOUT_DURATION_SECS,
+            }),
+        )?
+        .to_vec();
+    let frame_t2 = renderer
+        .render_frame_with_overlays(
+            &match_cfg.arena,
+            &match_cfg.contestants,
+            &snap,
+            &fx,
+            None,
+            Some(HookCalloutOverlay {
+                text: "PICK YOUR WINNER!",
+                output_t_secs: 2.0,
+                duration_secs: DEFAULT_HOOK_CALLOUT_DURATION_SECS,
+            }),
+        )?
+        .to_vec();
+
+    // At output_t = 2.0s, banner must be 100% gone (bit-identical to rendering without callout).
+    assert_eq!(
+        frame_t2, frame_none,
+        "hook callout must disappear completely by output_t = 2.0s"
+    );
+
+    // At output_t = 0.0s, plaque region must contain parchment ivory, gold border, and dark charcoal text pixels.
+    let mut parchment_px = 0_usize;
+    let mut gold_px = 0_usize;
+    let mut charcoal_px = 0_usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (x0, x1, y0, y1) = (
+        (hx - 6.0) as usize,
+        (hx + hw + 6.0) as usize,
+        (hy - 6.0) as usize,
+        (hy + hh + 6.0) as usize,
+    );
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * stride + x) * 4;
+            let (r, g, b) = (frame_t0[i], frame_t0[i + 1], frame_t0[i + 2]);
+            if r >= 230 && g >= 224 && b >= 208 {
+                parchment_px += 1;
+            } else if r >= 200 && g >= 140 && b <= 90 {
+                gold_px += 1;
+            } else if r <= 48 && g <= 40 && b <= 34 {
+                charcoal_px += 1;
+            }
+        }
+    }
+    assert!(
+        parchment_px > 10_000,
+        "expected visible Parchment Ivory plaque at t=0.0s, found {parchment_px} px"
+    );
+    assert!(
+        gold_px > 1_500,
+        "expected thick Gold Accent border at t=0.0s, found {gold_px} px"
+    );
+    assert!(
+        charcoal_px > 1_000,
+        "expected bold Dark Charcoal text inside hook plaque at t=0.0s, found {charcoal_px} px"
+    );
+
+    // Safe zones must stay completely untouched at t=0.0s:
+    // bottom safe zone (`y >= 1498`) and right action column (`x >= 910, y >= 950`).
+    for y in 1498..height_usize {
+        for x in (0..stride).step_by(4) {
+            let i = (y * stride + x) * 4;
+            assert_eq!(
+                &frame_t0[i..i + 4],
+                &frame_none[i..i + 4],
+                "hook callout leaked into bottom safe zone at ({x}, {y})"
+            );
+        }
+    }
+    for y in (950..1498_usize).step_by(4) {
+        for x in (910..stride).step_by(4) {
+            let i = (y * stride + x) * 4;
+            assert_eq!(
+                &frame_t0[i..i + 4],
+                &frame_none[i..i + 4],
+                "hook callout leaked into right action column at ({x}, {y})"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn export_pre_contact_trim_and_short_post_ko_preserve_hash_and_exact_duration()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_render::{ExportOptions, export_match_to_mp4};
+
+    // Quick-KO match (20 HP each) so the full match + KO tail finishes in ~2 seconds.
+    let mut cfg = build_duel_match(49_883, "demon_katana", "executioner_axe")?;
+    for c in &mut cfg.contestants {
+        c.weapon.base_hp = 20.0;
+    }
+
+    let out_dir =
+        std::env::temp_dir().join(format!("sim_render_retention_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    let voice_dir = out_dir.join("voice_bank");
+    fs::create_dir_all(&voice_dir)?;
+
+    // Write tiny 0.25s 48kHz stereo clips.
+    let write_wav = |name: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(voice_dir.join(format!("{name}.wav")), spec)?;
+        for i in 0..12_000_usize {
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let s = ((std::f32::consts::TAU * 330.0 * (i as f32) / 48_000.0).sin() * 8_000.0)
+                .round() as i16;
+            w.write_sample(s)?;
+            w.write_sample(s)?;
+        }
+        w.finalize()?;
+        Ok(())
+    };
+    for clip in [
+        "demon_katana",
+        "versus",
+        "executioner_axe",
+        "fight",
+        "ko",
+        "wins",
+    ] {
+        write_wav(clip)?;
+    }
+
+    let mut base_opts = ExportOptions::new(AspectRatio::Vertical9x16, out_dir.join("base.mp4"));
+    base_opts.voice_bank_dir = Some(voice_dir.clone());
+    base_opts.max_ticks = Some(300);
+    let base_summary = export_match_to_mp4(&cfg, 49_883, &base_opts)?;
+    assert!(
+        base_summary.winner_id.is_some(),
+        "quick 20 HP match must end in KO within 300 ticks"
+    );
+
+    let mut hook_opts = ExportOptions::new(AspectRatio::Vertical9x16, out_dir.join("hook.mp4"));
+    hook_opts.voice_bank_dir = Some(voice_dir.clone());
+    hook_opts.pre_contact_lead_secs = Some(0.25);
+    hook_opts.hook_callout = Some(String::from("PICK YOUR WINNER!"));
+    hook_opts.post_ko_secs = Some(1.4);
+    hook_opts.max_ticks = Some(300);
+    let hook_summary = export_match_to_mp4(&cfg, 49_883, &hook_opts)?;
+
+    // 1. Simulation hash & winner MUST be 100% identical.
+    assert_eq!(base_summary.final_state_hash, hook_summary.final_state_hash);
+    assert_eq!(base_summary.winner_id, hook_summary.winner_id);
+    assert!(
+        hook_summary.start_tick > 0,
+        "expected positive start_tick trim when first contact > 0.25s"
+    );
+
+    // 2. Exact frame shrink = start_tick + (DEFAULT_ANNOUNCER_POST_KO_TICKS (210) - 84 (1.4s)).
+    let expected_shrink = hook_summary.start_tick + (210 - 84);
+    assert_eq!(
+        base_summary.total_frames - hook_summary.total_frames,
+        expected_shrink,
+        "expected exact frame shrink from start_tick ({}) + post_ko shrink (126)",
+        hook_summary.start_tick
+    );
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

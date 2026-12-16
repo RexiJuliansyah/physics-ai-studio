@@ -9,7 +9,7 @@ use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::mesh::{MeshBuilder, VERTEX_STRIDE_BYTES};
 use crate::palette::{BG_SANDSTONE_DARK, LinearColor, SURFACE};
-use crate::scene::build_scene_mesh_with_theme_and_banner;
+use crate::scene::{HookCalloutOverlay, build_scene_mesh_with_overlays};
 use crate::{AspectRatio, RenderConfig, RenderTheme};
 
 const INITIAL_VERTEX_BYTES: usize = 512 * 1024;
@@ -232,6 +232,23 @@ impl OffscreenRenderer {
         fx: &FxState,
         match_banner: Option<&str>,
     ) -> Result<&[u8], RenderError> {
+        self.render_frame_with_overlays(arena, contestants, snapshot, fx, match_banner, None)
+    }
+
+    /// Renders a single [`RenderSnapshot`] with an optional top tournament header banner and
+    /// optional opening [`HookCalloutOverlay`].
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Readback`] if GPU buffer mapping fails.
+    pub fn render_frame_with_overlays(
+        &mut self,
+        arena: &ArenaConfig,
+        contestants: &[ContestantConfig],
+        snapshot: &RenderSnapshot,
+        fx: &FxState,
+        match_banner: Option<&str>,
+        hook_callout: Option<HookCalloutOverlay<'_>>,
+    ) -> Result<&[u8], RenderError> {
         let mut cam = if match_banner.is_some() {
             Camera2D::fit_arena_with_banner(self.config, arena)
         } else {
@@ -244,7 +261,7 @@ impl OffscreenRenderer {
             } else {
                 self.config.theme
             };
-        build_scene_mesh_with_theme_and_banner(
+        build_scene_mesh_with_overlays(
             &mut self.mesh,
             cam,
             arena,
@@ -253,6 +270,7 @@ impl OffscreenRenderer {
             fx,
             effective_theme,
             match_banner,
+            hook_callout,
         );
         let clear_color = match effective_theme {
             RenderTheme::Colosseum => BG_SANDSTONE_DARK,

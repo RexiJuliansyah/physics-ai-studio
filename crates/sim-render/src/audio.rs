@@ -394,6 +394,30 @@ impl AudioTrack {
         }
     }
 
+    /// Applies a smooth linear fade-out across the last `fade_sample_frames` stereo frames
+    /// to avoid clicks/pops when trimming short post-KO tails (`0` is a no-op).
+    pub fn apply_tail_fade_out(&mut self, fade_sample_frames: usize) {
+        let len = fade_sample_frames.min(self.total_frames);
+        if len == 0 {
+            return;
+        }
+        let start_frame = self.total_frames - len;
+        let denom = len as f32;
+        for i in 0..len {
+            let remaining = len.saturating_sub(i + 1) as f32;
+            let gain = (remaining / denom).clamp(0.0, 1.0);
+            let idx = start_frame.saturating_add(i).saturating_mul(2);
+            for buf in [&mut self.samples, &mut self.sfx_bus, &mut self.ult_bus] {
+                if let Some(l) = buf.get_mut(idx) {
+                    *l *= gain;
+                }
+                if let Some(r) = buf.get_mut(idx + 1) {
+                    *r *= gain;
+                }
+            }
+        }
+    }
+
     /// Writes the mastered 16-bit stereo 48 kHz WAV file to `path`.
     ///
     /// # Errors

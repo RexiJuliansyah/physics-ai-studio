@@ -772,3 +772,220 @@ fn cli_render_supports_theme_flag_for_colosseum_and_dark_fallback()
     let _ = fs::remove_dir_all(&out_dir);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_render_retention_hook_preserves_hash_trims_duration_and_has_zero_av_drift()
+-> Result<(), Box<dyn std::error::Error>> {
+    let out_dir = std::env::temp_dir().join(format!(
+        "sim_cli_render_retention_hook_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&out_dir);
+    let voice_dir = out_dir.join("voice_bank");
+    fs::create_dir_all(&voice_dir)?;
+    for clip in [
+        "demon_katana",
+        "versus",
+        "executioner_axe",
+        "fight",
+        "ko",
+        "wins",
+    ] {
+        write_short_test_wav(&voice_dir.join(format!("{clip}.wav")))?;
+    }
+    let bgm_wav = out_dir.join("bgm.wav");
+    write_short_test_wav(&bgm_wav)?;
+
+    let baseline_mp4 = out_dir.join("baseline.mp4");
+    let hook_mp4 = out_dir.join("hook_opt2.mp4");
+    let voice_str = voice_dir.to_str().ok_or("non-utf8 voice dir")?;
+    let bgm_str = bgm_wav.to_str().ok_or("non-utf8 bgm path")?;
+    let base_str = baseline_mp4.to_str().ok_or("non-utf8 base path")?;
+    let hook_str = hook_mp4.to_str().ok_or("non-utf8 hook path")?;
+
+    // Match 14 (`demon_katana` vs `executioner_axe`, seed 49883) has first_contact ~ 1.30s.
+    // Run 120 ticks (2.00s) so first_contact is reached while keeping test fast.
+    let base_out = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "demon_katana",
+            "--right",
+            "executioner_axe",
+            "--seed",
+            "49883",
+            "--aspect",
+            "9:16",
+            "--theme",
+            "colosseum",
+            "--ultimates",
+            "on",
+            "--voice-bank",
+            voice_str,
+            "--bgm",
+            bgm_str,
+            "--bgm-start",
+            "0.1",
+            "--max-ticks",
+            "120",
+            "--out",
+            base_str,
+        ])
+        .output()?;
+    assert!(
+        base_out.status.success(),
+        "baseline render failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&base_out.stdout),
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+
+    let hook_out = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "demon_katana",
+            "--right",
+            "executioner_axe",
+            "--seed",
+            "49883",
+            "--aspect",
+            "9:16",
+            "--theme",
+            "colosseum",
+            "--ultimates",
+            "on",
+            "--voice-bank",
+            voice_str,
+            "--bgm",
+            bgm_str,
+            "--bgm-start",
+            "0.1",
+            "--pre-contact-lead",
+            "0.25",
+            "--hook-callout",
+            "PICK YOUR WINNER!",
+            "--post-ko-secs",
+            "1.4",
+            "--max-ticks",
+            "120",
+            "--out",
+            hook_str,
+        ])
+        .output()?;
+    assert!(
+        hook_out.status.success(),
+        "retention hook render failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&hook_out.stdout),
+        String::from_utf8_lossy(&hook_out.stderr)
+    );
+
+    // Extract `hash=` from stdout and confirm 100% identical final_state_hash.
+    let extract_hash = |stdout: &str| -> Option<String> {
+        stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("hash=").map(str::to_owned))
+    };
+    let base_stdout = String::from_utf8_lossy(&base_out.stdout);
+    let hook_stdout = String::from_utf8_lossy(&hook_out.stdout);
+    let base_hash = extract_hash(&base_stdout).ok_or("baseline stdout missing hash=")?;
+    let hook_hash = extract_hash(&hook_stdout).ok_or("hook stdout missing hash=")?;
+    assert_eq!(
+        base_hash, hook_hash,
+        "pre-contact trim must not change simulation final_state_hash"
+    );
+
+    // Probe both MP4s with ffprobe to verify trimmed duration and 0.000 ms A/V drift.
+    let probe_av = |path: &str| -> Result<(f64, f64), Box<dyn std::error::Error>> {
+        let output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_streams",
+                path,
+            ])
+            .output()?;
+        assert!(output.status.success());
+        let json: Value = serde_json::from_slice(&output.stdout)?;
+        let streams = json
+            .get("streams")
+            .and_then(Value::as_array)
+            .ok_or("missing streams")?;
+        let v_dur: f64 = streams
+            .iter()
+            .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
+            .and_then(|s| s.get("duration").and_then(Value::as_str))
+            .ok_or("missing video duration")?
+            .parse()?;
+        let a_dur: f64 = streams
+            .iter()
+            .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"))
+            .and_then(|s| s.get("duration").and_then(Value::as_str))
+            .ok_or("missing audio duration")?
+            .parse()?;
+        Ok((v_dur, a_dur))
+    };
+
+    let (base_v, _) = probe_av(base_str)?;
+    let (hook_v, hook_a) = probe_av(hook_str)?;
+    // Match 14 first contact is ~1.30s -> lead 0.25s trims ~1.05s from the 2.00s window.
+    assert!(
+        base_v - hook_v > 0.8 && base_v - hook_v < 1.3,
+        "expected hook MP4 ({hook_v:.3}s) to be ~1.05s shorter than baseline ({base_v:.3}s)"
+    );
+    let av_drift_ms = (hook_v - hook_a).abs() * 1000.0;
+    assert!(
+        av_drift_ms < 0.001,
+        "expected 0.000 ms A/V drift, got {av_drift_ms:.4} ms (v={hook_v:.6}s, a={hook_a:.6}s)"
+    );
+
+    // Reject negative --pre-contact-lead and --post-ko-secs cleanly.
+    let bad_lead = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "demon_katana",
+            "--right",
+            "executioner_axe",
+            "--seed",
+            "49883",
+            "--pre-contact-lead",
+            "-0.5",
+            "--max-ticks",
+            "10",
+            "--out",
+            hook_str,
+        ])
+        .output()?;
+    assert!(
+        !bad_lead.status.success(),
+        "negative --pre-contact-lead must fail cleanly"
+    );
+
+    let bad_post_ko = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "demon_katana",
+            "--right",
+            "executioner_axe",
+            "--seed",
+            "49883",
+            "--post-ko-secs",
+            "-1.0",
+            "--max-ticks",
+            "10",
+            "--out",
+            hook_str,
+        ])
+        .output()?;
+    assert!(
+        !bad_post_ko.status.success(),
+        "negative --post-ko-secs must fail cleanly"
+    );
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

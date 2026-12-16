@@ -22,7 +22,8 @@ use sim_core::RenderSnapshot;
 pub use announcer::{
     AnnouncerClipRef, AnnouncerSpec, AnnouncerTrack, CHAMPION_GAP_SAMPLES, CHAMPION_START_SAMPLES,
     INTRO_GAP_SAMPLES, INTRO_START_SAMPLES, KO_TO_WINNER_GAP_SAMPLES, MatchIntroAnnouncer,
-    SPOTLIGHT_ROUND_GAP_SAMPLES, TAIL_FADE_OUT_SAMPLES, WINNER_TO_WINS_GAP_SAMPLES,
+    MatchKoAnnouncer, SHORT_TAIL_FADE_OUT_SAMPLES, SPOTLIGHT_ROUND_GAP_SAMPLES,
+    TAIL_FADE_OUT_SAMPLES, WINNER_TO_WINS_GAP_SAMPLES,
 };
 pub use audio::{
     AUDIO_SAMPLE_RATE, AudioTrack, HEAVY_CRIT_DAMAGE, SAMPLES_PER_TICK, SfxCue, SfxPreview,
@@ -33,13 +34,18 @@ pub use error::RenderError;
 pub use export::{
     DEFAULT_ANNOUNCER_DB, DEFAULT_ANNOUNCER_POST_KO_TICKS, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
     DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, ExportSummary,
-    SceneAudioOptions, SceneExportSummary, concat_segments_to_mp4, export_custom_scene_to_mp4,
-    export_match_to_mp4, export_match_to_mp4_with_renderer, probe_media_av_duration_secs,
-    probe_media_duration_secs,
+    SHORT_TAIL_FADE_OUT_SECS, SceneAudioOptions, SceneExportSummary,
+    compute_pre_contact_start_tick, compute_short_tail_fade_secs, concat_segments_to_mp4,
+    export_custom_scene_to_mp4, export_match_to_mp4, export_match_to_mp4_with_renderer,
+    probe_media_av_duration_secs, probe_media_duration_secs,
 };
 pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};
 pub use procedural_sfx::{MasterBus, SfxKind, SfxParams};
+pub use scene::{
+    DEFAULT_HOOK_CALLOUT_DURATION_SECS, HOOK_CALLOUT_FADE_OUT_SECS, HookCalloutOverlay,
+    hook_callout_alpha, hook_callout_rect,
+};
 pub use tournament_scenes::{
     BRACKET_INTRO_FRAMES, BRACKET_TRANSITION_FRAMES, BracketSceneMode, BracketSceneSpec,
     CHAMPION_PODIUM_FRAMES, ChampionSceneSpec, SPOTLIGHT_BASE_FRAMES, SPOTLIGHT_TAIL_PAD_FRAMES,

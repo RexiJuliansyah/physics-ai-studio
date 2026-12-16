@@ -8,16 +8,18 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use sim_core::{CompiledMatch, ContestantConfig, FIXED_DT, MatchConfig, SimulationWorld};
+use sim_core::{CompiledMatch, ContestantConfig, FIXED_DT, MatchConfig, SimEvent, SimulationWorld};
 
-use crate::announcer::{AnnouncerSpec, AnnouncerTrack, MatchIntroAnnouncer};
-use crate::audio::AudioTrack;
+use crate::announcer::{
+    AnnouncerSpec, AnnouncerTrack, MatchIntroAnnouncer, MatchKoAnnouncer, TAIL_FADE_OUT_SAMPLES,
+};
+use crate::audio::{AUDIO_SAMPLE_RATE, AudioTrack};
 use crate::camera::Camera2D;
 use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::gpu::OffscreenRenderer;
 use crate::mesh::MeshBuilder;
-use crate::scene::hud_contestant_order;
+use crate::scene::{DEFAULT_HOOK_CALLOUT_DURATION_SECS, HookCalloutOverlay, hud_contestant_order};
 use crate::{AspectRatio, RenderConfig, RenderTheme};
 
 /// Default post-KO tail duration in 60 Hz ticks (`1.5 s`).
@@ -38,6 +40,8 @@ pub const DEFAULT_ANNOUNCER_DB: f32 = 0.0;
 
 /// Smooth BGM fade-out duration at the end of the video (`1.2 s`).
 const BGM_FADE_OUT_SECS: f64 = 1.2;
+/// Smooth master audio fade-out duration when an explicit short `--post-ko-secs` tail is used (`0.15 s`).
+pub const SHORT_TAIL_FADE_OUT_SECS: f64 = 0.15;
 
 static TEMP_WAV_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -77,6 +81,16 @@ pub struct ExportOptions {
     pub intro_announcer: MatchIntroAnnouncer,
     /// Optional 16:9 top tournament header banner drawn above the HUD cards.
     pub match_banner: Option<String>,
+    /// Optional lead time in seconds retained before first combat contact (`Parry`, `Impact`,
+    /// or `ProjectileHit`); when `None`, video and audio start at simulation tick `0`.
+    pub pre_contact_lead_secs: Option<f32>,
+    /// Optional opening on-screen retention hook callout text (e.g. `"PICK YOUR WINNER!"`).
+    pub hook_callout: Option<String>,
+    /// Display duration in output video seconds for `hook_callout` (default `1.5 s`).
+    pub hook_callout_duration_secs: f32,
+    /// Optional explicit post-KO tail duration in seconds (e.g. `1.4`); when `None`, preserves
+    /// the legacy `post_ko_ticks` / `3.5 s` voice-bank auto-extension behavior.
+    pub post_ko_secs: Option<f32>,
     /// Destination `.mp4` file path.
     pub out_path: PathBuf,
 }
@@ -102,6 +116,10 @@ impl ExportOptions {
             loudnorm: true,
             intro_announcer: MatchIntroAnnouncer::Matchup,
             match_banner: None,
+            pre_contact_lead_secs: None,
+            hook_callout: None,
+            hook_callout_duration_secs: DEFAULT_HOOK_CALLOUT_DURATION_SECS,
+            post_ko_secs: None,
             out_path,
         }
     }
@@ -168,6 +186,13 @@ pub struct ExportSummary {
     pub audio_enabled: bool,
     /// Winning contestant ID, if the match ended in a KO.
     pub winner_id: Option<String>,
+    /// Zero-based simulation frame index where video/audio output began (`0` unless `--pre-contact-lead` trimmed lead-in).
+    pub start_tick: u64,
+    /// Zero-based simulation frame index of the first combat contact (`Parry`, `Impact`, or `ProjectileHit`), if any.
+    pub first_contact_tick: Option<u64>,
+    /// Deterministic SHA-256 hash of the simulation snapshot when the match finished (or reached `max_ticks`),
+    /// identical to `sim-core` Seed Hunter regardless of render trimming.
+    pub final_state_hash: String,
 }
 
 /// RAII drop guard ensuring temporary WAV files are always removed, even on error.
@@ -196,12 +221,53 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Results of headless Pass 1: exact frame count, winner metadata, and RAII temp WAV guards.
+/// Results of headless Pass 1: full simulation length, trim start frame, output frame count,
+/// winner/hash metadata, and RAII temp WAV guards.
 struct PreparedTimeline {
-    total_frames: u64,
+    sim_total_frames: u64,
+    start_tick: u64,
+    output_frames: u64,
+    first_contact_tick: Option<u64>,
     winner_id: Option<String>,
+    final_state_hash: String,
     sfx_guard: Option<TempFileGuard>,
     announcer_guard: Option<TempFileGuard>,
+}
+
+/// Computes the zero-based output start frame from `first_contact_tick` and optional lead seconds.
+///
+/// Returns `0` when `pre_contact_lead_secs` is `None`, `first_contact_tick` is `None`, or the
+/// first contact occurs on or before the requested lead window.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn compute_pre_contact_start_tick(
+    first_contact_tick: Option<u64>,
+    pre_contact_lead_secs: Option<f32>,
+) -> u64 {
+    let (Some(contact_tick), Some(lead_secs)) = (first_contact_tick, pre_contact_lead_secs) else {
+        return 0;
+    };
+    if !lead_secs.is_finite() || lead_secs < 0.0 {
+        return 0;
+    }
+    let lead_ticks = (f64::from(lead_secs) * 60.0).round() as u64;
+    contact_tick.saturating_sub(lead_ticks)
+}
+
+/// Computes the clamped smooth master tail fade-out duration in seconds when an explicit
+/// `post_ko_secs` override is set (`0.0` when disabled or when either bound is `<= 0.0`).
+#[must_use]
+pub fn compute_short_tail_fade_secs(post_ko_secs: Option<f32>, duration_secs: f64) -> f64 {
+    let Some(post_ko) = post_ko_secs else {
+        return 0.0;
+    };
+    if !post_ko.is_finite() || post_ko <= 0.0 || !duration_secs.is_finite() || duration_secs <= 0.0
+    {
+        return 0.0;
+    }
+    f64::from(post_ko)
+        .min(duration_secs)
+        .clamp(0.0, SHORT_TAIL_FADE_OUT_SECS)
 }
 
 /// Runs `sim-core` deterministically, renders cel-shaded `RGBA8` frames offscreen via `wgpu`,
@@ -274,7 +340,7 @@ pub fn export_match_to_mp4_with_renderer(
         width,
         height,
         render_config.fps,
-        prepared.total_frames,
+        prepared.output_frames,
         prepared.sfx_guard.as_ref().map(TempFileGuard::path),
         prepared.announcer_guard.as_ref().map(TempFileGuard::path),
         options,
@@ -291,15 +357,29 @@ pub fn export_match_to_mp4_with_renderer(
     let mut fx = FxState::default();
     let mut pipe_error: Option<RenderError> = None;
 
-    for _frame_idx in 0..prepared.total_frames {
+    for frame_idx in 0..prepared.sim_total_frames {
         let snapshot = world.step_tick();
         fx.update_with_contestants(&snapshot, &config.contestants);
-        match renderer.render_frame_with_banner(
+        if frame_idx < prepared.start_tick {
+            continue;
+        }
+        let output_frame = frame_idx - prepared.start_tick;
+        let output_t_secs = (output_frame as f32) * FIXED_DT;
+        let hook_overlay = options
+            .hook_callout
+            .as_deref()
+            .map(|text| HookCalloutOverlay {
+                text,
+                output_t_secs,
+                duration_secs: options.hook_callout_duration_secs,
+            });
+        match renderer.render_frame_with_overlays(
             &config.arena,
             &config.contestants,
             &snapshot,
             &fx,
             options.match_banner.as_deref(),
+            hook_overlay,
         ) {
             Ok(rgba) => {
                 if let Err(err) = stdin.write_all(rgba) {
@@ -337,12 +417,15 @@ pub fn export_match_to_mp4_with_renderer(
         seed,
         width,
         height,
-        total_frames: prepared.total_frames,
-        duration_secs: (prepared.total_frames as f32) * FIXED_DT,
+        total_frames: prepared.output_frames,
+        duration_secs: (prepared.output_frames as f32) * FIXED_DT,
         audio_enabled: options.enable_audio
             || options.bgm_path.is_some()
             || options.voice_bank_dir.is_some(),
         winner_id: prepared.winner_id,
+        start_tick: prepared.start_tick,
+        first_contact_tick: prepared.first_contact_tick,
+        final_state_hash: prepared.final_state_hash,
     })
 }
 
@@ -653,6 +736,12 @@ fn finish_ffmpeg_status(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
 fn prepare_timeline_and_audio(
     config: &MatchConfig,
     compiled: &CompiledMatch,
@@ -664,22 +753,43 @@ fn prepare_timeline_and_audio(
     let initial_snapshot = world.snapshot();
     let ordered_ids = hud_contestant_order(&initial_snapshot, &config.contestants);
 
-    let effective_post_ko_ticks =
-        if options.voice_bank_dir.is_some() && options.post_ko_ticks == DEFAULT_POST_KO_TICKS {
-            DEFAULT_ANNOUNCER_POST_KO_TICKS
-        } else {
-            options.post_ko_ticks
-        };
+    let effective_post_ko_ticks = if let Some(secs) = options.post_ko_secs {
+        (f64::from(secs) * 60.0).round() as u64
+    } else if options.voice_bank_dir.is_some() && options.post_ko_ticks == DEFAULT_POST_KO_TICKS {
+        DEFAULT_ANNOUNCER_POST_KO_TICKS
+    } else {
+        options.post_ko_ticks
+    };
 
     let mut event_timeline: Vec<(u64, Vec<sim_core::SimEvent>)> = Vec::new();
-    let mut total_frames: u64 = 0;
+    let mut sim_total_frames: u64 = 0;
     let mut remaining_tail: Option<u64> = None;
     let mut winner_id: Option<String> = None;
     let mut ko_tick: Option<u64> = None;
+    let mut first_contact_tick: Option<u64> = None;
+    let mut final_state_hash: Option<String> = None;
+    let mut last_combat_snapshot = initial_snapshot;
 
     for frame_idx in 0..max_ticks {
         let snapshot = world.step_tick();
-        total_frames = frame_idx + 1;
+        sim_total_frames = frame_idx + 1;
+
+        if first_contact_tick.is_none()
+            && snapshot.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    SimEvent::Parry { .. }
+                        | SimEvent::Impact { .. }
+                        | SimEvent::ProjectileHit { .. }
+                )
+            })
+        {
+            first_contact_tick = Some(frame_idx);
+        }
+
+        if remaining_tail.is_none() {
+            last_combat_snapshot = snapshot.clone();
+        }
 
         if options.enable_audio && !snapshot.events.is_empty() {
             event_timeline.push((frame_idx, snapshot.events));
@@ -693,6 +803,7 @@ fn prepare_timeline_and_audio(
         } else if snapshot.stats.is_finished {
             winner_id = snapshot.stats.winner_id;
             ko_tick = Some(frame_idx);
+            final_state_hash = Some(last_combat_snapshot.state_hash_sha256());
             if effective_post_ko_ticks == 0 {
                 break;
             }
@@ -700,27 +811,47 @@ fn prepare_timeline_and_audio(
         }
     }
 
+    let final_state_hash =
+        final_state_hash.unwrap_or_else(|| last_combat_snapshot.state_hash_sha256());
+
     // If the match finished near `max_ticks` and we still have tail ticks requested,
-    // extend `total_frames` cleanly up to `effective_post_ko_ticks` beyond KO so banners &
+    // extend `sim_total_frames` cleanly up to `effective_post_ko_ticks` beyond KO so banners &
     // announcer callouts play out cleanly.
     if let Some(tail_left) = remaining_tail
         && tail_left > 0
     {
         for _ in 0..tail_left {
-            let frame_idx = total_frames;
+            let frame_idx = sim_total_frames;
             let snapshot = world.step_tick();
-            total_frames += 1;
+            sim_total_frames += 1;
             if options.enable_audio && !snapshot.events.is_empty() {
                 event_timeline.push((frame_idx, snapshot.events));
             }
         }
     }
 
+    let start_tick =
+        compute_pre_contact_start_tick(first_contact_tick, options.pre_contact_lead_secs)
+            .min(sim_total_frames.saturating_sub(1));
+    let output_frames = sim_total_frames.saturating_sub(start_tick).max(1);
+    let output_duration_secs = (output_frames as f64) / 60.0;
+    let short_tail_fade_secs =
+        compute_short_tail_fade_secs(options.post_ko_secs, output_duration_secs);
+    let short_tail_fade_samples =
+        (short_tail_fade_secs * f64::from(AUDIO_SAMPLE_RATE)).round() as usize;
+    let is_case_a = options.voice_bank_dir.is_none() && options.bgm_path.is_none();
+
     let sfx_guard = if options.enable_audio {
-        let mut track = AudioTrack::for_match(total_frames, seed, &config.contestants);
+        let mut track = AudioTrack::for_match(output_frames, seed, &config.contestants);
         let half_w = config.arena.width_meters * 0.5;
         for (frame_idx, events) in &event_timeline {
-            track.mix_frame_events(*frame_idx, events, half_w);
+            if *frame_idx < start_tick {
+                continue;
+            }
+            track.mix_frame_events(*frame_idx - start_tick, events, half_w);
+        }
+        if is_case_a && short_tail_fade_samples > 0 {
+            track.apply_tail_fade_out(short_tail_fade_samples);
         }
         let guard = TempFileGuard::new_unique_wav("sfx", seed);
         track.write_wav(guard.path())?;
@@ -732,8 +863,16 @@ fn prepare_timeline_and_audio(
     let announcer_guard = if let Some(voice_bank_dir) = &options.voice_bank_dir {
         let left_id = ordered_ids.first().cloned();
         let right_id = ordered_ids.get(1).cloned();
+        let effective_intro_mode = if options.pre_contact_lead_secs.is_some()
+            && options.intro_announcer == MatchIntroAnnouncer::Matchup
+        {
+            MatchIntroAnnouncer::FightImmediate
+        } else {
+            options.intro_announcer
+        };
+        let output_ko_tick = ko_tick.map(|k| k.saturating_sub(start_tick));
         let spec = AnnouncerSpec {
-            total_frames,
+            total_frames: output_frames,
             left_fallback_id: left_id
                 .as_deref()
                 .and_then(|id| weapon_fallback_id(&config.contestants, id)),
@@ -746,10 +885,16 @@ fn prepare_timeline_and_audio(
             left_id,
             right_id,
             winner_id: winner_id.clone(),
-            ko_tick,
-            intro_mode: options.intro_announcer,
+            ko_tick: output_ko_tick,
+            intro_mode: effective_intro_mode,
         };
-        let track = AnnouncerTrack::assemble(voice_bank_dir, &spec);
+        let (ko_mode, ann_fade_samples) = if options.post_ko_secs.is_some() {
+            (MatchKoAnnouncer::FitWindow, short_tail_fade_samples)
+        } else {
+            (MatchKoAnnouncer::Full, TAIL_FADE_OUT_SAMPLES)
+        };
+        let track =
+            AnnouncerTrack::assemble_with_options(voice_bank_dir, &spec, ko_mode, ann_fade_samples);
         let guard = TempFileGuard::new_unique_wav("announcer", seed);
         track.write_wav(guard.path())?;
         Some(guard)
@@ -758,8 +903,12 @@ fn prepare_timeline_and_audio(
     };
 
     Ok(PreparedTimeline {
-        total_frames,
+        sim_total_frames,
+        start_tick,
+        output_frames,
+        first_contact_tick,
         winner_id,
+        final_state_hash,
         sfx_guard,
         announcer_guard,
     })
@@ -1128,17 +1277,25 @@ fn build_automix_filter_complex(
         mix_inputs.first().copied().unwrap_or("[bgm_in]")
     };
 
+    let tail_fade_secs = compute_short_tail_fade_secs(options.post_ko_secs, duration_secs);
+    let tail_fade_suffix = if tail_fade_secs > 0.0 {
+        let fade_start = (duration_secs - tail_fade_secs).max(0.0);
+        format!(",afade=t=out:st={fade_start:.6}:d={tail_fade_secs:.6}")
+    } else {
+        String::new()
+    };
+
     if options.loudnorm {
         // Normalize to mobile standard (-14 LUFS, -1.0 dBTP), resample back to 48 kHz after
         // loudnorm's internal 192 kHz processing, roll off ultrasonic energy above AAC's 192k
         // brickwall before limiting, clamp peaks at -1.9 dB (`level=false`), and lock exact
         // PCM duration to `duration_secs` for drift-free `concat -c copy`.
         stages.push(format!(
-            "{master_in}loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS[aout]"
+            "{master_in}loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS{tail_fade_suffix}[aout]"
         ));
     } else {
         stages.push(format!(
-            "{master_in}lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS[aout]"
+            "{master_in}lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS{tail_fade_suffix}[aout]"
         ));
     }
 
@@ -1285,6 +1442,45 @@ fn validate_export_options(options: &ExportOptions) -> Result<(), RenderError> {
             });
         }
     }
+    validate_retention_options(options)?;
+    Ok(())
+}
+
+fn validate_retention_options(options: &ExportOptions) -> Result<(), RenderError> {
+    if let Some(lead) = options.pre_contact_lead_secs
+        && (!lead.is_finite() || lead < 0.0)
+    {
+        return Err(RenderError::InvalidConfig {
+            field: "pre_contact_lead_secs",
+            reason: format!("pre_contact_lead_secs must be finite and >= 0.0, got {lead}"),
+        });
+    }
+    if let Some(post_ko) = options.post_ko_secs
+        && (!post_ko.is_finite() || post_ko < 0.0)
+    {
+        return Err(RenderError::InvalidConfig {
+            field: "post_ko_secs",
+            reason: format!("post_ko_secs must be finite and >= 0.0, got {post_ko}"),
+        });
+    }
+    if !options.hook_callout_duration_secs.is_finite() || options.hook_callout_duration_secs <= 0.0
+    {
+        return Err(RenderError::InvalidConfig {
+            field: "hook_callout_duration_secs",
+            reason: format!(
+                "hook_callout_duration_secs must be finite and > 0.0, got {}",
+                options.hook_callout_duration_secs
+            ),
+        });
+    }
+    if let Some(callout) = &options.hook_callout
+        && callout.trim().is_empty()
+    {
+        return Err(RenderError::InvalidConfig {
+            field: "hook_callout",
+            reason: String::from("hook_callout must not be empty or whitespace-only"),
+        });
+    }
     Ok(())
 }
 
@@ -1381,5 +1577,41 @@ mod tests {
         assert!(args_b.iter().any(|a| a == "-filter_complex"));
         assert!(args_b.windows(2).any(|w| w == ["-ss", "27.500"]));
         assert!(args_b.windows(2).any(|w| w == ["-stream_loop", "-1"]));
+    }
+
+    #[test]
+    fn pre_contact_start_tick_and_short_tail_fade_clamp_handle_edge_cases() {
+        // Normal case: first contact at tick 78 with 0.25s (15 ticks) lead -> start at tick 63.
+        assert_eq!(compute_pre_contact_start_tick(Some(78), Some(0.25)), 63);
+        // Contact earlier than lead -> clamp to 0.
+        assert_eq!(compute_pre_contact_start_tick(Some(10), Some(0.25)), 0);
+        // No contact detected -> 0.
+        assert_eq!(compute_pre_contact_start_tick(None, Some(0.25)), 0);
+        // Feature disabled -> 0.
+        assert_eq!(compute_pre_contact_start_tick(Some(78), None), 0);
+
+        // Short tail fade clamp: 1.4s -> 0.15s; 0.05s -> 0.05s; 0.0s -> 0.0s (skipped); None -> 0.0s.
+        assert!((compute_short_tail_fade_secs(Some(1.4), 28.8) - 0.15).abs() < 1e-6);
+        assert!((compute_short_tail_fade_secs(Some(0.05), 10.0) - 0.05).abs() < 1e-6);
+        assert!((compute_short_tail_fade_secs(Some(1.4), 0.10) - 0.10).abs() < 1e-6);
+        assert_eq!(compute_short_tail_fade_secs(Some(0.0), 10.0), 0.0);
+        assert_eq!(compute_short_tail_fade_secs(None, 28.8), 0.0);
+
+        // Automix filter adds smooth master end fade only when short post_ko_secs fade > 0.
+        let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("out.mp4"));
+        opts.post_ko_secs = Some(1.4);
+        opts.loudnorm = false;
+        let filter = build_automix_filter_complex(Some(1), Some(2), Some(3), 28.8, &opts);
+        assert!(
+            filter.contains("afade=t=out:st=28.650000:d=0.150000[aout]"),
+            "expected 0.15s master tail fade when post_ko_secs=1.4, got: {filter}"
+        );
+
+        opts.post_ko_secs = Some(0.0);
+        let filter_zero = build_automix_filter_complex(Some(1), Some(2), Some(3), 28.8, &opts);
+        assert!(
+            !filter_zero.contains("d=0.000000[aout]"),
+            "fade must be skipped when post_ko_secs <= 0.0, got: {filter_zero}"
+        );
     }
 }

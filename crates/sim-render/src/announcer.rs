@@ -27,6 +27,8 @@ pub const KO_TO_WINNER_GAP_SAMPLES: usize = 9_600;
 pub const WINNER_TO_WINS_GAP_SAMPLES: usize = 3_840;
 /// Safety fade-out applied before track end if any clip is truncated: `50 ms` at `48 kHz`.
 pub const TAIL_FADE_OUT_SAMPLES: usize = 2_400;
+/// Smooth fade-out applied when trimming short post-KO tails (`150 ms` at `48 kHz`).
+pub const SHORT_TAIL_FADE_OUT_SAMPLES: usize = 7_200;
 /// Gap after the round callout (`quarterfinal` / `semifinal` / `grand_final`) in `SpotlightScene`: `80 ms`.
 pub const SPOTLIGHT_ROUND_GAP_SAMPLES: usize = 3_840;
 /// Start offset for the champion announcement in `ChampionScene`: `250 ms` at `48 kHz`.
@@ -34,16 +36,28 @@ pub const CHAMPION_START_SAMPLES: usize = 12_000;
 /// Gap between `[champion_id].wav` and `champion.wav` in `ChampionScene`: `100 ms` at `48 kHz`.
 pub const CHAMPION_GAP_SAMPLES: usize = 4_800;
 
-/// Controls which intro callout plays at `t = 0.05 s` when a match segment begins.
+/// Controls which intro callout plays when a match segment begins.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MatchIntroAnnouncer {
-    /// Default standalone duel behavior: `[left_id] + versus + [right_id]`.
+    /// Default standalone duel behavior (`t = 0.05 s`): `[left_id] + versus + [right_id]`.
     #[default]
     Matchup,
-    /// Tournament mode: plays `fight.wav` only since `SpotlightScene` already announced the matchup.
+    /// Tournament mode (`t = 0.05 s`): plays `fight.wav` only since `SpotlightScene` already announced the matchup.
     FightOnly,
+    /// Shorts retention hook (`t = 0.00 s` / frame 0): plays `fight.wav` immediately at sample `0` for an instant opening punch.
+    FightImmediate,
     /// Suppresses intro callout completely (only KO & Winner callouts play at `ko_tick`).
     Disabled,
+}
+
+/// Controls how the post-KO announcer cue sequence adapts to the remaining video tail after `ko_tick`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MatchKoAnnouncer {
+    /// Plays the full `ko + [winner] + wins` sequence, tightening gaps and truncating with a fade if needed (legacy default).
+    #[default]
+    Full,
+    /// Drops trailing clips (`wins`, then `[winner]`) that would be cut off mid-word inside a short post-KO window.
+    FitWindow,
 }
 
 /// One clip entry in a sequential voice-bank announcer cue list.
@@ -96,6 +110,23 @@ impl AnnouncerTrack {
     /// Missing or invalid `.wav` clips emit a warning to `stderr` and are skipped without error.
     #[must_use]
     pub fn assemble(voice_bank_dir: &Path, spec: &AnnouncerSpec) -> Self {
+        Self::assemble_with_options(
+            voice_bank_dir,
+            spec,
+            MatchKoAnnouncer::Full,
+            TAIL_FADE_OUT_SAMPLES,
+        )
+    }
+
+    /// Assembles a frame-exact stereo announcer track with explicit post-KO cue fit mode and
+    /// tail fade-out length (`0` disables tail fade-out).
+    #[must_use]
+    pub fn assemble_with_options(
+        voice_bank_dir: &Path,
+        spec: &AnnouncerSpec,
+        ko_mode: MatchKoAnnouncer,
+        tail_fade_samples: usize,
+    ) -> Self {
         let total_sample_frames = usize::try_from(spec.total_frames)
             .unwrap_or(0)
             .saturating_mul(SAMPLES_PER_TICK);
@@ -113,6 +144,7 @@ impl AnnouncerTrack {
                 voice_bank_dir,
                 spec,
                 ko_tick,
+                ko_mode,
                 &mut samples,
                 total_sample_frames,
             );
@@ -120,8 +152,8 @@ impl AnnouncerTrack {
             truncated |= ko_truncated;
         }
 
-        if truncated && total_sample_frames > 0 {
-            apply_tail_fade_out(&mut samples, total_sample_frames, TAIL_FADE_OUT_SAMPLES);
+        if truncated && total_sample_frames > 0 && tail_fade_samples > 0 {
+            apply_tail_fade_out(&mut samples, total_sample_frames, tail_fade_samples);
         }
 
         Self {
@@ -358,7 +390,7 @@ fn mix_intro_sequence(
                 intro_clips.push(clip);
             }
         }
-        MatchIntroAnnouncer::FightOnly => {
+        MatchIntroAnnouncer::FightOnly | MatchIntroAnnouncer::FightImmediate => {
             if let Some(clip) = load_clip(voice_bank_dir, "fight", None) {
                 intro_clips.push(clip);
             }
@@ -367,7 +399,12 @@ fn mix_intro_sequence(
     }
 
     let mut truncated = false;
-    let mut cursor = INTRO_START_SAMPLES;
+    let mut cursor = match spec.intro_mode {
+        MatchIntroAnnouncer::FightImmediate => 0,
+        MatchIntroAnnouncer::Matchup
+        | MatchIntroAnnouncer::FightOnly
+        | MatchIntroAnnouncer::Disabled => INTRO_START_SAMPLES,
+    };
     for (idx, clip) in intro_clips.iter().enumerate() {
         if cursor >= total_sample_frames {
             truncated = true;
@@ -390,6 +427,7 @@ fn mix_ko_sequence(
     voice_bank_dir: &Path,
     spec: &AnnouncerSpec,
     ko_tick: u64,
+    ko_mode: MatchKoAnnouncer,
     samples: &mut [f32],
     total_sample_frames: usize,
 ) -> (usize, bool) {
@@ -430,6 +468,21 @@ fn mix_ko_sequence(
     let available = total_sample_frames.saturating_sub(ko_start);
     if available == 0 {
         return (ko_items.len(), false);
+    }
+
+    // In FitWindow mode (short post-KO tail such as 1.4s), drop trailing clips (`wins`, then
+    // `[winner]`) that cannot complete inside `available` so words are never sliced mid-syllable.
+    if ko_mode == MatchKoAnnouncer::FitWindow {
+        while ko_items.len() > 1 {
+            let sum: usize = ko_items.iter().map(|(clip, _)| clip.len() / 2).sum();
+            if sum <= available {
+                break;
+            }
+            ko_items.pop();
+        }
+        if let Some(last) = ko_items.last_mut() {
+            last.1 = 0;
+        }
     }
 
     let clip_frames_sum: usize = ko_items.iter().map(|(clip, _)| clip.len() / 2).sum();
@@ -892,6 +945,64 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fight_immediate_starts_at_sample_zero_and_fit_window_avoids_mid_word_cut()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_voice_bank_dir("retention_hook")?;
+        write_test_clip(&dir, "fight", 500, 0.6)?;
+        write_test_clip(&dir, "ko", 760, 0.7)?;
+        write_test_clip(&dir, "executioner_axe", 1_480, 0.7)?;
+        write_test_clip(&dir, "wins", 660, 0.7)?;
+
+        // Match ends at tick 180 (3.00s) with 1.40s (84 ticks) post-KO tail -> 264 frames total.
+        let total_frames = 264_u64;
+        let ko_tick = 180_u64;
+        let spec = AnnouncerSpec {
+            total_frames,
+            left_id: Some(String::from("demon_katana")),
+            left_fallback_id: None,
+            right_id: Some(String::from("executioner_axe")),
+            right_fallback_id: None,
+            winner_id: Some(String::from("executioner_axe")),
+            winner_fallback_id: None,
+            ko_tick: Some(ko_tick),
+            intro_mode: MatchIntroAnnouncer::FightImmediate,
+        };
+
+        let track = AnnouncerTrack::assemble_with_options(
+            &dir,
+            &spec,
+            MatchKoAnnouncer::FitWindow,
+            SHORT_TAIL_FADE_OUT_SAMPLES,
+        );
+        let expected_sample_frames = usize::try_from(total_frames)? * SAMPLES_PER_TICK;
+        assert_eq!(track.total_sample_frames(), expected_sample_frames);
+
+        // Opening audio punch (`fight.wav`) must be active immediately from sample 0 (t = 0.0s).
+        let punch_peak = window_peak(track.samples(), 0, 1_200);
+        assert!(
+            punch_peak > 0.4,
+            "FightImmediate must deliver immediate opening audio punch at t=0.0s, peak={punch_peak}"
+        );
+
+        // FitWindow in 1.40s tail cannot fit ko (0.76s) + executioner_axe (1.48s), so it plays
+        // only `ko.wav` cleanly without slicing the weapon name mid-word:
+        // active at ko_tick..ko_tick+0.76s, then silent before track end.
+        let ko_start = usize::try_from(ko_tick)? * SAMPLES_PER_TICK;
+        let ko_peak = window_peak(track.samples(), ko_start, ko_start + 12_000);
+        assert!(ko_peak > 0.4, "expected audible KO cue right at ko_tick");
+        let after_ko_peak = window_peak(track.samples(), ko_start + 38_400, expected_sample_frames);
+        assert_eq!(
+            after_ko_peak, 0.0,
+            "FitWindow should not start a 1.48s winner clip that would be sliced off mid-word"
+        );
+        // Only `fight` + `ko` should be loaded.
+        assert_eq!(track.clips_loaded(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
