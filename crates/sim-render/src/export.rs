@@ -842,7 +842,8 @@ fn prepare_timeline_and_audio(
     let is_case_a = options.voice_bank_dir.is_none() && options.bgm_path.is_none();
 
     let sfx_guard = if options.enable_audio {
-        let mut track = AudioTrack::for_match(output_frames, seed, &config.contestants);
+        let mut track = AudioTrack::for_match(output_frames, seed, &config.contestants)
+            .with_physics(config.physics);
         let half_w = config.arena.width_meters * 0.5;
         for (frame_idx, events) in &event_timeline {
             if *frame_idx < start_tick {

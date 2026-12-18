@@ -402,6 +402,7 @@ fn sample_bo3_bracket() -> TournamentBracket {
         tournament_seed: 202_601,
         ultimates: true,
         grand_final_format: GrandFinalFormat::Bo3,
+        physics: sim_core::PhysicsProfile::default(),
         entrants: [
             "demon_katana".to_owned(),
             "dragon_slayer".to_owned(),

@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use sim_core::{
-    GrandFinalFormat, MatchRecord, TournamentBracket, TournamentConfig, TournamentRound,
-    build_duel_match, run_tournament_with_max_ticks, starter_weapon_catalog,
+    GrandFinalFormat, MatchRecord, PhysicsProfile, TournamentBracket, TournamentConfig,
+    TournamentRound, build_duel_match, run_tournament_with_max_ticks, starter_weapon_catalog,
 };
 use sim_render::{
     AspectRatio, BracketSceneMode, BracketSceneSpec, ChampionSceneSpec, DEFAULT_POST_KO_TICKS,
@@ -84,6 +84,8 @@ pub struct TournamentCliArgs {
     pub resume: bool,
     /// Optional hard cap on simulation ticks per match (useful for fast smoke tests).
     pub max_ticks: Option<u64>,
+    /// Optional physics profile override (`bouncy` or `classic`; defaults to config `bouncy`).
+    pub physics: Option<PhysicsProfile>,
     /// Optional fixed frame count override for non-match scenes (useful for fast debug CI tests).
     pub scene_frames: Option<u64>,
 }
@@ -413,12 +415,15 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
             args.config.display()
         )
     })?;
-    let config: TournamentConfig = serde_json::from_str(&raw).with_context(|| {
+    let mut config: TournamentConfig = serde_json::from_str(&raw).with_context(|| {
         format!(
             "failed to parse TournamentConfig JSON in `{}`",
             args.config.display()
         )
     })?;
+    if let Some(physics) = args.physics {
+        config.physics = physics;
+    }
     config
         .validate()
         .with_context(|| format!("invalid tournament config `{}`", args.config.display()))?;
@@ -435,10 +440,11 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     let bracket = run_tournament_with_max_ticks(&config, args.max_ticks)
         .context("failed to run deterministic tournament bracket simulation")?;
     println!(
-        "TOURNAMENT title=`{}` format={} ultimates={} matches={} champion={} hunt_elapsed={:.2}s",
+        "TOURNAMENT title=`{}` format={} ultimates={} physics={} matches={} champion={} hunt_elapsed={:.2}s",
         bracket.title,
         bracket.grand_final_format,
         if bracket.ultimates { "on" } else { "off" },
+        bracket.physics,
         bracket.matches.len(),
         bracket.champion_id,
         hunt_started.elapsed().as_secs_f64()
@@ -623,6 +629,7 @@ fn render_single_segment(
                     )
                 })?;
             match_cfg.rules.ultimates_enabled = bracket.ultimates;
+            match_cfg.physics = bracket.physics;
             let prior_score = prior_gf_score_before(bracket, match_index);
             let banner = build_match_banner_text(bracket, record, prior_score);
 
@@ -922,6 +929,7 @@ mod tests {
             tournament_seed: 202_601,
             ultimates: true,
             grand_final_format: gf_format,
+            physics: sim_core::PhysicsProfile::default(),
             entrants: [
                 "demon_katana".to_owned(),
                 "dragon_slayer".to_owned(),

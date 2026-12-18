@@ -498,3 +498,103 @@ fn cli_sfx_preview_renders_deterministic_non_clipping_wav() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn cli_physics_flag_defaults_to_bouncy_and_supports_classic() {
+    let work_dir = unique_temp_dir("physics_flag").expect("create temp dir");
+    let default_json = work_dir.join("default.json");
+    let bouncy_json = work_dir.join("bouncy.json");
+    let classic_json = work_dir.join("classic.json");
+
+    let run_hunt = |extra: &[&str], out: &std::path::Path| {
+        let mut args = vec![
+            "hunt",
+            "--left",
+            "demon_katana",
+            "--right",
+            "dragon_slayer",
+            "--start-seed",
+            "48351",
+            "--seeds",
+            "1",
+            "--ultimates",
+            "on",
+            "--out",
+        ];
+        let out_str = out.to_str().expect("utf-8 temp path");
+        args.push(out_str);
+        args.extend_from_slice(extra);
+        let output = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+            .args(args)
+            .output()
+            .expect("run sim-cli hunt");
+        assert!(
+            output.status.success(),
+            "sim-cli hunt ({extra:?}) failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let out_default = run_hunt(&[], &default_json);
+    let out_bouncy = run_hunt(&["--physics", "bouncy"], &bouncy_json);
+    let out_classic = run_hunt(&["--physics", "classic"], &classic_json);
+
+    assert!(out_default.contains("physics=bouncy"), "{out_default}");
+    assert!(out_bouncy.contains("physics=bouncy"), "{out_bouncy}");
+    assert!(out_classic.contains("physics=classic"), "{out_classic}");
+
+    let load_hash = |p: &std::path::Path| -> String {
+        let raw = fs::read_to_string(p).expect("read hunt report");
+        let report: HuntReport = serde_json::from_str(&raw).expect("parse HuntReport");
+        report
+            .reports
+            .first()
+            .expect("at least one report")
+            .final_state_hash
+            .clone()
+    };
+    let h_default = load_hash(&default_json);
+    let h_bouncy = load_hash(&bouncy_json);
+    let h_classic = load_hash(&classic_json);
+
+    assert_eq!(h_default, h_bouncy);
+    assert_ne!(h_bouncy, h_classic);
+    assert_eq!(
+        h_classic,
+        "1650a2ed0bb72664d48727563e92ff841990c36c7b9bd4864a0815ed3fd5b8ae"
+    );
+
+    // Invalid physics value must exit non-zero cleanly.
+    let bad = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args([
+            "hunt",
+            "--left",
+            "demon_katana",
+            "--right",
+            "dragon_slayer",
+            "--seeds",
+            "1",
+            "--physics",
+            "ultra",
+        ])
+        .output()
+        .expect("run sim-cli hunt with invalid physics");
+    assert!(!bad.status.success(), "invalid --physics must fail");
+
+    // Verify `render` and `tournament` subcommands also expose `--physics`.
+    for sub in ["render", "tournament"] {
+        let help = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+            .args([sub, "--help"])
+            .output()
+            .expect("run help");
+        assert!(help.status.success());
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            text.contains("--physics"),
+            "`sim-cli {sub} --help` must advertise --physics:\n{text}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

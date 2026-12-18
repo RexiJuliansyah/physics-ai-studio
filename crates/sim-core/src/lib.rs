@@ -39,9 +39,9 @@ pub use schema::{
     ArenaConfig, ArenaTheme, ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
     DEFAULT_GAUGE_PER_IMPACT, DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS,
     DEMON_KATANA_SCRIPT, DRAGON_GREATSWORD_SCRIPT, MAX_ULTIMATE_DURATION_TICKS, MatchConfig,
-    MatchRules, PassiveSkillSpec, PortConnection, PortKind, PrefabKind, PrefabNode, SCHEMA_VERSION,
-    UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_config_schema, default_colosseum_match,
-    match_config_schema, weapon_config_schema,
+    MatchRules, PassiveSkillSpec, PhysicsProfile, PortConnection, PortKind, PrefabKind, PrefabNode,
+    SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_config_schema,
+    default_colosseum_match, match_config_schema, weapon_config_schema,
 };
 pub use script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_BONUS_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS,

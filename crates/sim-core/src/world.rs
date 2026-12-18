@@ -9,10 +9,10 @@ use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rapier2d::prelude::{
-    ActiveEvents, CCDSolver, ColliderBuilder, ColliderHandle, ColliderSet, DefaultBroadPhase,
-    Group, ImpulseJointSet, IntegrationParameters, InteractionGroups, InteractionTestMode,
-    IslandManager, MultibodyJointSet, NarrowPhase, PhysicsPipeline, RigidBodyBuilder,
-    RigidBodyHandle, RigidBodySet, SharedShape, SoftBodySet, Vector,
+    ActiveEvents, CCDSolver, CoefficientCombineRule, ColliderBuilder, ColliderHandle, ColliderSet,
+    DefaultBroadPhase, Group, ImpulseJointSet, IntegrationParameters, InteractionGroups,
+    InteractionTestMode, IslandManager, MultibodyJointSet, NarrowPhase, PhysicsPipeline,
+    RigidBodyBuilder, RigidBodyHandle, RigidBodySet, SharedShape, SoftBodySet, Vector,
 };
 
 use crate::combat::{
@@ -30,7 +30,7 @@ use crate::projectile::{
     ProjectileSpawnRequest, ProjectileState, point_to_segment_dist_sq, reflect_velocity,
     segment_to_segment_dist_sq,
 };
-use crate::schema::{MatchConfig, PrefabKind};
+use crate::schema::{MatchConfig, PhysicsProfile, PrefabKind};
 use crate::script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE,
     MIN_WEAPON_SCALE, SanitizedScriptActions, ScriptHook, ScriptRunOutcome, ScriptStateSnapshot,
@@ -58,11 +58,28 @@ pub const GROUP_WEAPON_BLADE: u32 = 0b1000;
 /// Minimum angular speed magnitude preserved when reverting negative `add_spin_speed` deltas.
 const MIN_WEAPON_SPIN_SPEED: f32 = 1.0;
 
+// `PhysicsProfile::Bouncy` tuning constants (gravity stays at `arena.gravity`, e.g. `[0.0, -4.5]`).
+const BOUNCY_WALL_RESTITUTION: f32 = 1.01;
+const BOUNCY_WALL_FRICTION: f32 = 0.02;
+const BOUNCY_COG_RESTITUTION: f32 = 1.02;
+const BOUNCY_COG_FRICTION: f32 = 0.02;
+const BOUNCY_BODY_RESTITUTION_FLOOR: f32 = 0.95;
+const BOUNCY_BODY_FRICTION: f32 = 0.02;
+const BOUNCY_LINEAR_DAMPING: f32 = 0.02;
+const BOUNCY_MIN_SPEED: f32 = 9.0;
+const BOUNCY_MAX_SPEED: f32 = 18.0;
+const BOUNCY_SPEED_FLOOR_BLEND: f32 = 0.15;
+const BOUNCY_BODY_BOUNCE_COOLDOWN_SUBSTEPS: u32 = 4;
+const BOUNCY_BODY_SEPARATION_DV: f32 = 2.8;
+const BOUNCY_BODY_SEPARATION_MAX_IMPULSE: f32 = 18.0;
+const BOUNCY_SHALLOW_STREAK_WINDOW_TICKS: u64 = 60;
+
 struct RunnerState {
     body_handle: RigidBodyHandle,
     body_collider: ColliderHandle,
     weapon_collider: ColliderHandle,
     body_radius: f32,
+    body_mass: f32,
     base_weapon_length: f32,
     weapon_thickness: f32,
     weapon_mass: f32,
@@ -109,6 +126,7 @@ struct ArenaRingWall {
 /// All entity registries use [`BTreeMap`] (zero `HashMap` iteration) and all randomness flows
 /// through a single [`ChaCha8Rng`] seeded from [`MatchConfig::seed`].
 pub struct SimulationWorld {
+    physics: PhysicsProfile,
     gravity: Vector,
     max_duration_secs: f32,
     initial_contestants: usize,
@@ -137,6 +155,8 @@ pub struct SimulationWorld {
     hit_cooldowns: BTreeMap<(String, String), u32>,
     wall_cooldowns: BTreeMap<String, u32>,
     hazard_cooldowns: BTreeMap<(String, String), u32>,
+    body_bounce_cooldowns: BTreeMap<(String, String), u32>,
+    shallow_bounce_state: BTreeMap<String, (u64, u32)>,
     projectiles: BTreeMap<u64, ProjectileState>,
     next_projectile_id: u64,
     projectiles_spawned_this_tick: BTreeMap<String, u32>,
@@ -180,6 +200,7 @@ impl SimulationWorld {
 
         spawn_arena_prefabs(
             compiled,
+            config.physics,
             &mut rigid_body_set,
             &mut collider_set,
             &mut collider_entities,
@@ -211,31 +232,10 @@ impl SimulationWorld {
             ..IntegrationParameters::default()
         };
 
-        let mut arena_ring = None;
-        let mut cog_obstacles = BTreeMap::new();
-        for (id, resolved) in &compiled.prefabs {
-            match resolved.prefab {
-                PrefabKind::ColosseumRing {
-                    outer_radius,
-                    wall_thickness,
-                    segments,
-                } => {
-                    let inner_apothem = (outer_radius - wall_thickness).max(1.0);
-                    arena_ring = Some(ArenaRingWall {
-                        center: resolved.position,
-                        inner_apothem,
-                        rotation_rad: resolved.rotation_rad,
-                        segments: segments.max(8),
-                    });
-                }
-                PrefabKind::RotatingIronCog { radius, .. } => {
-                    cog_obstacles.insert(id.clone(), radius);
-                }
-                PrefabKind::StoneSpawnPit { .. } => {}
-            }
-        }
+        let (arena_ring, cog_obstacles) = extract_arena_bounds(compiled);
 
         Ok(Self {
+            physics: config.physics,
             gravity: Vector::new(compiled.gravity[0], compiled.gravity[1]),
             max_duration_secs: config.max_duration_secs,
             initial_contestants: runners.len(),
@@ -264,6 +264,8 @@ impl SimulationWorld {
             hit_cooldowns: BTreeMap::new(),
             wall_cooldowns: BTreeMap::new(),
             hazard_cooldowns: BTreeMap::new(),
+            body_bounce_cooldowns: BTreeMap::new(),
+            shallow_bounce_state: BTreeMap::new(),
             projectiles: BTreeMap::new(),
             next_projectile_id: 1,
             projectiles_spawned_this_tick: BTreeMap::new(),
@@ -315,6 +317,7 @@ impl SimulationWorld {
             decrement_cooldowns(&mut self.hit_cooldowns);
             decrement_cooldowns(&mut self.wall_cooldowns);
             decrement_cooldowns(&mut self.hazard_cooldowns);
+            decrement_cooldowns(&mut self.body_bounce_cooldowns);
 
             self.sync_all_weapon_colliders();
 
@@ -343,6 +346,9 @@ impl SimulationWorld {
         self.step_projectiles();
         self.update_ultimates();
         self.run_on_tick_hooks();
+        if self.physics == PhysicsProfile::Bouncy {
+            self.enforce_bouncy_speed_cap();
+        }
         self.update_match_completion();
         self.snapshot()
     }
@@ -491,6 +497,13 @@ impl SimulationWorld {
                 (ColliderEntity::RunnerBody { runner_id }, ColliderEntity::Wall { .. })
                 | (ColliderEntity::Wall { .. }, ColliderEntity::RunnerBody { runner_id }) => {
                     self.resolve_wall_bounce(&runner_id);
+                }
+                (
+                    ColliderEntity::RunnerBody { runner_id: a },
+                    ColliderEntity::RunnerBody { runner_id: b },
+                ) if self.physics == PhysicsProfile::Bouncy && a != b => {
+                    let pair = canonical_pair(&a, &b);
+                    self.resolve_body_bounce(&pair.0, &pair.1);
                 }
                 (
                     ColliderEntity::RunnerBody { runner_id },
@@ -715,7 +728,16 @@ impl SimulationWorld {
 
         self.wall_cooldowns
             .insert(runner_id.to_owned(), WALL_BOUNCE_COOLDOWN_SUBSTEPS);
-        let speed = sanitize_finite(vel[0].hypot(vel[1]), 0.0, MAX_LINEAR_SPEED).unwrap_or(0.0);
+        let max_speed = if self.physics == PhysicsProfile::Bouncy {
+            BOUNCY_MAX_SPEED
+        } else {
+            MAX_LINEAR_SPEED
+        };
+        let speed = sanitize_finite(vel[0].hypot(vel[1]), 0.0, max_speed).unwrap_or(0.0);
+
+        if self.physics == PhysicsProfile::Bouncy {
+            self.apply_bouncy_shallow_wall_nudge(runner_id, pos, vel);
+        }
 
         self.tick_events.push(SimEvent::WallBounce {
             tick: self.tick,
@@ -725,6 +747,292 @@ impl SimulationWorld {
         });
 
         let _ = self.invoke_runner_hook(runner_id, ScriptHook::OnWallBounce, pos, None);
+    }
+
+    fn resolve_body_bounce(&mut self, first_id: &str, second_id: &str) {
+        if self.is_runner_eliminated(first_id) || self.is_runner_eliminated(second_id) {
+            return;
+        }
+        let pair_key = canonical_pair(first_id, second_id);
+        if self.body_bounce_cooldowns.contains_key(&pair_key) {
+            return;
+        }
+        let (Some(pos_a), Some(pos_b)) = (
+            self.runner_position(first_id),
+            self.runner_position(second_id),
+        ) else {
+            return;
+        };
+        self.body_bounce_cooldowns
+            .insert(pair_key, BOUNCY_BODY_BOUNCE_COOLDOWN_SUBSTEPS);
+
+        let normal = normalize_or_fallback(pos_b[0] - pos_a[0], pos_b[1] - pos_a[1]);
+        let mass_a = self.runners.get(first_id).map_or(2.5, |r| r.body_mass);
+        let mass_b = self.runners.get(second_id).map_or(2.5, |r| r.body_mass);
+        let imp_a = (mass_a * BOUNCY_BODY_SEPARATION_DV).min(BOUNCY_BODY_SEPARATION_MAX_IMPULSE);
+        let imp_b = (mass_b * BOUNCY_BODY_SEPARATION_DV).min(BOUNCY_BODY_SEPARATION_MAX_IMPULSE);
+        self.apply_runner_impulse(first_id, [-normal[0] * imp_a, -normal[1] * imp_a]);
+        self.apply_runner_impulse(second_id, [normal[0] * imp_b, normal[1] * imp_b]);
+    }
+
+    fn nearest_wall_inward_normal(&self, pos: [f32; 2]) -> [f32; 2] {
+        if let Some(ring) = self.arena_ring {
+            let step = TAU / f32::from(ring.segments);
+            let mut best_proj = f32::NEG_INFINITY;
+            let mut best_inward = [0.0_f32, 1.0_f32];
+            for idx in 0..ring.segments {
+                let theta = ring.rotation_rad + f32::from(idx) * step;
+                let (sin_t, cos_t) = theta.sin_cos();
+                let proj = (pos[0] - ring.center[0]) * cos_t + (pos[1] - ring.center[1]) * sin_t;
+                if proj > best_proj {
+                    best_proj = proj;
+                    best_inward = [-cos_t, -sin_t];
+                }
+            }
+            best_inward
+        } else {
+            let dx = self.arena_half_width - pos[0].abs();
+            let dy = self.arena_half_height - pos[1].abs();
+            if dx <= dy {
+                if pos[0] >= 0.0 {
+                    [-1.0, 0.0]
+                } else {
+                    [1.0, 0.0]
+                }
+            } else if pos[1] >= 0.0 {
+                [0.0, -1.0]
+            } else {
+                [0.0, 1.0]
+            }
+        }
+    }
+
+    fn apply_bouncy_shallow_wall_nudge(&mut self, runner_id: &str, pos: [f32; 2], vel: [f32; 2]) {
+        let speed = vel[0].hypot(vel[1]);
+        if !speed.is_finite() {
+            return;
+        }
+        let inward = self.nearest_wall_inward_normal(pos);
+        let target_speed = speed.clamp(BOUNCY_MIN_SPEED, BOUNCY_MAX_SPEED);
+
+        if speed <= 1e-4 {
+            if let Some(runner) = self.runners.get(runner_id)
+                && let Some(rb) = self.rigid_body_set.get_mut(runner.body_handle)
+            {
+                rb.set_linvel(
+                    Vector::new(inward[0] * target_speed, inward[1] * target_speed),
+                    true,
+                );
+            }
+            return;
+        }
+
+        let v_hat = [vel[0] / speed, vel[1] / speed];
+        let inward_dot = v_hat[0] * inward[0] + v_hat[1] * inward[1];
+        // Bottom decagon faces point inward upward; use a slightly higher angle threshold so
+        // downward gravity (`-4.5 m/s^2`) never pins runners gliding along the floor V.
+        let is_floor = inward[1] > 0.45;
+        let shallow_thresh = if is_floor { 0.45 } else { 0.34 };
+        let immediate_thresh = if is_floor { 0.32 } else { 0.22 };
+
+        if inward_dot >= shallow_thresh {
+            self.shallow_bounce_state.remove(runner_id);
+            return;
+        }
+
+        let streak = match self.shallow_bounce_state.get(runner_id).copied() {
+            Some((prev_tick, prev_streak))
+                if self.tick.saturating_sub(prev_tick) <= BOUNCY_SHALLOW_STREAK_WINDOW_TICKS =>
+            {
+                prev_streak.saturating_add(1).min(6)
+            }
+            _ => 1,
+        };
+        self.shallow_bounce_state
+            .insert(runner_id.to_owned(), (self.tick, streak));
+
+        if inward_dot >= immediate_thresh && streak < 2 {
+            return;
+        }
+
+        let center = self.arena_ring.map_or([0.0, 0.0], |r| r.center);
+        let to_target = self
+            .nearest_living_opponent_id(runner_id)
+            .and_then(|opp_id| self.runner_position(opp_id))
+            .map_or_else(
+                || normalize_or_fallback(center[0] - pos[0], center[1] - pos[1]),
+                |opp| normalize_or_fallback(opp[0] - pos[0], opp[1] - pos[1]),
+            );
+        let mut guide = normalize_or_fallback(
+            inward[0].mul_add(0.65, to_target[0] * 0.35),
+            inward[1].mul_add(0.65, to_target[1] * 0.35),
+        );
+        let guide_in = guide[0] * inward[0] + guide[1] * inward[1];
+        if guide_in < 0.45 {
+            let add = 0.45 - guide_in;
+            guide = normalize_or_fallback(guide[0] + inward[0] * add, guide[1] + inward[1] * add);
+        }
+
+        let base_v = if inward_dot < 0.0 {
+            reflect_velocity(v_hat, inward)
+        } else {
+            v_hat
+        };
+        let extra_steps = f32::from(u8::try_from(streak.saturating_sub(1)).unwrap_or(5));
+        let blend = extra_steps.mul_add(0.12, 0.28).clamp(0.28, 0.70);
+        let mut dir = normalize_or_fallback(
+            base_v[0].mul_add(1.0 - blend, guide[0] * blend),
+            base_v[1].mul_add(1.0 - blend, guide[1] * blend),
+        );
+        let min_inward = if is_floor { 0.50 } else { 0.40 };
+        let dir_in = dir[0] * inward[0] + dir[1] * inward[1];
+        if dir_in < min_inward {
+            let add = min_inward - dir_in;
+            dir = normalize_or_fallback(dir[0] + inward[0] * add, dir[1] + inward[1] * add);
+        }
+
+        if let Some(runner) = self.runners.get(runner_id)
+            && let Some(rb) = self.rigid_body_set.get_mut(runner.body_handle)
+        {
+            rb.set_linvel(
+                Vector::new(dir[0] * target_speed, dir[1] * target_speed),
+                true,
+            );
+        }
+    }
+
+    fn clamp_bouncy_runners_and_advance_weapons(&mut self) {
+        let runner_ids: Vec<String> = self.runners.keys().cloned().collect();
+        let cog_positions: Vec<([f32; 2], f32)> = self
+            .cog_obstacles
+            .iter()
+            .map(|(id, &r)| (self.prefab_position(id).unwrap_or([0.0, 0.0]), r * 0.72))
+            .collect();
+
+        for runner_id in runner_ids {
+            let Some((handle, radius, eliminated)) = self
+                .runners
+                .get(&runner_id)
+                .map(|r| (r.body_handle, r.body_radius, r.eliminated))
+            else {
+                continue;
+            };
+            if eliminated {
+                continue;
+            }
+
+            let fallback_dir = self.compute_move_impulse_direction(&runner_id);
+            if let Some(rb) = self.rigid_body_set.get_mut(handle) {
+                let mut pos = [rb.translation().x, rb.translation().y];
+                let mut vel = [rb.linvel().x, rb.linvel().y];
+
+                if !pos[0].is_finite() || !pos[1].is_finite() {
+                    pos = self.arena_ring.map_or([0.0, 0.0], |r| r.center);
+                }
+
+                // Active speed floor & safe visual/anti-tunneling cap (`9.0..=18.0 m/s`).
+                let speed = vel[0].hypot(vel[1]);
+                if !speed.is_finite() || speed < 0.25 {
+                    let next_speed = BOUNCY_MIN_SPEED * BOUNCY_SPEED_FLOOR_BLEND;
+                    vel = [fallback_dir[0] * next_speed, fallback_dir[1] * next_speed];
+                } else if speed < BOUNCY_MIN_SPEED {
+                    let next_speed =
+                        (BOUNCY_MIN_SPEED - speed).mul_add(BOUNCY_SPEED_FLOOR_BLEND, speed);
+                    let scale = next_speed / speed;
+                    vel = [vel[0] * scale, vel[1] * scale];
+                } else if speed > BOUNCY_MAX_SPEED {
+                    let scale = BOUNCY_MAX_SPEED / speed;
+                    vel = [vel[0] * scale, vel[1] * scale];
+                }
+
+                // Anti-tunneling guardrail against `ColosseumRing` polygon half-planes.
+                if let Some(ring) = self.arena_ring {
+                    let step = TAU / f32::from(ring.segments);
+                    let max_proj = (ring.inner_apothem - radius).max(0.5);
+                    for idx in 0..ring.segments {
+                        let theta = ring.rotation_rad + f32::from(idx) * step;
+                        let (sin_t, cos_t) = theta.sin_cos();
+                        let proj =
+                            (pos[0] - ring.center[0]) * cos_t + (pos[1] - ring.center[1]) * sin_t;
+                        if proj > max_proj + 0.005 {
+                            let excess = proj - max_proj;
+                            pos[0] -= cos_t * excess;
+                            pos[1] -= sin_t * excess;
+                            let out_dot = vel[0] * cos_t + vel[1] * sin_t;
+                            if out_dot > 0.0 {
+                                let factor = (1.0 + BOUNCY_WALL_RESTITUTION) * out_dot;
+                                vel[0] -= factor * cos_t;
+                                vel[1] -= factor * sin_t;
+                                // Prevent slow floor scraping under gravity.
+                                if -sin_t > 0.45 && vel[1] < 2.5 {
+                                    vel[1] = 2.5;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Anti-tunneling guardrail against solid rotating cog hub core.
+                for &(cog_pos, hub_r) in &cog_positions {
+                    let min_dist = hub_r + radius;
+                    let dx = pos[0] - cog_pos[0];
+                    let dy = pos[1] - cog_pos[1];
+                    let dist = dx.hypot(dy);
+                    if dist.is_finite() && dist < min_dist - 0.02 {
+                        let outward = normalize_or_fallback(dx, dy);
+                        pos[0] = cog_pos[0] + outward[0] * min_dist;
+                        pos[1] = cog_pos[1] + outward[1] * min_dist;
+                        let in_dot = vel[0] * outward[0] + vel[1] * outward[1];
+                        if in_dot < 0.0 {
+                            let factor = (1.0 + BOUNCY_COG_RESTITUTION) * in_dot;
+                            vel[0] -= factor * outward[0];
+                            vel[1] -= factor * outward[1];
+                        }
+                    }
+                }
+
+                let clamped_speed = vel[0].hypot(vel[1]);
+                if clamped_speed.is_finite() && clamped_speed > BOUNCY_MAX_SPEED {
+                    let scale = BOUNCY_MAX_SPEED / clamped_speed;
+                    vel = [vel[0] * scale, vel[1] * scale];
+                } else if !clamped_speed.is_finite() {
+                    vel = [0.0, 0.0];
+                }
+
+                rb.set_translation(Vector::new(pos[0], pos[1]), true);
+                rb.set_linvel(Vector::new(vel[0], vel[1]), true);
+                let angvel = sanitize_finite(rb.angvel(), -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+                    .unwrap_or(0.0);
+                rb.set_angvel(angvel, true);
+            }
+
+            if let Some(runner) = self.runners.get_mut(&runner_id) {
+                let next_angle = (runner.weapon_angle
+                    + runner.weapon_angular_velocity * SUBSTEP_DT)
+                    .rem_euclid(TAU);
+                if next_angle.is_finite() {
+                    runner.weapon_angle = next_angle;
+                }
+            }
+        }
+    }
+
+    fn enforce_bouncy_speed_cap(&mut self) {
+        for runner in self.runners.values() {
+            if runner.eliminated {
+                continue;
+            }
+            if let Some(rb) = self.rigid_body_set.get_mut(runner.body_handle) {
+                let vel = rb.linvel();
+                let speed = vel.x.hypot(vel.y);
+                if !speed.is_finite() {
+                    rb.set_linvel(Vector::new(0.0, 0.0), true);
+                } else if speed > BOUNCY_MAX_SPEED {
+                    let scale = BOUNCY_MAX_SPEED / speed;
+                    rb.set_linvel(Vector::new(vel.x * scale, vel.y * scale), true);
+                }
+            }
+        }
     }
 
     fn resolve_hazard_hit(&mut self, runner_id: &str, prefab_id: &str, contact_damage: f32) {
@@ -762,6 +1070,20 @@ impl SimulationWorld {
         }
 
         self.stats.total_hazard_hits = self.stats.total_hazard_hits.saturating_add(1);
+        if self.physics == PhysicsProfile::Bouncy && !self.wall_cooldowns.contains_key(runner_id) {
+            self.wall_cooldowns
+                .insert(runner_id.to_owned(), WALL_BOUNCE_COOLDOWN_SUBSTEPS);
+            let bounce_speed = self
+                .runner_velocity(runner_id)
+                .and_then(|v| sanitize_finite(v[0].hypot(v[1]), 0.0, BOUNCY_MAX_SPEED))
+                .unwrap_or(BOUNCY_MIN_SPEED);
+            self.tick_events.push(SimEvent::WallBounce {
+                tick: self.tick,
+                runner_id: runner_id.to_owned(),
+                position: runner_pos,
+                speed: bounce_speed,
+            });
+        }
         self.tick_events.push(SimEvent::HazardHit {
             tick: self.tick,
             runner_id: runner_id.to_owned(),
@@ -1720,6 +2042,10 @@ impl SimulationWorld {
     }
 
     fn clamp_runner_velocities_and_advance_weapons(&mut self) {
+        if self.physics == PhysicsProfile::Bouncy {
+            self.clamp_bouncy_runners_and_advance_weapons();
+            return;
+        }
         for runner in self.runners.values_mut() {
             if runner.eliminated {
                 continue;
@@ -1793,6 +2119,54 @@ impl SimulationWorld {
     }
 }
 
+fn extract_arena_bounds(
+    compiled: &CompiledArena,
+) -> (Option<ArenaRingWall>, BTreeMap<String, f32>) {
+    let mut arena_ring = None;
+    let mut cog_obstacles = BTreeMap::new();
+    for (id, resolved) in &compiled.prefabs {
+        match resolved.prefab {
+            PrefabKind::ColosseumRing {
+                outer_radius,
+                wall_thickness,
+                segments,
+            } => {
+                arena_ring = Some(ArenaRingWall {
+                    center: resolved.position,
+                    inner_apothem: (outer_radius - wall_thickness).max(1.0),
+                    rotation_rad: resolved.rotation_rad,
+                    segments: segments.max(8),
+                });
+            }
+            PrefabKind::RotatingIronCog { radius, .. } => {
+                cog_obstacles.insert(id.clone(), radius);
+            }
+            PrefabKind::StoneSpawnPit { .. } => {}
+        }
+    }
+    (arena_ring, cog_obstacles)
+}
+
+fn apply_collider_material(
+    builder: ColliderBuilder,
+    physics: PhysicsProfile,
+    classic_restitution: f32,
+    classic_friction: f32,
+    bouncy_restitution: f32,
+    bouncy_friction: f32,
+) -> ColliderBuilder {
+    match physics {
+        PhysicsProfile::Bouncy => builder
+            .restitution(bouncy_restitution)
+            .friction(bouncy_friction)
+            .restitution_combine_rule(CoefficientCombineRule::Max)
+            .friction_combine_rule(CoefficientCombineRule::Min),
+        PhysicsProfile::Classic => builder
+            .restitution(classic_restitution)
+            .friction(classic_friction),
+    }
+}
+
 fn decrement_cooldowns<K: Ord>(map: &mut BTreeMap<K, u32>) {
     map.retain(|_, remaining| {
         if *remaining > 1 {
@@ -1810,8 +2184,10 @@ fn alloc_tag(next_tag: &mut u128) -> u128 {
     tag
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_arena_prefabs(
     compiled: &CompiledArena,
+    physics: PhysicsProfile,
     rigid_body_set: &mut RigidBodySet,
     collider_set: &mut ColliderSet,
     collider_entities: &mut BTreeMap<u128, ColliderEntity>,
@@ -1843,6 +2219,7 @@ fn spawn_arena_prefabs(
                     outer_radius,
                     wall_thickness,
                     segments,
+                    physics,
                     wall_groups,
                     collider_set,
                     collider_entities,
@@ -1866,6 +2243,7 @@ fn spawn_arena_prefabs(
                     teeth,
                     angular_speed,
                     contact_damage,
+                    physics,
                     hazard_groups,
                     rigid_body_set,
                     collider_set,
@@ -1890,6 +2268,7 @@ fn spawn_colosseum_ring(
     outer_radius: f32,
     wall_thickness: f32,
     segments: u16,
+    physics: PhysicsProfile,
     groups: InteractionGroups,
     collider_set: &mut ColliderSet,
     collider_entities: &mut BTreeMap<u128, ColliderEntity>,
@@ -1909,14 +2288,19 @@ fn spawn_colosseum_ring(
         let cy = resolved.position[1] + mid_radius * sin_t;
 
         let tag = alloc_tag(next_tag);
-        let collider = ColliderBuilder::cuboid(half_thick, half_chord)
-            .translation(Vector::new(cx, cy))
-            .rotation(theta)
-            .restitution(0.85)
-            .friction(0.15)
-            .collision_groups(groups)
-            .user_data(tag)
-            .build();
+        let collider = apply_collider_material(
+            ColliderBuilder::cuboid(half_thick, half_chord)
+                .translation(Vector::new(cx, cy))
+                .rotation(theta)
+                .collision_groups(groups)
+                .user_data(tag),
+            physics,
+            0.85,
+            0.15,
+            BOUNCY_WALL_RESTITUTION,
+            BOUNCY_WALL_FRICTION,
+        )
+        .build();
         collider_set.insert(collider);
         collider_entities.insert(
             tag,
@@ -1935,6 +2319,7 @@ fn spawn_rotating_cog(
     teeth: u8,
     angular_speed: f32,
     contact_damage: f32,
+    physics: PhysicsProfile,
     groups: InteractionGroups,
     rigid_body_set: &mut RigidBodySet,
     collider_set: &mut ColliderSet,
@@ -1950,12 +2335,17 @@ fn spawn_rotating_cog(
 
     let hub_radius = radius * 0.72;
     let hub_tag = alloc_tag(next_tag);
-    let hub = ColliderBuilder::ball(hub_radius)
-        .restitution(0.95)
-        .friction(0.1)
-        .collision_groups(groups)
-        .user_data(hub_tag)
-        .build();
+    let hub = apply_collider_material(
+        ColliderBuilder::ball(hub_radius)
+            .collision_groups(groups)
+            .user_data(hub_tag),
+        physics,
+        0.95,
+        0.1,
+        BOUNCY_COG_RESTITUTION,
+        BOUNCY_COG_FRICTION,
+    )
+    .build();
     collider_set.insert_with_parent(hub, handle, rigid_body_set);
     collider_entities.insert(
         hub_tag,
@@ -1974,14 +2364,19 @@ fn spawn_rotating_cog(
         let theta = f32::from(idx) * step;
         let (sin_t, cos_t) = theta.sin_cos();
         let tooth_tag = alloc_tag(next_tag);
-        let tooth = ColliderBuilder::cuboid(tooth_half_len, tooth_half_width)
-            .translation(Vector::new(tooth_center_r * cos_t, tooth_center_r * sin_t))
-            .rotation(theta)
-            .restitution(0.95)
-            .friction(0.1)
-            .collision_groups(groups)
-            .user_data(tooth_tag)
-            .build();
+        let tooth = apply_collider_material(
+            ColliderBuilder::cuboid(tooth_half_len, tooth_half_width)
+                .translation(Vector::new(tooth_center_r * cos_t, tooth_center_r * sin_t))
+                .rotation(theta)
+                .collision_groups(groups)
+                .user_data(tooth_tag),
+            physics,
+            0.95,
+            0.1,
+            BOUNCY_COG_RESTITUTION,
+            BOUNCY_COG_FRICTION,
+        )
+        .build();
         collider_set.insert_with_parent(tooth, handle, rigid_body_set);
         collider_entities.insert(
             tooth_tag,
@@ -2036,6 +2431,7 @@ fn spawn_contestants(
             id,
             contestant,
             contestant.effective_ultimate_enabled(&config.rules),
+            config.physics,
             spawn_node,
             body_groups,
             weapon_groups,
@@ -2057,6 +2453,7 @@ fn spawn_single_contestant(
     id: &str,
     contestant: &crate::schema::ContestantConfig,
     ultimate_enabled: bool,
+    physics: PhysicsProfile,
     spawn_node: &ResolvedPrefab,
     body_groups: InteractionGroups,
     weapon_groups: InteractionGroups,
@@ -2077,24 +2474,34 @@ fn spawn_single_contestant(
     let (sin_a, cos_a) = launch_angle.sin_cos();
     let init_vel = Vector::new(launch_speed * cos_a, launch_speed * sin_a);
 
+    let linear_damping = match physics {
+        PhysicsProfile::Bouncy => BOUNCY_LINEAR_DAMPING,
+        PhysicsProfile::Classic => 0.05,
+    };
     let rb = RigidBodyBuilder::dynamic()
         .translation(Vector::new(spawn_node.position[0], spawn_node.position[1]))
         .linvel(init_vel)
         .ccd_enabled(true)
-        .linear_damping(0.05)
+        .linear_damping(linear_damping)
         .angular_damping(0.05)
         .build();
     let body_handle = rigid_body_set.insert(rb);
 
+    let w = &contestant.weapon;
     let body_tag = alloc_tag(next_tag);
-    let body_collider = ColliderBuilder::ball(contestant.weapon.body_radius)
-        .mass(contestant.weapon.body_mass)
-        .restitution(contestant.weapon.restitution)
-        .friction(0.1)
-        .collision_groups(body_groups)
-        .active_events(ActiveEvents::COLLISION_EVENTS)
-        .user_data(body_tag)
-        .build();
+    let body_collider = apply_collider_material(
+        ColliderBuilder::ball(w.body_radius)
+            .mass(w.body_mass)
+            .collision_groups(body_groups)
+            .active_events(ActiveEvents::COLLISION_EVENTS)
+            .user_data(body_tag),
+        physics,
+        w.restitution,
+        0.1,
+        w.restitution.max(BOUNCY_BODY_RESTITUTION_FLOOR),
+        BOUNCY_BODY_FRICTION,
+    )
+    .build();
     let body_collider_handle =
         collider_set.insert_with_parent(body_collider, body_handle, rigid_body_set);
     collider_entities.insert(
@@ -2135,6 +2542,7 @@ fn spawn_single_contestant(
         body_collider: body_collider_handle,
         weapon_collider: weapon_collider_handle,
         body_radius: contestant.weapon.body_radius,
+        body_mass: contestant.weapon.body_mass,
         base_weapon_length: contestant.weapon.weapon_length,
         weapon_thickness: contestant.weapon.weapon_thickness,
         weapon_mass: contestant.weapon.weapon_mass,

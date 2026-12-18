@@ -4,8 +4,8 @@ use crate::error::SimError;
 use crate::schema::{
     ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN, DEFAULT_GAUGE_PER_IMPACT,
     DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS, DEMON_KATANA_SCRIPT,
-    DRAGON_GREATSWORD_SCRIPT, MatchConfig, MatchRules, PassiveSkillSpec, SCHEMA_VERSION,
-    UltimateSkillSpec, WeaponArchetype, WeaponConfig, default_colosseum_arena_open,
+    DRAGON_GREATSWORD_SCRIPT, MatchConfig, MatchRules, PassiveSkillSpec, PhysicsProfile,
+    SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, default_colosseum_arena_open,
     default_colosseum_arena_with_cog,
 };
 
@@ -540,5 +540,6 @@ pub fn build_duel_match(
             },
         ],
         rules: MatchRules::default(),
+        physics: PhysicsProfile::default(),
     })
 }

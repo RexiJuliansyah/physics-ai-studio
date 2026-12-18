@@ -10,8 +10,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sim_core::{
     DEFAULT_HUNT_MAX_DURATION_SECS, DEFAULT_HUNT_MIN_DURATION_SECS, FIXED_DT, HuntConfig,
-    HuntReport, MatchConfig, WeaponArchetype, arena_config_schema, build_duel_match, hunt_seeds,
-    match_config_schema, starter_weapon_catalog, validate_match_config, weapon_config_schema,
+    HuntReport, MatchConfig, PhysicsProfile, WeaponArchetype, arena_config_schema,
+    build_duel_match, hunt_seeds, match_config_schema, starter_weapon_catalog,
+    validate_match_config, weapon_config_schema,
 };
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
@@ -49,6 +50,24 @@ enum ToggleArg {
 impl ToggleArg {
     const fn as_bool(self) -> bool {
         matches!(self, Self::On)
+    }
+}
+
+/// Physics profile CLI value (`bouncy` or `classic`) overriding the config default (`bouncy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PhysicsArg {
+    /// High-restitution elastic physics profile (default).
+    Bouncy,
+    /// Legacy Season 1 physics profile (preserves original golden hashes bit-for-bit).
+    Classic,
+}
+
+impl PhysicsArg {
+    const fn into_physics_profile(self) -> PhysicsProfile {
+        match self {
+            Self::Bouncy => PhysicsProfile::Bouncy,
+            Self::Classic => PhysicsProfile::Classic,
+        }
     }
 }
 
@@ -103,6 +122,9 @@ struct HuntCliArgs {
     /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
     #[arg(long = "ultimates", value_enum)]
     ultimates: Option<ToggleArg>,
+    /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
+    #[arg(long = "physics", value_enum)]
+    physics: Option<PhysicsArg>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -176,6 +198,9 @@ enum Commands {
         /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
         #[arg(long = "ultimates", value_enum)]
         ultimates: Option<ToggleArg>,
+        /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
+        #[arg(long = "physics", value_enum)]
+        physics: Option<PhysicsArg>,
         /// Visual presentation theme (`colosseum` or `dark`; defaults to `colosseum` for 9:16 and `dark` for 16:9).
         #[arg(long = "theme", value_enum)]
         theme: Option<ThemeArg>,
@@ -230,6 +255,9 @@ enum Commands {
         /// Optional hard cap on simulation ticks per match (useful for fast smoke tests).
         #[arg(long = "max-ticks")]
         max_ticks: Option<u64>,
+        /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
+        #[arg(long = "physics", value_enum)]
+        physics: Option<PhysicsArg>,
         /// Optional fixed frame count override for non-match scenes (fast debug test harness).
         #[arg(long = "scene-frames", hide = true)]
         scene_frames: Option<u64>,
@@ -271,6 +299,7 @@ fn main() -> Result<()> {
             announcer_db,
             no_loudnorm,
             ultimates,
+            physics,
             theme,
             pre_contact_lead,
             hook_callout,
@@ -293,6 +322,7 @@ fn main() -> Result<()> {
             announcer_db,
             loudnorm: !no_loudnorm,
             ultimates,
+            physics,
             theme,
             pre_contact_lead,
             hook_callout,
@@ -310,6 +340,7 @@ fn main() -> Result<()> {
             no_loudnorm,
             resume,
             max_ticks,
+            physics,
             scene_frames,
         } => tournament::run_tournament_cli(&tournament::TournamentCliArgs {
             config,
@@ -322,6 +353,7 @@ fn main() -> Result<()> {
             loudnorm: !no_loudnorm,
             resume,
             max_ticks,
+            physics: physics.map(PhysicsArg::into_physics_profile),
             scene_frames,
         }),
     }
@@ -474,6 +506,9 @@ fn run_hunt(args: &HuntCliArgs) -> Result<()> {
     if let Some(toggle) = args.ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
     }
+    if let Some(physics) = args.physics {
+        config.physics = physics.into_physics_profile();
+    }
     let resolved_start = args.start_seed.unwrap_or(config.seed);
     let resolved_max_ticks = args
         .max_ticks
@@ -495,7 +530,7 @@ fn run_hunt(args: &HuntCliArgs) -> Result<()> {
 
     let end_seed = resolved_start.saturating_add(u64::from(args.seed_count.saturating_sub(1)));
     println!(
-        "HUNT arena=`{}` seeds={} range={}..={} max_ticks={} target={:.1}..={:.1}s ultimates={} elapsed={:.2}s",
+        "HUNT arena=`{}` seeds={} range={}..={} max_ticks={} target={:.1}..={:.1}s ultimates={} physics={} elapsed={:.2}s",
         report.arena_id,
         report.seed_count,
         report.start_seed,
@@ -508,6 +543,7 @@ fn run_hunt(args: &HuntCliArgs) -> Result<()> {
         } else {
             "off"
         },
+        config.physics,
         elapsed.as_secs_f64()
     );
     print_hunt_table(&report, args.top_k);
@@ -593,6 +629,7 @@ struct RenderArgs {
     announcer_db: f32,
     loudnorm: bool,
     ultimates: Option<ToggleArg>,
+    physics: Option<PhysicsArg>,
     theme: Option<ThemeArg>,
     pre_contact_lead: Option<f32>,
     hook_callout: Option<String>,
@@ -614,6 +651,9 @@ fn run_render(args: &RenderArgs) -> Result<()> {
     )?;
     if let Some(toggle) = args.ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
+    }
+    if let Some(physics) = args.physics {
+        config.physics = physics.into_physics_profile();
     }
 
     let options = ExportOptions {
@@ -643,7 +683,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
 
     let winner = summary.winner_id.as_deref().unwrap_or("-");
     println!(
-        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} start_tick={} duration={:.2}s winner={} audio={} ultimates={} hash={} elapsed={:.2}s",
+        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} start_tick={} duration={:.2}s winner={} audio={} ultimates={} physics={} hash={} elapsed={:.2}s",
         summary.out_path.display(),
         summary.seed,
         summary.width,
@@ -658,6 +698,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
         } else {
             "off"
         },
+        config.physics,
         summary.final_state_hash,
         elapsed.as_secs_f64()
     );

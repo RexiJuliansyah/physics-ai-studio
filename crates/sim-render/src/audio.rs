@@ -14,13 +14,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use sim_core::{
-    ContestantConfig, ProjectileKind, SimEvent, WeaponArchetype, starter_weapon_catalog,
+    ContestantConfig, PhysicsProfile, ProjectileKind, SimEvent, WeaponArchetype,
+    starter_weapon_catalog,
 };
 
 use crate::error::RenderError;
 use crate::procedural_sfx::{
-    Ducker, EVENT_COOLDOWN_SAMPLES, EventCooldown, MAGIC_CAST_COOLDOWN_SAMPLES, MasterBus,
-    ParryCombo, SfxKind, SfxParams, db_to_gain, event_seed, impact_sfx_for, synthesize,
+    Ducker, EventCooldown, MasterBus, ParryCombo, SfxKind, SfxParams, db_to_gain, event_seed,
+    impact_sfx_for, synthesize,
 };
 
 /// Output audio sample rate in Hz (`48_000 / 60 = 800` exact samples per video frame).
@@ -65,6 +66,7 @@ pub struct AudioTrack {
     /// Ultimate bus (never ducked).
     ult_bus: Vec<f32>,
     weapons: BTreeMap<String, WeaponArchetype>,
+    physics: PhysicsProfile,
     combo: ParryCombo,
     cooldown: EventCooldown,
     ducker: Ducker,
@@ -97,6 +99,7 @@ impl AudioTrack {
             sfx_bus: vec![0.0; len],
             ult_bus: vec![0.0; len],
             weapons,
+            physics: PhysicsProfile::default(),
             combo: ParryCombo::default(),
             cooldown: EventCooldown::default(),
             ducker: Ducker::default(),
@@ -118,6 +121,14 @@ impl AudioTrack {
                 .insert(contestant.id.clone(), contestant.weapon.archetype);
         }
         track
+    }
+
+    /// Configures the [`PhysicsProfile`] used to select wall-bounce SFX (`WallClack` for
+    /// [`PhysicsProfile::Bouncy`], legacy `WallTap` for [`PhysicsProfile::Classic`]).
+    #[must_use]
+    pub const fn with_physics(mut self, physics: PhysicsProfile) -> Self {
+        self.physics = physics;
+        self
     }
 
     /// Returns the total number of stereo sample frames (`video_frames * 800`).
@@ -263,9 +274,27 @@ impl AudioTrack {
                 ..
             } => {
                 let bounce_speed = sanitize(*speed);
-                if bounce_speed >= 1.5 && self.allow_event(SfxKind::WallTap, runner_id, start) {
-                    let gain = ((bounce_speed / 18.0) * 0.2).clamp(0.06, 0.2);
-                    out.push(sfx(SfxKind::WallTap, gain, pan_of(*position, 0.75)));
+                if bounce_speed < 1.5 {
+                    return;
+                }
+                match self.physics {
+                    PhysicsProfile::Bouncy => {
+                        if self.allow_event(SfxKind::WallClack, runner_id, start) {
+                            let intensity = ((bounce_speed - 2.0) / 16.0).clamp(0.0, 1.0);
+                            let pitch = intensity.mul_add(0.43, 0.85);
+                            let gain = intensity.mul_add(0.16, 0.08);
+                            out.push(Voice {
+                                params: SfxParams { pitch, intensity },
+                                ..sfx(SfxKind::WallClack, gain, pan_of(*position, 0.75))
+                            });
+                        }
+                    }
+                    PhysicsProfile::Classic => {
+                        if self.allow_event(SfxKind::WallTap, runner_id, start) {
+                            let gain = ((bounce_speed / 18.0) * 0.2).clamp(0.06, 0.2);
+                            out.push(sfx(SfxKind::WallTap, gain, pan_of(*position, 0.75)));
+                        }
+                    }
                 }
             }
             SimEvent::HazardHit {
@@ -339,14 +368,10 @@ impl AudioTrack {
         }
     }
 
-    /// Applies the per-event cooldown (`100 ms` for `MagicCast`, `30 ms` for all other events).
+    /// Applies the per-event cooldown (`100 ms` for `MagicCast`, `90 ms` for `WallClack`, `30 ms` for all others).
     fn allow_event(&mut self, kind: SfxKind, source: &str, start: usize) -> bool {
-        let cooldown = match kind {
-            SfxKind::MagicCast => MAGIC_CAST_COOLDOWN_SAMPLES,
-            _ => EVENT_COOLDOWN_SAMPLES,
-        };
         self.cooldown
-            .allow_with_cooldown(kind, source, start, cooldown)
+            .allow_with_cooldown(kind, source, start, kind.cooldown_samples())
     }
 
     fn archetype(&self, contestant_id: &str) -> Option<WeaponArchetype> {

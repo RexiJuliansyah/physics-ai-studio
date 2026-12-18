@@ -51,6 +51,9 @@ pub const EVENT_COOLDOWN_SAMPLES: usize = (SFX_SAMPLE_RATE as usize * 30) / 1000
 /// Longer re-trigger cooldown for [`SfxKind::MagicCast`] (`100 ms`) so rapid orb volleys
 /// stay subtle and never stack over weapon duels.
 pub const MAGIC_CAST_COOLDOWN_SAMPLES: usize = (SFX_SAMPLE_RATE as usize * 100) / 1000;
+/// Per-fighter re-trigger cooldown for [`SfxKind::WallClack`] (`90 ms`) so dense bouncy
+/// rebounds stay crisp and tactile without spamming or phase-stacking.
+pub const WALL_CLACK_COOLDOWN_SAMPLES: usize = (SFX_SAMPLE_RATE as usize * 90) / 1000;
 /// Output gain trim for [`SfxKind::MagicCast`] in decibels (`-5.5 dB`, ~`0.53x` amplitude).
 pub const MAGIC_CAST_GAIN_DB: f32 = -5.5;
 
@@ -89,15 +92,17 @@ pub enum SfxKind {
     UltimateTrigger,
     /// Deep KO impact with a long metallic crash tail.
     KoFinish,
-    /// Short dry stone knock for arena wall bounces.
+    /// Short dry stone knock for arena wall bounces (`PhysicsProfile::Classic`).
     WallTap,
+    /// Crisp short elastic clack/pop (`36 ms`) for `PhysicsProfile::Bouncy` wall/obstacle bounces.
+    WallClack,
     /// Iron cog scrape for arena hazard contacts.
     HazardGrind,
 }
 
 impl SfxKind {
     /// Every recipe, in preview order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Parry,
         Self::SlashLight,
         Self::HitHeavy,
@@ -108,6 +113,7 @@ impl SfxKind {
         Self::UltimateTrigger,
         Self::KoFinish,
         Self::WallTap,
+        Self::WallClack,
         Self::HazardGrind,
     ];
 
@@ -119,6 +125,7 @@ impl SfxKind {
             Self::SlashLight => 90,
             Self::HitHeavy => 160,
             Self::PierceThrust | Self::WallTap => 80,
+            Self::WallClack => 36,
             Self::BowRelease => 110,
             Self::MagicCast => 75,
             Self::HazardGrind => 150,
@@ -134,11 +141,13 @@ impl SfxKind {
         (SFX_SAMPLE_RATE as usize * self.duration_ms() as usize) / 1000
     }
 
-    /// Re-trigger cooldown in samples (`100 ms` for [`Self::MagicCast`], `30 ms` for all others).
+    /// Re-trigger cooldown in samples (`100 ms` for [`Self::MagicCast`], `90 ms` for
+    /// [`Self::WallClack`], `30 ms` for all others).
     #[must_use]
     pub const fn cooldown_samples(self) -> usize {
         match self {
             Self::MagicCast => MAGIC_CAST_COOLDOWN_SAMPLES,
+            Self::WallClack => WALL_CLACK_COOLDOWN_SAMPLES,
             _ => EVENT_COOLDOWN_SAMPLES,
         }
     }
@@ -166,6 +175,7 @@ impl SfxKind {
             Self::UltimateTrigger => "UltimateTrigger",
             Self::KoFinish => "KoFinish",
             Self::WallTap => "WallTap",
+            Self::WallClack => "WallClack",
             Self::HazardGrind => "HazardGrind",
         }
     }
@@ -468,6 +478,7 @@ pub fn synthesize(kind: SfxKind, params: SfxParams, seed: u64) -> Vec<f32> {
         SfxKind::UltimateTrigger => ultimate_trigger(n, pitch, &mut rng),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng),
+        SfxKind::WallClack => wall_clack(n, pitch, params.intensity, &mut rng),
         SfxKind::HazardGrind => hazard_grind(n, pitch, &mut rng),
     };
     finalize(&mut buf, variation.gain_mult * kind.output_gain());
@@ -730,6 +741,30 @@ fn wall_tap(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
                 (TAU * 190.0 * pitch * t).sin() * 0.5 + (TAU * 340.0 * pitch * t).sin() * 0.15;
             let grit = rng.next_bipolar() * (-t * 165.0).exp() * 0.45;
             body * (-t * 115.0).exp() + grit
+        })
+        .collect()
+}
+
+fn wall_clack(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Crisp, short elastic clack/pop (~36 ms): fast pitched sine drop (520 -> 185 Hz) with a soft
+    // woody 2nd harmonic and a tight 1.2–3.2 kHz band-pass transient click.
+    let mut osc = Osc::default();
+    let mut click_bp = Biquad::band(1_200.0, 3_200.0);
+    let click_gain = 0.6f32.mul_add(intensity, 1.5);
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let phase = osc.phase;
+            let fundamental = osc.tick(glide(t, 520.0 * pitch, 185.0 * pitch, 0.022));
+            let pop = saturate(fundamental + 0.28 * (2.0 * phase).sin(), 1.4)
+                * attack(t, 0.0005)
+                * decay(t, 0.030);
+            let click = if t < 0.010 {
+                click_bp.process(rng.next_bipolar()) * decay(t, 0.009) * click_gain
+            } else {
+                0.0
+            };
+            pop + click
         })
         .collect()
 }

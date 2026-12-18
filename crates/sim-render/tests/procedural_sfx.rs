@@ -2,9 +2,11 @@
 
 #![allow(clippy::indexing_slicing)]
 
-use sim_core::{ProjectileKind, SimEvent, build_duel_match};
-use sim_render::procedural_sfx::{DUCK_HOLD_SAMPLES, MASTER_CEILING, db_to_gain};
-use sim_render::{AudioTrack, SAMPLES_PER_TICK, render_sfx_preview};
+use sim_core::{PhysicsProfile, ProjectileKind, SimEvent, build_duel_match};
+use sim_render::procedural_sfx::{
+    DUCK_HOLD_SAMPLES, MASTER_CEILING, WALL_CLACK_COOLDOWN_SAMPLES, db_to_gain,
+};
+use sim_render::{AudioTrack, SAMPLES_PER_TICK, SfxKind, render_sfx_preview};
 
 fn parry(a: &str, b: &str) -> SimEvent {
     SimEvent::Parry {
@@ -194,4 +196,86 @@ fn heavy_crit_is_louder_than_normal_heavy() {
     let mut crit = AudioTrack::with_seed(30, 8);
     crit.mix_frame_events(0, &[impact("dragon_slayer", 28.0)], 6.0);
     assert!(peak(crit.samples()) > peak(normal.samples()) * 1.1);
+}
+
+#[test]
+fn bouncy_wall_clack_scales_with_speed_respects_cooldown_and_never_clips() {
+    let dur_ms = SfxKind::WallClack.duration_ms();
+    assert!(
+        (25..=45).contains(&dur_ms),
+        "WallClack duration must be in 25..=45 ms, got {dur_ms} ms"
+    );
+    assert!(
+        (3_840..=4_800).contains(&WALL_CLACK_COOLDOWN_SAMPLES),
+        "WallClack cooldown must be 80..=100 ms at 48 kHz"
+    );
+
+    let bounce = |tick: u64, runner: &str, speed: f32| SimEvent::WallBounce {
+        tick,
+        runner_id: runner.to_owned(),
+        position: [0.0, 0.0],
+        speed,
+    };
+
+    let mut soft = AudioTrack::with_seed(30, 42).with_physics(PhysicsProfile::Bouncy);
+    soft.mix_frame_events(0, &[bounce(0, "demon_katana", 4.0)], 6.0);
+    let mut hard = AudioTrack::with_seed(30, 42).with_physics(PhysicsProfile::Bouncy);
+    hard.mix_frame_events(0, &[bounce(0, "demon_katana", 17.5)], 6.0);
+
+    let soft_peak = peak(soft.samples());
+    let hard_peak = peak(hard.samples());
+    assert!(soft_peak > 0.01, "soft WallClack must be non-zero");
+    assert!(
+        hard_peak > soft_peak * 1.25,
+        "hard WallClack ({hard_peak}) must be louder than soft ({soft_peak})"
+    );
+    // Verify waveform shape (pitch) shifts with speed, not merely amplitude scaling.
+    let norm_diff = soft
+        .samples()
+        .iter()
+        .zip(hard.samples())
+        .map(|(s, h)| (s / soft_peak - h / hard_peak).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        norm_diff > 0.25,
+        "WallClack pitch must shift with impact speed (max normalized diff={norm_diff})"
+    );
+    assert!(hard_peak <= 1.0, "WallClack must never clip ({hard_peak})");
+
+    // Must sit cleanly below Parry.
+    let mut parry_track = AudioTrack::with_seed(30, 42).with_physics(PhysicsProfile::Bouncy);
+    parry_track.mix_frame_events(0, &[parry("demon_katana", "dragon_slayer")], 6.0);
+    assert!(
+        hard_peak < peak(parry_track.samples()) * 0.65,
+        "WallClack ({hard_peak}) must sit below Parry ({})",
+        peak(parry_track.samples())
+    );
+
+    // Per-fighter cooldown (~90 ms = 5.4 frames): frame 4 (66.7 ms) is ignored for same fighter,
+    // allowed for a different fighter, and allowed at frame 6 (100 ms) for the same fighter.
+    let mut same_early = AudioTrack::with_seed(30, 42).with_physics(PhysicsProfile::Bouncy);
+    same_early.mix_frame_events(0, &[bounce(0, "demon_katana", 17.5)], 6.0);
+    same_early.mix_frame_events(4, &[bounce(4, "demon_katana", 17.5)], 6.0);
+    assert_eq!(hard.samples(), same_early.samples());
+
+    let mut other_fighter = AudioTrack::with_seed(30, 42).with_physics(PhysicsProfile::Bouncy);
+    other_fighter.mix_frame_events(0, &[bounce(0, "demon_katana", 17.5)], 6.0);
+    other_fighter.mix_frame_events(4, &[bounce(4, "dragon_slayer", 17.5)], 6.0);
+    assert_ne!(hard.samples(), other_fighter.samples());
+
+    let mut same_after = AudioTrack::with_seed(30, 42).with_physics(PhysicsProfile::Bouncy);
+    same_after.mix_frame_events(0, &[bounce(0, "demon_katana", 17.5)], 6.0);
+    same_after.mix_frame_events(6, &[bounce(6, "demon_katana", 17.5)], 6.0);
+    assert_ne!(hard.samples(), same_after.samples());
+
+    // Classic retains distinct legacy WallTap voice.
+    let mut classic = AudioTrack::with_seed(30, 42).with_physics(PhysicsProfile::Classic);
+    classic.mix_frame_events(0, &[bounce(0, "demon_katana", 17.5)], 6.0);
+    assert_ne!(hard.samples(), classic.samples());
+    assert!(peak(classic.samples()) > 0.01);
+
+    // Mastered output across dense bounces stays strictly <= 1.0 (and <= MASTER_CEILING).
+    let mastered = same_after.mastered_samples();
+    assert!(mastered.iter().all(|s| s.is_finite()));
+    assert!(peak(&mastered) <= MASTER_CEILING);
 }

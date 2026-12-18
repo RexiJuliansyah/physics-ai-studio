@@ -1936,8 +1936,9 @@ fn export_pre_contact_trim_and_short_post_ko_preserve_hash_and_exact_duration()
 -> Result<(), Box<dyn std::error::Error>> {
     use sim_render::{ExportOptions, export_match_to_mp4};
 
-    // Quick-KO match (20 HP each) so the full match + KO tail finishes in ~2 seconds.
+    // Quick-KO match (20 HP each) pinned to legacy Match 14 `Classic` physics (first contact ~1.30s).
     let mut cfg = build_duel_match(49_883, "demon_katana", "executioner_axe")?;
+    cfg.physics = sim_core::PhysicsProfile::Classic;
     for c in &mut cfg.contestants {
         c.weapon.base_hp = 20.0;
     }

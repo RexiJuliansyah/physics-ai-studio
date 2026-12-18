@@ -31,6 +31,7 @@ fn sample_bo1_config(seed: u64) -> TournamentConfig {
         tournament_seed: seed,
         ultimates: true,
         grand_final_format: GrandFinalFormat::Bo1,
+        physics: sim_core::PhysicsProfile::default(),
         entrants: vec![
             "demon_katana".to_owned(),
             "dragon_slayer".to_owned(),

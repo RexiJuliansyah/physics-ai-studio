@@ -158,6 +158,35 @@ impl WeaponArchetype {
     }
 }
 
+/// Deterministic physics tuning profile controlling restitution, damping, speed bounds, and bounce response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicsProfile {
+    /// High-restitution elastic profile (default): crisp rebounds, low damping, `9.0..=18.0 m/s`
+    /// speed band, elastic body-to-body separation, and anti-gliding shallow-angle deflection.
+    #[default]
+    Bouncy,
+    /// Legacy physics profile preserving all original Season 1 constants and golden hashes bit-for-bit.
+    Classic,
+}
+
+impl PhysicsProfile {
+    /// Returns the canonical lowercase CLI/schema slug (`"bouncy"` or `"classic"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bouncy => "bouncy",
+            Self::Classic => "classic",
+        }
+    }
+}
+
+impl std::fmt::Display for PhysicsProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Global rule toggles controlling optional match mechanics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MatchRules {
@@ -317,6 +346,9 @@ pub struct MatchConfig {
     /// Optional global rule toggles (defaults to `ultimates_enabled = false`).
     #[serde(default)]
     pub rules: MatchRules,
+    /// Deterministic physics tuning profile (defaults to [`PhysicsProfile::Bouncy`]).
+    #[serde(default)]
+    pub physics: PhysicsProfile,
 }
 
 /// Generates the JSON Schema for [`ArenaConfig`].
@@ -347,6 +379,7 @@ pub fn default_colosseum_match(seed: u64) -> MatchConfig {
         arena: default_colosseum_arena_with_cog(),
         contestants: default_colosseum_contestants(),
         rules: MatchRules::default(),
+        physics: PhysicsProfile::default(),
     }
 }
 

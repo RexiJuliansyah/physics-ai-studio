@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::SimError;
 use crate::hunter::{CompiledMatch, EvaluatedSeed, SeedEvalTarget, evaluate_seed_detailed};
+use crate::schema::PhysicsProfile;
 use crate::units::FIXED_DT;
 use crate::weapons::{build_duel_match, starter_weapon_catalog};
 
@@ -128,6 +129,9 @@ pub struct TournamentConfig {
     /// Grand Final series format (`"bo3"` or `"bo1"`, default `"bo3"`).
     #[serde(default)]
     pub grand_final_format: GrandFinalFormat,
+    /// Deterministic physics tuning profile (defaults to [`PhysicsProfile::Bouncy`]).
+    #[serde(default)]
+    pub physics: PhysicsProfile,
     /// Exactly 8 unique starter weapon IDs in manual seeding order:
     /// `[QF1_Left, QF1_Right, QF2_Left, QF2_Right, QF3_Left, QF3_Right, QF4_Left, QF4_Right]`.
     pub entrants: Vec<String>,
@@ -194,6 +198,7 @@ impl TournamentConfig {
         hasher.update(self.tournament_seed.to_le_bytes());
         hasher.update([u8::from(self.ultimates)]);
         hash_str(&mut hasher, self.grand_final_format.as_str());
+        hash_str(&mut hasher, self.physics.as_str());
         hasher.update(
             u32::try_from(self.entrants.len())
                 .unwrap_or(u32::MAX)
@@ -393,6 +398,9 @@ pub struct TournamentBracket {
     pub ultimates: bool,
     /// Grand Final series format (`"bo3"` or `"bo1"`).
     pub grand_final_format: GrandFinalFormat,
+    /// Physics tuning profile used for all matches in this bracket.
+    #[serde(default)]
+    pub physics: PhysicsProfile,
     /// Exact 8 seeded entrant weapon IDs (`[QF1_L, QF1_R, ..., QF4_L, QF4_R]`).
     pub entrants: [String; TOURNAMENT_ENTRANT_COUNT],
     /// Canonical SHA-256 fingerprint of the originating [`TournamentConfig`].
@@ -612,6 +620,7 @@ pub fn run_tournament_with_max_ticks(
         tournament_seed: config.tournament_seed,
         ultimates: config.ultimates,
         grand_final_format: config.grand_final_format,
+        physics: config.physics,
         entrants: entrants_array,
         config_hash: config.canonical_hash_sha256(),
         matches,
@@ -635,6 +644,7 @@ fn hunt_and_play_match(
 ) -> Result<MatchRecord, SimError> {
     let mut match_cfg = build_duel_match(0, left_id, right_id)?;
     match_cfg.rules.ultimates_enabled = config.ultimates;
+    match_cfg.physics = config.physics;
     let compiled = CompiledMatch::try_new(&match_cfg)?;
     let max_ticks =
         max_ticks_override.unwrap_or_else(|| default_max_ticks(match_cfg.max_duration_secs));
