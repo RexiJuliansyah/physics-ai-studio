@@ -254,7 +254,15 @@ impl OffscreenRenderer {
         } else {
             Camera2D::fit_arena(self.config, arena)
         };
-        cam.set_shake(snapshot.tick, fx.shake_intensity);
+        cam.apply_impact_camera(
+            snapshot.tick,
+            fx.shake_intensity,
+            fx.camera_punch_px,
+            fx.camera_zoom_mult,
+            fx.is_hitstop_active(),
+            arena,
+            match_banner.is_some(),
+        );
         let effective_theme =
             if self.config.aspect == AspectRatio::Widescreen16x9 && match_banner.is_some() {
                 RenderTheme::Colosseum

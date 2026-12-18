@@ -18,6 +18,10 @@ use crate::camera::Camera2D;
 use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::gpu::OffscreenRenderer;
+use crate::hitstop::{
+    ExpandedTimeline, HitstopStats, HitstopTier, SimTickRecord,
+    build_expanded_timeline_from_records, classify_tick_hitstop,
+};
 use crate::mesh::MeshBuilder;
 use crate::scene::{DEFAULT_HOOK_CALLOUT_DURATION_SECS, HookCalloutOverlay, hud_contestant_order};
 use crate::{AspectRatio, RenderConfig, RenderTheme};
@@ -193,6 +197,8 @@ pub struct ExportSummary {
     /// Deterministic SHA-256 hash of the simulation snapshot when the match finished (or reached `max_ticks`),
     /// identical to `sim-core` Seed Hunter regardless of render trimming.
     pub final_state_hash: String,
+    /// Aggregate hitstop expansion statistics for the rendered output window.
+    pub hitstop: HitstopStats,
 }
 
 /// RAII drop guard ensuring temporary WAV files are always removed, even on error.
@@ -225,8 +231,7 @@ impl Drop for TempFileGuard {
 /// winner/hash metadata, and RAII temp WAV guards.
 struct PreparedTimeline {
     sim_total_frames: u64,
-    start_tick: u64,
-    output_frames: u64,
+    timeline: ExpandedTimeline,
     first_contact_tick: Option<u64>,
     winner_id: Option<String>,
     final_state_hash: String,
@@ -340,7 +345,7 @@ pub fn export_match_to_mp4_with_renderer(
         width,
         height,
         render_config.fps,
-        prepared.output_frames,
+        prepared.timeline.output_frames,
         prepared.sfx_guard.as_ref().map(TempFileGuard::path),
         prepared.announcer_guard.as_ref().map(TempFileGuard::path),
         options,
@@ -354,46 +359,129 @@ pub fn export_match_to_mp4_with_renderer(
         .ok_or_else(|| RenderError::FfmpegPipe(String::from("failed to open ffmpeg stdin")))?;
 
     let mut world = SimulationWorld::from_compiled(&compiled, seed)?;
+    let mut prev_snapshot = world.snapshot();
     let mut fx = FxState::default();
     let mut pipe_error: Option<RenderError> = None;
+    let mut output_frame: u64 = 0;
 
-    for frame_idx in 0..prepared.sim_total_frames {
+    'render_loop: for sim_idx in 0..prepared.sim_total_frames {
         let snapshot = world.step_tick();
-        fx.update_with_contestants(&snapshot, &config.contestants);
-        if frame_idx < prepared.start_tick {
+        if sim_idx < prepared.timeline.start_tick {
+            fx.update_with_contestants(&snapshot, &config.contestants);
+            prev_snapshot = snapshot;
             continue;
         }
-        let output_frame = frame_idx - prepared.start_tick;
-        let output_t_secs = (output_frame as f32) * FIXED_DT;
-        let hook_overlay = options
-            .hook_callout
-            .as_deref()
-            .map(|text| HookCalloutOverlay {
-                text,
-                output_t_secs,
-                duration_secs: options.hook_callout_duration_secs,
-            });
-        match renderer.render_frame_with_overlays(
-            &config.arena,
-            &config.contestants,
-            &snapshot,
-            &fx,
-            options.match_banner.as_deref(),
-            hook_overlay,
-        ) {
-            Ok(rgba) => {
-                if let Err(err) = stdin.write_all(rgba) {
-                    pipe_error = Some(RenderError::FfmpegPipe(format!(
-                        "failed writing RGBA frame to ffmpeg stdin: {err}"
-                    )));
-                    break;
-                }
-            }
-            Err(err) => {
+        let Some(entry) = prepared.timeline.entry_for_sim_index(sim_idx) else {
+            prev_snapshot = snapshot;
+            continue;
+        };
+
+        if entry.is_ko_split && entry.extra_holds > 0 {
+            let ko_display = build_ko_hold_snapshot(&prev_snapshot, &snapshot);
+            let (blow_events, elim_events): (Vec<SimEvent>, Vec<SimEvent>) = snapshot
+                .events
+                .iter()
+                .cloned()
+                .partition(|ev| !matches!(ev, SimEvent::Eliminated { .. }));
+
+            // Frame 0..extra_holds: pre-shatter freeze with victim held visible, jittering & flashing.
+            fx.update_with_contestants_and_events(
+                &ko_display,
+                &blow_events,
+                &config.contestants,
+                Some(entry.trigger.clone()),
+            );
+            if let Err(err) = pipe_single_frame(
+                renderer,
+                &mut stdin,
+                config,
+                &ko_display,
+                &fx,
+                options,
+                output_frame,
+            ) {
                 pipe_error = Some(err);
-                break;
+                break 'render_loop;
+            }
+            output_frame = output_frame.saturating_add(1);
+
+            for _ in 1..entry.extra_holds {
+                fx.step_hitstop_hold();
+                if let Err(err) = pipe_single_frame(
+                    renderer,
+                    &mut stdin,
+                    config,
+                    &ko_display,
+                    &fx,
+                    options,
+                    output_frame,
+                ) {
+                    pipe_error = Some(err);
+                    break 'render_loop;
+                }
+                output_frame = output_frame.saturating_add(1);
+            }
+
+            // Shatter frame: release freeze, hide victim, trigger KO burst & `KO!` banner.
+            fx.update_with_contestants_and_events(
+                &snapshot,
+                &elim_events,
+                &config.contestants,
+                None,
+            );
+            if let Err(err) = pipe_single_frame(
+                renderer,
+                &mut stdin,
+                config,
+                &snapshot,
+                &fx,
+                options,
+                output_frame,
+            ) {
+                pipe_error = Some(err);
+                break 'render_loop;
+            }
+            output_frame = output_frame.saturating_add(1);
+        } else {
+            let trig = (entry.trigger.tier != HitstopTier::None).then(|| entry.trigger.clone());
+            fx.update_with_contestants_and_events(
+                &snapshot,
+                &snapshot.events,
+                &config.contestants,
+                trig,
+            );
+            if let Err(err) = pipe_single_frame(
+                renderer,
+                &mut stdin,
+                config,
+                &snapshot,
+                &fx,
+                options,
+                output_frame,
+            ) {
+                pipe_error = Some(err);
+                break 'render_loop;
+            }
+            output_frame = output_frame.saturating_add(1);
+
+            for _ in 0..entry.extra_holds {
+                fx.step_hitstop_hold();
+                if let Err(err) = pipe_single_frame(
+                    renderer,
+                    &mut stdin,
+                    config,
+                    &snapshot,
+                    &fx,
+                    options,
+                    output_frame,
+                ) {
+                    pipe_error = Some(err);
+                    break 'render_loop;
+                }
+                output_frame = output_frame.saturating_add(1);
             }
         }
+        prev_snapshot = snapshot;
     }
 
     // Always close stdin before waiting so ffmpeg flushes and terminates cleanly.
@@ -417,16 +505,73 @@ pub fn export_match_to_mp4_with_renderer(
         seed,
         width,
         height,
-        total_frames: prepared.output_frames,
-        duration_secs: (prepared.output_frames as f32) * FIXED_DT,
+        total_frames: prepared.timeline.output_frames,
+        duration_secs: (prepared.timeline.output_frames as f32) * FIXED_DT,
         audio_enabled: options.enable_audio
             || options.bgm_path.is_some()
             || options.voice_bank_dir.is_some(),
         winner_id: prepared.winner_id,
-        start_tick: prepared.start_tick,
+        start_tick: prepared.timeline.start_tick,
         first_contact_tick: prepared.first_contact_tick,
         final_state_hash: prepared.final_state_hash,
+        hitstop: prepared.timeline.stats,
     })
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn pipe_single_frame(
+    renderer: &mut OffscreenRenderer,
+    stdin: &mut impl Write,
+    config: &MatchConfig,
+    snapshot: &sim_core::RenderSnapshot,
+    fx: &FxState,
+    options: &ExportOptions,
+    output_frame: u64,
+) -> Result<(), RenderError> {
+    let output_t_secs = (output_frame as f32) * FIXED_DT;
+    let hook_overlay = options
+        .hook_callout
+        .as_deref()
+        .map(|text| HookCalloutOverlay {
+            text,
+            output_t_secs,
+            duration_secs: options.hook_callout_duration_secs,
+        });
+    let rgba = renderer.render_frame_with_overlays(
+        &config.arena,
+        &config.contestants,
+        snapshot,
+        fx,
+        options.match_banner.as_deref(),
+        hook_overlay,
+    )?;
+    stdin.write_all(rgba).map_err(|err| {
+        RenderError::FfmpegPipe(format!("failed writing RGBA frame to ffmpeg stdin: {err}"))
+    })
+}
+
+fn build_ko_hold_snapshot(
+    prev: &sim_core::RenderSnapshot,
+    ko_snap: &sim_core::RenderSnapshot,
+) -> sim_core::RenderSnapshot {
+    let mut display = ko_snap.clone();
+    for body in &mut display.bodies {
+        if body.eliminated
+            && let Some(prev_body) = prev
+                .bodies
+                .iter()
+                .find(|b| b.id == body.id && !b.eliminated)
+        {
+            body.position = prev_body.position;
+            body.velocity = prev_body.velocity;
+            body.rotation_rad = prev_body.rotation_rad;
+            body.weapon_angle = prev_body.weapon_angle;
+            body.weapon_scale = prev_body.weapon_scale;
+            body.eliminated = false;
+            body.hp = 0.0;
+        }
+    }
+    display
 }
 
 /// Renders a custom 60 FPS screen-space scene (`total_frames` frames) via `renderer` and encodes
@@ -762,12 +907,14 @@ fn prepare_timeline_and_audio(
     };
 
     let mut event_timeline: Vec<(u64, Vec<sim_core::SimEvent>)> = Vec::new();
+    let mut tick_records: Vec<SimTickRecord> = Vec::new();
     let mut sim_total_frames: u64 = 0;
     let mut remaining_tail: Option<u64> = None;
     let mut winner_id: Option<String> = None;
     let mut ko_tick: Option<u64> = None;
     let mut first_contact_tick: Option<u64> = None;
     let mut final_state_hash: Option<String> = None;
+    let mut prev_snapshot = initial_snapshot.clone();
     let mut last_combat_snapshot = initial_snapshot;
 
     for frame_idx in 0..max_ticks {
@@ -791,17 +938,27 @@ fn prepare_timeline_and_audio(
             last_combat_snapshot = snapshot.clone();
         }
 
+        tick_records.push(SimTickRecord {
+            sim_index: frame_idx,
+            core_hit_stop_ticks: snapshot.hit_stop_ticks,
+            trigger: classify_tick_hitstop(Some(&prev_snapshot), &snapshot),
+        });
+
         if options.enable_audio && !snapshot.events.is_empty() {
-            event_timeline.push((frame_idx, snapshot.events));
+            event_timeline.push((frame_idx, snapshot.events.clone()));
         }
+
+        let is_finished = snapshot.stats.is_finished;
+        let snap_winner = snapshot.stats.winner_id.clone();
+        prev_snapshot = snapshot;
 
         if let Some(ref mut tail) = remaining_tail {
             if *tail == 0 {
                 break;
             }
             *tail -= 1;
-        } else if snapshot.stats.is_finished {
-            winner_id = snapshot.stats.winner_id;
+        } else if is_finished {
+            winner_id = snap_winner;
             ko_tick = Some(frame_idx);
             final_state_hash = Some(last_combat_snapshot.state_hash_sha256());
             if effective_post_ko_ticks == 0 {
@@ -824,16 +981,23 @@ fn prepare_timeline_and_audio(
             let frame_idx = sim_total_frames;
             let snapshot = world.step_tick();
             sim_total_frames += 1;
+            tick_records.push(SimTickRecord {
+                sim_index: frame_idx,
+                core_hit_stop_ticks: snapshot.hit_stop_ticks,
+                trigger: classify_tick_hitstop(Some(&prev_snapshot), &snapshot),
+            });
             if options.enable_audio && !snapshot.events.is_empty() {
-                event_timeline.push((frame_idx, snapshot.events));
+                event_timeline.push((frame_idx, snapshot.events.clone()));
             }
+            prev_snapshot = snapshot;
         }
     }
 
     let start_tick =
         compute_pre_contact_start_tick(first_contact_tick, options.pre_contact_lead_secs)
             .min(sim_total_frames.saturating_sub(1));
-    let output_frames = sim_total_frames.saturating_sub(start_tick).max(1);
+    let timeline = build_expanded_timeline_from_records(&tick_records, start_tick, ko_tick);
+    let output_frames = timeline.output_frames;
     let output_duration_secs = (output_frames as f64) / 60.0;
     let short_tail_fade_secs =
         compute_short_tail_fade_secs(options.post_ko_secs, output_duration_secs);
@@ -845,11 +1009,38 @@ fn prepare_timeline_and_audio(
         let mut track = AudioTrack::for_match(output_frames, seed, &config.contestants)
             .with_physics(config.physics);
         let half_w = config.arena.width_meters * 0.5;
-        for (frame_idx, events) in &event_timeline {
-            if *frame_idx < start_tick {
+        for (sim_idx, events) in &event_timeline {
+            let Some(entry) = timeline.entry_for_sim_index(*sim_idx) else {
                 continue;
+            };
+            if entry.is_ko_split && entry.extra_holds > 0 {
+                let (blow_events, elim_events): (Vec<SimEvent>, Vec<SimEvent>) = events
+                    .iter()
+                    .cloned()
+                    .partition(|ev| !matches!(ev, SimEvent::Eliminated { .. }));
+                track.mix_frame_events_with_tier(
+                    entry.start_render_frame,
+                    &blow_events,
+                    half_w,
+                    HitstopTier::Ko,
+                );
+                let shatter_frame = entry
+                    .start_render_frame
+                    .saturating_add(u64::from(entry.extra_holds));
+                track.mix_frame_events_with_tier(
+                    shatter_frame,
+                    &elim_events,
+                    half_w,
+                    HitstopTier::None,
+                );
+            } else {
+                track.mix_frame_events_with_tier(
+                    entry.start_render_frame,
+                    events,
+                    half_w,
+                    entry.trigger.tier,
+                );
             }
-            track.mix_frame_events(*frame_idx - start_tick, events, half_w);
         }
         if is_case_a && short_tail_fade_samples > 0 {
             track.apply_tail_fade_out(short_tail_fade_samples);
@@ -871,7 +1062,7 @@ fn prepare_timeline_and_audio(
         } else {
             options.intro_announcer
         };
-        let output_ko_tick = ko_tick.map(|k| k.saturating_sub(start_tick));
+        let output_ko_tick = timeline.ko_shatter_frame;
         let spec = AnnouncerSpec {
             total_frames: output_frames,
             left_fallback_id: left_id
@@ -905,8 +1096,7 @@ fn prepare_timeline_and_audio(
 
     Ok(PreparedTimeline {
         sim_total_frames,
-        start_tick,
-        output_frames,
+        timeline,
         first_contact_tick,
         winner_id,
         final_state_hash,

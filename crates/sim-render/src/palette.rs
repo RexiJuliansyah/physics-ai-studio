@@ -3,6 +3,10 @@
 //! All colors are converted from sRGB hex tokens to linear RGBA `[f32; 4]` for rendering into
 //! `wgpu::TextureFormat::Rgba8UnormSrgb` so the encoded output matches `DESIGN.md` exactly.
 
+use std::collections::BTreeMap;
+
+use sim_core::ContestantConfig;
+
 /// RGBA color in linear floating-point space (`0.0..=1.0`).
 pub type LinearColor = [f32; 4];
 
@@ -141,6 +145,304 @@ pub const HP_TEXT_MID: LinearColor = srgb_hex(0xF0, 0xB0, 0x30, 1.0);
 /// Sharp urgent red diegetic HP readout (`< 30%`) beneath fighter balls (`#E8423C`).
 pub const HP_TEXT_LOW: LinearColor = srgb_hex(0xE8, 0x42, 0x3C, 1.0);
 
+// --- Phase 3: High-Contrast Cel-Enamel Orb Identity Tokens (No Neon Bloom) ---
+
+/// Deep matte black orb core maximizing contrast against white `Kurok2D` eyes & vivid ring (`#121110`).
+pub const ORB_CORE_BLACK: LinearColor = srgb_hex(0x12, 0x11, 0x10, 1.0);
+/// Crisp bright ivory solid impact flash fill (2–3 frames on hit, `#FFFBF0`).
+pub const IMPACT_FLASH_IVORY: LinearColor = srgb_hex(0xFF, 0xFB, 0xF0, 1.0);
+
+/// Coordinated cel-shaded enamel color triplet for one fighter orb, its trail, and HUD/banner trim.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbPalette {
+    /// Vivid high-contrast enamel ring on the black-core orb, slash trail, and ultimate aura.
+    pub ring: LinearColor,
+    /// Same-hue depth-tuned accent for HUD card trim, emblem wells, and hanging banners over parchment.
+    pub hud: LinearColor,
+    /// Crisp bright tint for the orb's top-left specular highlight arc and leading slash-trail rim.
+    pub highlight: LinearColor,
+    /// Canonical uppercase `#RRGGBB` hex string of `ring` (or `"#CUSTOM"` for runtime-lifted fallback).
+    pub hex: &'static str,
+    ring_srgb: [u8; 3],
+}
+
+impl OrbPalette {
+    const fn from_srgb(ring: [u8; 3], hud: [u8; 3], highlight: [u8; 3], hex: &'static str) -> Self {
+        Self {
+            ring: srgb_hex(ring[0], ring[1], ring[2], 1.0),
+            hud: srgb_hex(hud[0], hud[1], hud[2], 1.0),
+            highlight: srgb_hex(highlight[0], highlight[1], highlight[2], 1.0),
+            hex,
+            ring_srgb: ring,
+        }
+    }
+}
+
+/// Canonical vivid cel-enamel orb palettes for all 8 starter weapons (minimum `35°` hue separation).
+const STARTER_ORB_PALETTES: [(&str, OrbPalette); 8] = [
+    (
+        "demon_katana",
+        OrbPalette::from_srgb(
+            [0x38, 0xE4, 0xFF],
+            [0x12, 0xB2, 0xD4],
+            [0xB8, 0xF6, 0xFF],
+            "#38E4FF",
+        ),
+    ),
+    (
+        "dragon_slayer",
+        OrbPalette::from_srgb(
+            [0xFF, 0x4B, 0x33],
+            [0xE0, 0x34, 0x20],
+            [0xFF, 0xC0, 0xB5],
+            "#FF4B33",
+        ),
+    ),
+    (
+        "colosseum_gladius",
+        OrbPalette::from_srgb(
+            [0xFF, 0xD2, 0x2E],
+            [0xD4, 0x9E, 0x12],
+            [0xFF, 0xF0, 0xB0],
+            "#FFD22E",
+        ),
+    ),
+    (
+        "primal_spear",
+        OrbPalette::from_srgb(
+            [0x96, 0xF5, 0x2E],
+            [0x62, 0xB8, 0x16],
+            [0xDC, 0xFF, 0xB0],
+            "#96F52E",
+        ),
+    ),
+    (
+        "titan_bow",
+        OrbPalette::from_srgb(
+            [0x20, 0xE8, 0x8E],
+            [0x1C, 0xC4, 0x80],
+            [0xB5, 0xFF, 0xDD],
+            "#20E88E",
+        ),
+    ),
+    (
+        "aegis_shield",
+        OrbPalette::from_srgb(
+            [0x61, 0x7E, 0xFF],
+            [0x3B, 0x58, 0xDB],
+            [0xC2, 0xCE, 0xFF],
+            "#617EFF",
+        ),
+    ),
+    (
+        "arcane_wand",
+        OrbPalette::from_srgb(
+            [0xB8, 0x5C, 0xFF],
+            [0x8F, 0x36, 0xD6],
+            [0xE3, 0xC2, 0xFF],
+            "#B85CFF",
+        ),
+    ),
+    (
+        "executioner_axe",
+        OrbPalette::from_srgb(
+            [0xFF, 0x3B, 0x9E],
+            [0xD6, 0x22, 0x7E],
+            [0xFF, 0xB8, 0xDC],
+            "#FF3B9E",
+        ),
+    ),
+];
+
+/// Returns the canonical starter 8-weapon orb palette table (`(weapon_id, OrbPalette)`).
+#[must_use]
+pub const fn starter_orb_palette_table() -> &'static [(&'static str, OrbPalette)] {
+    &STARTER_ORB_PALETTES
+}
+
+/// Returns the canonical vivid [`OrbPalette`] for `weapon_id`, falling back to a deterministic
+/// saturation/luminance-lifted palette derived from `color_hex` for custom/unknown weapons.
+#[must_use]
+pub fn orb_palette_for_weapon(weapon_id: &str, color_hex: &str) -> OrbPalette {
+    let trimmed = weapon_id.trim();
+    for &(id, pal) in &STARTER_ORB_PALETTES {
+        if id == trimmed {
+            return pal;
+        }
+    }
+    orb_palette_from_hex(trimmed, color_hex)
+}
+
+/// Builds a deterministic high-contrast [`OrbPalette`] for a custom weapon by lifting the
+/// saturation and luminance of `color_hex` in HSV space (deriving hue from `weapon_id` when gray).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn orb_palette_from_hex(weapon_id: &str, color_hex: &str) -> OrbPalette {
+    let [r, g, b] = parse_hex_rgb(color_hex).unwrap_or([0x38, 0xE4, 0xFF]);
+    let (raw_h, raw_s, _) = rgb_u8_to_hsv(r, g, b);
+    let hue = if raw_s < 0.08 {
+        (fnv1a_u32(weapon_id.as_bytes()) % 360) as f32
+    } else {
+        raw_h
+    };
+    let sat = raw_s.clamp(0.76, 0.88);
+    orb_palette_from_hsv(hue, sat, 1.0, "#CUSTOM")
+}
+
+/// Shifts `palette`'s hue deterministically by `delta_deg` (used for mirror-match right fighters).
+#[must_use]
+pub fn shift_orb_palette_hue(palette: OrbPalette, delta_deg: f32) -> OrbPalette {
+    let [red, green, blue] = palette.ring_srgb;
+    let (hue, sat, val) = rgb_u8_to_hsv(red, green, blue);
+    orb_palette_from_hsv(
+        (hue + delta_deg).rem_euclid(360.0),
+        sat.clamp(0.76, 0.88),
+        val.max(0.96),
+        "#MIRROR",
+    )
+}
+
+/// Resolves per-contestant [`OrbPalette`] entries in deterministic `ordered_ids` order (west -> east).
+///
+/// When multiple fighters share the same `weapon.id` (mirror match), subsequent fighters receive
+/// a deterministic `+165°` complementary hue shift so both silhouettes stay immediately distinct.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn resolve_contestant_orb_palettes<'a>(
+    ordered_ids: &[&'a str],
+    contestant_map: &BTreeMap<&'a str, &ContestantConfig>,
+) -> BTreeMap<&'a str, OrbPalette> {
+    let mut seen_weapons: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut out: BTreeMap<&'a str, OrbPalette> = BTreeMap::new();
+    for &id in ordered_ids {
+        let Some(cfg) = contestant_map.get(id) else {
+            continue;
+        };
+        let base = orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex);
+        let count = seen_weapons.entry(cfg.weapon.id.as_str()).or_insert(0);
+        let resolved = if *count == 0 {
+            base
+        } else {
+            shift_orb_palette_hue(base, 165.0 * (*count as f32))
+        };
+        *count = count.saturating_add(1);
+        out.insert(id, resolved);
+    }
+    out
+}
+
+/// Resolves the [`OrbPalette`] for a single `runner_id` from the match's `contestants` slice,
+/// honoring the same mirror-match `+165°` hue shift convention.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn resolve_fighter_orb_palette(
+    contestants: &[ContestantConfig],
+    runner_id: &str,
+) -> OrbPalette {
+    let mut seen_weapons: BTreeMap<&str, u32> = BTreeMap::new();
+    for cfg in contestants {
+        let base = orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex);
+        let count = seen_weapons.entry(cfg.weapon.id.as_str()).or_insert(0);
+        let resolved = if *count == 0 {
+            base
+        } else {
+            shift_orb_palette_hue(base, 165.0 * (*count as f32))
+        };
+        *count = count.saturating_add(1);
+        if cfg.id == runner_id {
+            return resolved;
+        }
+    }
+    orb_palette_for_weapon(runner_id, "#D99B4E")
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn orb_palette_from_hsv(hue: f32, sat: f32, val: f32, hex: &'static str) -> OrbPalette {
+    let ring = hsv_to_rgb_u8(hue, sat, val);
+    let lin = srgb_hex(ring[0], ring[1], ring[2], 1.0);
+    let luma = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    let hud_val = (0.74 + (1.0 - luma) * 0.14).clamp(0.74, 0.88);
+    let hud_sat = (sat * 1.06).min(0.94);
+    let hud = hsv_to_rgb_u8(hue, hud_sat, hud_val);
+    let highlight = [
+        (f32::from(ring[0]) + (255.0 - f32::from(ring[0])) * 0.62).round() as u8,
+        (f32::from(ring[1]) + (255.0 - f32::from(ring[1])) * 0.62).round() as u8,
+        (f32::from(ring[2]) + (255.0 - f32::from(ring[2])) * 0.62).round() as u8,
+    ];
+    OrbPalette::from_srgb(ring, hud, highlight, hex)
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if trimmed.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(trimmed.get(0..2)?, 16).ok()?;
+    let g = u8::from_str_radix(trimmed.get(2..4)?, 16).ok()?;
+    let b = u8::from_str_radix(trimmed.get(4..6)?, 16).ok()?;
+    Some([r, g, b])
+}
+
+fn rgb_u8_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let hue = if delta <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() <= 1e-6 {
+        60.0 * ((gf - bf) / delta).rem_euclid(6.0)
+    } else if (max - gf).abs() <= 1e-6 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    let sat = if max <= 1e-6 { 0.0 } else { delta / max };
+    (hue, sat, max)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn hsv_to_rgb_u8(hue: f32, sat: f32, val: f32) -> [u8; 3] {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let c = val.clamp(0.0, 1.0) * sat.clamp(0.0, 1.0);
+    let x = c * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let (r1, g1, b1) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let m = val.clamp(0.0, 1.0) - c;
+    [
+        ((r1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+const fn fnv1a_u32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    let mut i = 0;
+    while i < bytes.len() {
+        #[allow(clippy::indexing_slicing)]
+        {
+            hash ^= bytes[i] as u32;
+        }
+        hash = hash.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    hash
+}
+
 /// Returns a copy of `color` with its alpha channel replaced.
 #[must_use]
 pub const fn with_alpha(color: LinearColor, alpha: f32) -> LinearColor {
@@ -150,20 +452,10 @@ pub const fn with_alpha(color: LinearColor, alpha: f32) -> LinearColor {
 /// Parses a `#RRGGBB` hex string from a weapon config into linear RGBA, falling back to `fallback`.
 #[must_use]
 pub fn parse_hex_or(hex: &str, fallback: LinearColor) -> LinearColor {
-    let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-    if trimmed.len() != 6 {
-        return fallback;
+    match parse_hex_rgb(hex) {
+        Some([r, g, b]) => srgb_hex(r, g, b, 1.0),
+        None => fallback,
     }
-    let Ok(r) = u8::from_str_radix(trimmed.get(0..2).unwrap_or_default(), 16) else {
-        return fallback;
-    };
-    let Ok(g) = u8::from_str_radix(trimmed.get(2..4).unwrap_or_default(), 16) else {
-        return fallback;
-    };
-    let Ok(b) = u8::from_str_radix(trimmed.get(4..6).unwrap_or_default(), 16) else {
-        return fallback;
-    };
-    srgb_hex(r, g, b, 1.0)
 }
 
 /// Converts 8-bit sRGB channels to approximate linear light for `Rgba8UnormSrgb` targets.

@@ -279,3 +279,69 @@ fn bouncy_wall_clack_scales_with_speed_respects_cooldown_and_never_clips() {
     assert!(mastered.iter().all(|s| s.is_finite()));
     assert!(peak(&mastered) <= MASTER_CEILING);
 }
+
+#[test]
+fn impact_punch_scales_by_tier_is_deterministic_never_clips_and_preserves_parry() {
+    use sim_render::SfxParams;
+    use sim_render::hitstop::HitstopTier;
+    use sim_render::procedural_sfx::synthesize;
+
+    let dur_ms = SfxKind::ImpactPunch.duration_ms();
+    assert!(
+        (35..=55).contains(&dur_ms),
+        "ImpactPunch duration must be in 35..=55 ms, got {dur_ms} ms"
+    );
+
+    let a = synthesize(
+        SfxKind::ImpactPunch,
+        SfxParams {
+            pitch: 1.0,
+            intensity: 0.8,
+        },
+        1234,
+    );
+    let b = synthesize(
+        SfxKind::ImpactPunch,
+        SfxParams {
+            pitch: 1.0,
+            intensity: 0.8,
+        },
+        1234,
+    );
+    assert_eq!(a, b);
+    assert!(peak(&a) > 0.1);
+
+    let mut norm = AudioTrack::with_seed(30, 55);
+    norm.mix_frame_events_with_tier(0, &[impact("demon_katana", 9.0)], 6.0, HitstopTier::Normal);
+    let mut heavy = AudioTrack::with_seed(30, 55);
+    heavy.mix_frame_events_with_tier(0, &[impact("demon_katana", 9.0)], 6.0, HitstopTier::Heavy);
+    let mut ko = AudioTrack::with_seed(30, 55);
+    ko.mix_frame_events_with_tier(0, &[impact("demon_katana", 9.0)], 6.0, HitstopTier::Ko);
+
+    let p_norm = peak(norm.samples());
+    let p_heavy = peak(heavy.samples());
+    let p_ko = peak(ko.samples());
+    assert!(p_norm > 0.1);
+    assert!(
+        p_heavy > p_norm,
+        "Heavy punch layer must exceed Normal ({p_heavy} vs {p_norm})"
+    );
+    assert!(
+        p_ko >= p_heavy,
+        "KO punch layer must be >= Heavy ({p_ko} vs {p_heavy})"
+    );
+    assert!(peak(&ko.mastered_samples()) <= MASTER_CEILING);
+    assert!(peak(&ko.mastered_samples()) <= 1.0);
+
+    // Parry is NOT layered with ImpactPunch.
+    let mut parry_base = AudioTrack::with_seed(30, 55);
+    parry_base.mix_frame_events(0, &[parry("demon_katana", "dragon_slayer")], 6.0);
+    let mut parry_tiered = AudioTrack::with_seed(30, 55);
+    parry_tiered.mix_frame_events_with_tier(
+        0,
+        &[parry("demon_katana", "dragon_slayer")],
+        6.0,
+        HitstopTier::Parry,
+    );
+    assert_eq!(parry_base.samples(), parry_tiered.samples());
+}

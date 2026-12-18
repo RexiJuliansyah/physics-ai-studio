@@ -131,6 +131,73 @@ impl Camera2D {
         self.shake_offset_px = [(phase * 1.7).sin() * max_px, (phase * 2.3).cos() * max_px];
     }
 
+    /// Applies combined impact camera FX (shake, directional punch in screen px, and micro-zoom),
+    /// locking regular shake during active hitstop so the arena and attacker stay rock-solid while
+    /// clamping total vertical excursion against HUD clearance bands in both `9:16` and `16:9`.
+    ///
+    /// When `punch_px == [0.0, 0.0]`, `zoom_mult <= 1.0001`, and `!hitstop_active`, behaves
+    /// identically to [`Self::set_shake`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_impact_camera(
+        &mut self,
+        tick: u64,
+        shake_intensity: f32,
+        punch_px: [f32; 2],
+        zoom_mult: f32,
+        hitstop_active: bool,
+        arena: &ArenaConfig,
+        has_top_banner: bool,
+    ) {
+        let z = if zoom_mult.is_finite() {
+            zoom_mult.clamp(1.0, 1.03)
+        } else {
+            1.0
+        };
+        let px = if punch_px[0].is_finite() {
+            punch_px[0]
+        } else {
+            0.0
+        };
+        let py = if punch_px[1].is_finite() {
+            punch_px[1]
+        } else {
+            0.0
+        };
+
+        if hitstop_active {
+            self.shake_offset_px = [0.0, 0.0];
+        } else {
+            self.set_shake(tick, shake_intensity);
+        }
+
+        let has_impact = (z - 1.0) > 1e-4 || px.abs() > 1e-4 || py.abs() > 1e-4;
+        if !has_impact {
+            return;
+        }
+
+        self.zoom *= z;
+        let horiz_limit = self.width_px * 0.025;
+        let combined_x = (self.shake_offset_px[0] + px).clamp(-horiz_limit, horiz_limit);
+        let mut combined_y = self.shake_offset_px[1] + py;
+
+        let (_, arena_h_m) = arena_world_span_meters(arena);
+        let half_h_px = arena_h_m * 0.5 * self.effective_ppm();
+        let (top_limit, bottom_limit) = match self.aspect {
+            AspectRatio::Vertical9x16 if has_chamfered_square(arena) => (516.0, 1400.0),
+            AspectRatio::Vertical9x16 => (450.0, 1400.0),
+            AspectRatio::Widescreen16x9 if has_top_banner => (150.0, self.height_px - 48.0),
+            AspectRatio::Widescreen16x9 => (118.0, self.height_px - 48.0),
+        };
+        let min_dy = top_limit - (self.screen_center_px[1] - half_h_px);
+        let max_dy = bottom_limit - (self.screen_center_px[1] + half_h_px);
+        combined_y = if min_dy <= max_dy {
+            combined_y.clamp(min_dy, max_dy)
+        } else {
+            f32::midpoint(min_dy, max_dy)
+        };
+        self.shake_offset_px = [combined_x, combined_y];
+    }
+
     /// Converts a world-space position in meters (`+Y` up) to screen pixels (`+Y` down).
     #[must_use]
     pub fn world_to_screen_px(self, world_m: [f32; 2]) -> [f32; 2] {

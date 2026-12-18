@@ -11,6 +11,7 @@ pub mod error;
 pub mod export;
 pub mod fx;
 pub mod gpu;
+pub mod hitstop;
 pub mod mesh;
 pub mod palette;
 pub mod procedural_sfx;
@@ -41,6 +42,14 @@ pub use export::{
 };
 pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};
+pub use hitstop::{
+    ExpandedTimeline, HitstopPlanEntry, HitstopStats, HitstopTier, HitstopTrigger,
+    build_expanded_timeline, classify_tick_hitstop, plan_match_hitstop,
+};
+pub use palette::{
+    IMPACT_FLASH_IVORY, ORB_CORE_BLACK, OrbPalette, orb_palette_for_weapon, orb_palette_from_hex,
+    resolve_contestant_orb_palettes, resolve_fighter_orb_palette, starter_orb_palette_table,
+};
 pub use procedural_sfx::{MasterBus, SfxKind, SfxParams};
 pub use scene::{
     DEFAULT_HOOK_CALLOUT_DURATION_SECS, HOOK_CALLOUT_FADE_OUT_SECS, HookCalloutOverlay,

@@ -1,0 +1,616 @@
+//! Deterministic, `sim-render`-only tiered hitstop timeline expansion.
+//!
+//! Computes on-screen freeze durations from `sim-core` snapshots without modifying simulation
+//! physics, rules, or `final_state_hash`:
+//! - `Parry` / weapon clash: `3` frames (`50 ms`)
+//! - `Normal` hit: `4` frames (`67 ms`)
+//! - `Heavy` / high-speed / Ultimate hit: `6` frames (`100 ms`)
+//! - `Ko` / finishing blow: `12` frames (`200 ms`) held *before* the victim shatters & `"KNOCKOUT!"` enters
+//!
+//! For non-KO events, `sim-core`'s built-in `hit_stop_ticks` paused ticks are subtracted so the
+//! perceived on-screen freeze matches the exact target duration instead of double-counting.
+
+use sim_core::{CompiledMatch, MatchConfig, RenderSnapshot, SimEvent, SimulationWorld};
+
+use crate::error::RenderError;
+use crate::export::{
+    DEFAULT_ANNOUNCER_POST_KO_TICKS, DEFAULT_POST_KO_TICKS, compute_pre_contact_start_tick,
+};
+
+/// Minimum impact damage classified as a [`HitstopTier::Heavy`] hit (matches `HEAVY_CRIT_DAMAGE`).
+pub const HEAVY_HIT_DAMAGE: f32 = 18.0;
+/// Minimum relative fighter speed (`m/s`) at impact classified as [`HitstopTier::Heavy`].
+pub const HEAVY_HIT_REL_SPEED: f32 = 22.0;
+/// Minimum projectile damage required to trigger a hitstop freeze (keeps rapid chip volleys snappy).
+pub const PROJECTILE_HITSTOP_MIN_DAMAGE: f32 = 10.0;
+/// Minimum hazard damage required to trigger a short hitstop freeze.
+pub const HAZARD_HITSTOP_MIN_DAMAGE: f32 = 8.0;
+
+/// Target perceived freeze frames for a weapon-vs-weapon parry (`50 ms` @ 60 FPS).
+pub const PARRY_HITSTOP_FRAMES: u32 = 3;
+/// Target perceived freeze frames for a normal weapon hit (`67 ms` @ 60 FPS).
+pub const NORMAL_HITSTOP_FRAMES: u32 = 4;
+/// Target perceived freeze frames for a heavy, high-speed, or Ultimate hit (`100 ms` @ 60 FPS).
+pub const HEAVY_HITSTOP_FRAMES: u32 = 6;
+/// Target pre-shatter freeze frames for a KO finishing blow (`200 ms` @ 60 FPS).
+pub const KO_HITSTOP_FRAMES: u32 = 12;
+
+/// Coalesced impact severity tier for one 60 Hz simulation tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum HitstopTier {
+    /// No hitstop triggered on this tick.
+    #[default]
+    None,
+    /// Quick crisp blade clash / heavy hazard bounce (`3` frames).
+    Parry,
+    /// Standard melee or heavy-projectile hit (`4` frames).
+    Normal,
+    /// High-damage, high-speed, or active-Ultimate hit (`6` frames).
+    Heavy,
+    /// Finishing blow that eliminates a fighter (`12` pre-shatter hold frames).
+    Ko,
+}
+
+impl HitstopTier {
+    /// Target on-screen freeze length in 60 Hz frames.
+    #[must_use]
+    pub const fn target_frames(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Parry => PARRY_HITSTOP_FRAMES,
+            Self::Normal => NORMAL_HITSTOP_FRAMES,
+            Self::Heavy => HEAVY_HITSTOP_FRAMES,
+            Self::Ko => KO_HITSTOP_FRAMES,
+        }
+    }
+
+    /// Number of initial rendered frames the victim flashes solid ivory (`IMPACT_FLASH_IVORY`).
+    #[must_use]
+    pub const fn solid_flash_frames(self) -> u16 {
+        match self {
+            Self::None | Self::Parry => 0,
+            Self::Normal => 2,
+            Self::Heavy | Self::Ko => 3,
+        }
+    }
+
+    /// Deterministic victim micro-jitter amplitude in screen pixels during hitstop.
+    #[must_use]
+    pub const fn jitter_amp_px(self) -> f32 {
+        match self {
+            Self::None | Self::Parry => 0.0,
+            Self::Normal => 3.5,
+            Self::Heavy => 4.5,
+            Self::Ko => 5.0,
+        }
+    }
+
+    /// Directional camera punch magnitude in screen pixels along the blow vector.
+    #[must_use]
+    pub const fn camera_punch_px(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Parry => 4.0,
+            Self::Normal => 5.5,
+            Self::Heavy => 7.0,
+            Self::Ko => 8.0,
+        }
+    }
+
+    /// Subtle camera micro-zoom multiplier (reserved for `Heavy` and `Ko` impacts).
+    #[must_use]
+    pub const fn camera_zoom_mult(self) -> f32 {
+        match self {
+            Self::None | Self::Parry | Self::Normal => 1.0,
+            Self::Heavy => 1.018,
+            Self::Ko => 1.025,
+        }
+    }
+
+    /// Returns `true` when this tier represents a damaging hit (`Normal`, `Heavy`, or `Ko`).
+    #[must_use]
+    pub const fn is_hit(self) -> bool {
+        matches!(self, Self::Normal | Self::Heavy | Self::Ko)
+    }
+}
+
+/// Coalesced winning hitstop event selected from a single simulation tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitstopTrigger {
+    /// Winning maximum severity tier (same-tick events never sum).
+    pub tier: HitstopTier,
+    /// Victim contestant ID to jitter & flash (`None` for neutral weapon parries).
+    pub victim_id: Option<String>,
+    /// Attacking contestant ID, when applicable.
+    pub attacker_id: Option<String>,
+    /// Normalized world-space impulse direction (`attacker -> victim`, `+Y` up).
+    pub impact_dir: [f32; 2],
+    /// World-space contact point in meters.
+    pub contact_pos: [f32; 2],
+    /// Damage magnitude associated with this trigger (`0.0` for parries).
+    pub damage: f32,
+}
+
+impl Default for HitstopTrigger {
+    fn default() -> Self {
+        Self {
+            tier: HitstopTier::None,
+            victim_id: None,
+            attacker_id: None,
+            impact_dir: [1.0, 0.0],
+            contact_pos: [0.0, 0.0],
+            damage: 0.0,
+        }
+    }
+}
+
+/// Lightweight per-tick record retained during Pass 1 to expand the timeline without cloning full snapshots.
+#[derive(Debug, Clone)]
+pub(crate) struct SimTickRecord {
+    pub(crate) sim_index: u64,
+    pub(crate) core_hit_stop_ticks: u32,
+    pub(crate) trigger: HitstopTrigger,
+}
+
+/// Schedule entry mapping one retained simulation tick to its expanded 60 FPS render frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitstopPlanEntry {
+    /// Zero-based simulation step index (`0..sim_total_frames`).
+    pub sim_index: u64,
+    /// Zero-based output render frame where this tick begins.
+    pub start_render_frame: u64,
+    /// Number of extra duplicated hold frames inserted for this tick.
+    pub extra_holds: u32,
+    /// When `true`, `extra_holds` pre-shatter freeze frames play *before* the single shatter frame.
+    pub is_ko_split: bool,
+    /// Coalesced hitstop trigger for this tick.
+    pub trigger: HitstopTrigger,
+}
+
+/// Aggregate hitstop telemetry for a rendered match segment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HitstopStats {
+    /// Count of coalesced `Parry`-tier ticks inside the rendered window.
+    pub parry_events: u32,
+    /// Count of coalesced `Normal`-tier hit ticks inside the rendered window.
+    pub normal_hit_events: u32,
+    /// Count of coalesced `Heavy`-tier hit ticks inside the rendered window.
+    pub heavy_hit_events: u32,
+    /// Count of coalesced `Ko`-tier ticks inside the rendered window.
+    pub ko_events: u32,
+    /// Total extra hold frames inserted into the output video (`expanded - base`).
+    pub extra_freeze_frames: u64,
+    /// Sum of `target_frames` across all triggered ticks (including `sim-core`'s built-in pause ticks).
+    pub total_effective_freeze_frames: u64,
+    /// Output frame count prior to hitstop expansion.
+    pub base_output_frames: u64,
+    /// Final output frame count after hitstop expansion (drives video, SFX, and announcer length).
+    pub expanded_output_frames: u64,
+}
+
+/// Deterministic expanded 60 FPS render timeline produced from simulation ticks `start_tick..`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpandedTimeline {
+    /// First simulation tick index included in the rendered output.
+    pub start_tick: u64,
+    /// Exact total rendered video frames (always `>= 1`).
+    pub output_frames: u64,
+    /// Output render frame where the KO shatter & `"KNOCKOUT!"` announcer cue fire, if any.
+    pub ko_shatter_frame: Option<u64>,
+    /// Aggregate hitstop statistics for this timeline.
+    pub stats: HitstopStats,
+    entries: Vec<HitstopPlanEntry>,
+}
+
+impl ExpandedTimeline {
+    /// Returns the schedule entry for zero-based simulation index `sim_index`, if inside `start_tick..`.
+    #[must_use]
+    pub fn entry_for_sim_index(&self, sim_index: u64) -> Option<&HitstopPlanEntry> {
+        let offset = usize::try_from(sim_index.checked_sub(self.start_tick)?).ok()?;
+        self.entries.get(offset)
+    }
+
+    /// Returns all ordered schedule entries covering `start_tick..`.
+    #[must_use]
+    pub fn entries(&self) -> &[HitstopPlanEntry] {
+        &self.entries
+    }
+}
+
+/// Classifies all discrete events in `snap` and coalesces them to the single strongest [`HitstopTrigger`].
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn classify_tick_hitstop(
+    prev: Option<&RenderSnapshot>,
+    snap: &RenderSnapshot,
+) -> HitstopTrigger {
+    let mut best = HitstopTrigger::default();
+    if snap.events.is_empty() {
+        return best;
+    }
+
+    // Track the strongest same-tick Impact attacker & damage in case `Eliminated` also fires.
+    let same_tick_impact = snap.events.iter().find_map(|ev| match ev {
+        SimEvent::Impact {
+            attacker_id,
+            damage,
+            ..
+        } => Some((attacker_id.as_str(), *damage)),
+        _ => None,
+    });
+
+    for event in &snap.events {
+        let candidate = match event {
+            SimEvent::Eliminated {
+                runner_id,
+                killer_id,
+                position,
+                ..
+            } => {
+                let attacker = killer_id
+                    .as_deref()
+                    .or_else(|| same_tick_impact.map(|(a, _)| a));
+                let damage = same_tick_impact.map_or(0.0, |(_, d)| d);
+                let dir =
+                    attacker.map_or([1.0, 0.0], |a| direction_between(prev, snap, a, runner_id));
+                HitstopTrigger {
+                    tier: HitstopTier::Ko,
+                    victim_id: Some(runner_id.clone()),
+                    attacker_id: attacker.map(str::to_owned),
+                    impact_dir: dir,
+                    contact_pos: *position,
+                    damage: sanitize_nonneg(damage),
+                }
+            }
+            SimEvent::Impact {
+                attacker_id,
+                defender_id,
+                damage,
+                position,
+                ..
+            } => {
+                let dmg = sanitize_nonneg(*damage);
+                let att_ult = is_ultimate_active(prev, snap, attacker_id);
+                let rel_speed = relative_speed(prev, snap, attacker_id, defender_id);
+                let tier = if dmg >= HEAVY_HIT_DAMAGE || att_ult || rel_speed >= HEAVY_HIT_REL_SPEED
+                {
+                    HitstopTier::Heavy
+                } else {
+                    HitstopTier::Normal
+                };
+                HitstopTrigger {
+                    tier,
+                    victim_id: Some(defender_id.clone()),
+                    attacker_id: Some(attacker_id.clone()),
+                    impact_dir: direction_between(prev, snap, attacker_id, defender_id),
+                    contact_pos: *position,
+                    damage: dmg,
+                }
+            }
+            SimEvent::ProjectileHit {
+                owner_id,
+                target_id,
+                damage,
+                position,
+                ..
+            } => {
+                let dmg = sanitize_nonneg(*damage);
+                let tier = if dmg >= HEAVY_HIT_DAMAGE {
+                    HitstopTier::Heavy
+                } else if dmg >= PROJECTILE_HITSTOP_MIN_DAMAGE {
+                    HitstopTier::Normal
+                } else {
+                    HitstopTier::None
+                };
+                HitstopTrigger {
+                    tier,
+                    victim_id: (tier != HitstopTier::None).then(|| target_id.clone()),
+                    attacker_id: Some(owner_id.clone()),
+                    impact_dir: direction_between(prev, snap, owner_id, target_id),
+                    contact_pos: *position,
+                    damage: dmg,
+                }
+            }
+            SimEvent::HazardHit {
+                runner_id,
+                damage,
+                position,
+                ..
+            } => {
+                let dmg = sanitize_nonneg(*damage);
+                let tier = if dmg >= HAZARD_HITSTOP_MIN_DAMAGE {
+                    HitstopTier::Parry
+                } else {
+                    HitstopTier::None
+                };
+                HitstopTrigger {
+                    tier,
+                    victim_id: (tier != HitstopTier::None).then(|| runner_id.clone()),
+                    attacker_id: None,
+                    impact_dir: normalize_or_default([position[0], position[1]]),
+                    contact_pos: *position,
+                    damage: dmg,
+                }
+            }
+            SimEvent::Parry {
+                first_id,
+                second_id,
+                position,
+                ..
+            } => HitstopTrigger {
+                tier: HitstopTier::Parry,
+                victim_id: None,
+                attacker_id: None,
+                impact_dir: direction_between(prev, snap, first_id, second_id),
+                contact_pos: *position,
+                damage: 0.0,
+            },
+            SimEvent::WallBounce { .. }
+            | SimEvent::UltimateActivated { .. }
+            | SimEvent::UltimateEnded { .. }
+            | SimEvent::ProjectileSpawned { .. } => continue,
+        };
+
+        if candidate.tier > best.tier
+            || (candidate.tier == best.tier && candidate.damage > best.damage)
+        {
+            best = candidate;
+        }
+    }
+
+    best
+}
+
+/// Builds an [`ExpandedTimeline`] from an ordered slice of per-tick snapshots starting at `start_tick`.
+#[must_use]
+pub fn build_expanded_timeline(
+    snapshots: &[RenderSnapshot],
+    start_tick: u64,
+    ko_tick: Option<u64>,
+) -> ExpandedTimeline {
+    let mut records = Vec::with_capacity(snapshots.len());
+    let mut prev: Option<&RenderSnapshot> = None;
+    for (idx, snap) in snapshots.iter().enumerate() {
+        records.push(SimTickRecord {
+            sim_index: idx as u64,
+            core_hit_stop_ticks: snap.hit_stop_ticks,
+            trigger: classify_tick_hitstop(prev, snap),
+        });
+        prev = Some(snap);
+    }
+    build_expanded_timeline_from_records(&records, start_tick, ko_tick)
+}
+
+pub(crate) fn build_expanded_timeline_from_records(
+    records: &[SimTickRecord],
+    start_tick: u64,
+    ko_tick: Option<u64>,
+) -> ExpandedTimeline {
+    let total_sim = records.len() as u64;
+    let clamped_start = start_tick.min(total_sim.saturating_sub(1));
+    let start_usize = usize::try_from(clamped_start).unwrap_or(0);
+    let slice = records.get(start_usize..).unwrap_or(&[]);
+
+    let mut entries = Vec::with_capacity(slice.len());
+    let mut stats = HitstopStats {
+        base_output_frames: (slice.len() as u64).max(1),
+        ..HitstopStats::default()
+    };
+    let mut cursor: u64 = 0;
+    let mut ko_shatter_frame: Option<u64> = None;
+
+    for rec in slice {
+        let tier = rec.trigger.tier;
+        let is_ko_split = tier == HitstopTier::Ko;
+        let target = tier.target_frames();
+        let core_hold = if is_ko_split {
+            0
+        } else {
+            rec.core_hit_stop_ticks
+        };
+        let extra_holds = target.saturating_sub(core_hold);
+
+        match tier {
+            HitstopTier::None => {}
+            HitstopTier::Parry => stats.parry_events = stats.parry_events.saturating_add(1),
+            HitstopTier::Normal => {
+                stats.normal_hit_events = stats.normal_hit_events.saturating_add(1);
+            }
+            HitstopTier::Heavy => {
+                stats.heavy_hit_events = stats.heavy_hit_events.saturating_add(1);
+            }
+            HitstopTier::Ko => stats.ko_events = stats.ko_events.saturating_add(1),
+        }
+        stats.total_effective_freeze_frames = stats
+            .total_effective_freeze_frames
+            .saturating_add(u64::from(target));
+        stats.extra_freeze_frames = stats
+            .extra_freeze_frames
+            .saturating_add(u64::from(extra_holds));
+
+        let start_render_frame = cursor;
+        if ko_tick == Some(rec.sim_index) {
+            ko_shatter_frame = Some(if is_ko_split {
+                start_render_frame.saturating_add(u64::from(extra_holds))
+            } else {
+                start_render_frame
+            });
+        }
+
+        entries.push(HitstopPlanEntry {
+            sim_index: rec.sim_index,
+            start_render_frame,
+            extra_holds,
+            is_ko_split,
+            trigger: rec.trigger.clone(),
+        });
+        cursor = cursor
+            .saturating_add(1)
+            .saturating_add(u64::from(extra_holds));
+    }
+
+    let output_frames = cursor.max(1);
+    stats.expanded_output_frames = output_frames;
+    ExpandedTimeline {
+        start_tick: clamped_start,
+        output_frames,
+        ko_shatter_frame,
+        stats,
+        entries,
+    }
+}
+
+/// Runs a fast headless simulation pass (no GPU or `FFmpeg`) to compute the bit-identical
+/// `final_state_hash` and expanded [`ExpandedTimeline`] for `config` and `seed`.
+///
+/// # Errors
+/// Returns [`RenderError`] if `config` fails compilation or world initialization.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn plan_match_hitstop(
+    config: &MatchConfig,
+    seed: u64,
+    max_ticks: Option<u64>,
+    pre_contact_lead_secs: Option<f32>,
+    post_ko_secs: Option<f32>,
+) -> Result<(String, ExpandedTimeline), RenderError> {
+    let compiled = CompiledMatch::try_new(config)?;
+    let mut world = SimulationWorld::from_compiled(&compiled, seed)?;
+    let limit = max_ticks.unwrap_or_else(|| {
+        let secs = if config.max_duration_secs.is_finite() && config.max_duration_secs > 0.0 {
+            config.max_duration_secs
+        } else {
+            60.0
+        };
+        (secs * 60.0).round().max(1.0) as u64
+    });
+    let effective_post_ko = post_ko_secs.map_or(DEFAULT_POST_KO_TICKS, |secs| {
+        if secs.is_finite() && secs >= 0.0 {
+            (f64::from(secs) * 60.0).round() as u64
+        } else {
+            DEFAULT_ANNOUNCER_POST_KO_TICKS
+        }
+    });
+
+    let mut records = Vec::new();
+    let mut prev = world.snapshot();
+    let mut last_combat = prev.clone();
+    let mut first_contact: Option<u64> = None;
+    let mut ko_tick: Option<u64> = None;
+    let mut remaining_tail: Option<u64> = None;
+    let mut final_hash: Option<String> = None;
+
+    for sim_index in 0..limit {
+        let snap = world.step_tick();
+        if first_contact.is_none()
+            && snap.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    SimEvent::Parry { .. }
+                        | SimEvent::Impact { .. }
+                        | SimEvent::ProjectileHit { .. }
+                )
+            })
+        {
+            first_contact = Some(sim_index);
+        }
+        if remaining_tail.is_none() {
+            last_combat = snap.clone();
+        }
+        records.push(SimTickRecord {
+            sim_index,
+            core_hit_stop_ticks: snap.hit_stop_ticks,
+            trigger: classify_tick_hitstop(Some(&prev), &snap),
+        });
+        prev = snap;
+
+        if let Some(ref mut tail) = remaining_tail {
+            if *tail == 0 {
+                break;
+            }
+            *tail -= 1;
+        } else if prev.stats.is_finished {
+            ko_tick = Some(sim_index);
+            final_hash = Some(last_combat.state_hash_sha256());
+            if effective_post_ko == 0 {
+                break;
+            }
+            remaining_tail = Some(effective_post_ko.saturating_sub(1));
+        }
+    }
+
+    if let Some(tail_left) = remaining_tail {
+        for _ in 0..tail_left {
+            let sim_index = records.len() as u64;
+            let snap = world.step_tick();
+            records.push(SimTickRecord {
+                sim_index,
+                core_hit_stop_ticks: snap.hit_stop_ticks,
+                trigger: classify_tick_hitstop(Some(&prev), &snap),
+            });
+            prev = snap;
+        }
+    }
+
+    let hash = final_hash.unwrap_or_else(|| last_combat.state_hash_sha256());
+    let start_tick = compute_pre_contact_start_tick(first_contact, pre_contact_lead_secs);
+    let timeline = build_expanded_timeline_from_records(&records, start_tick, ko_tick);
+    Ok((hash, timeline))
+}
+
+fn find_body<'a>(snap: &'a RenderSnapshot, id: &str) -> Option<&'a sim_core::BodySnapshot> {
+    snap.bodies.iter().find(|b| b.id == id)
+}
+
+fn is_ultimate_active(prev: Option<&RenderSnapshot>, snap: &RenderSnapshot, id: &str) -> bool {
+    let now = find_body(snap, id).is_some_and(|b| b.ultimate_active_ticks > 0);
+    let before = prev
+        .and_then(|p| find_body(p, id))
+        .is_some_and(|b| b.ultimate_active_ticks > 0);
+    now || before
+}
+
+fn relative_speed(
+    prev: Option<&RenderSnapshot>,
+    snap: &RenderSnapshot,
+    a_id: &str,
+    b_id: &str,
+) -> f32 {
+    let pair = prev
+        .and_then(|p| Some((find_body(p, a_id)?, find_body(p, b_id)?)))
+        .filter(|(a, b)| !a.eliminated && !b.eliminated)
+        .or_else(|| Some((find_body(snap, a_id)?, find_body(snap, b_id)?)));
+    let Some((a, b)) = pair else {
+        return 0.0;
+    };
+    let dvx = a.velocity[0] - b.velocity[0];
+    let dvy = a.velocity[1] - b.velocity[1];
+    sanitize_nonneg(dvx.hypot(dvy))
+}
+
+fn direction_between(
+    prev: Option<&RenderSnapshot>,
+    snap: &RenderSnapshot,
+    from_id: &str,
+    to_id: &str,
+) -> [f32; 2] {
+    let pair = prev
+        .and_then(|p| Some((find_body(p, from_id)?, find_body(p, to_id)?)))
+        .or_else(|| Some((find_body(snap, from_id)?, find_body(snap, to_id)?)));
+    let Some((a, b)) = pair else {
+        return [1.0, 0.0];
+    };
+    normalize_or_default([b.position[0] - a.position[0], b.position[1] - a.position[1]])
+}
+
+fn normalize_or_default(v: [f32; 2]) -> [f32; 2] {
+    let len = v[0].hypot(v[1]);
+    if len.is_finite() && len > 1e-4 {
+        [v[0] / len, v[1] / len]
+    } else {
+        [1.0, 0.0]
+    }
+}
+
+fn sanitize_nonneg(x: f32) -> f32 {
+    if x.is_finite() && x > 0.0 { x } else { 0.0 }
+}

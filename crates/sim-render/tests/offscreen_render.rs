@@ -755,12 +755,18 @@ fn double_ultimate_emits_accented_shock_rings_without_arena_text_and_keeps_safe_
     assert!(fx.callouts.iter().any(|c| c.text == "PARRY!"));
     assert!(fx.callouts.iter().any(|c| c.text == "-18"));
 
-    // Verify 2 distinct contestant-accented shock rings were spawned for the double ultimate.
-    let accent_rings: Vec<_> = fx.rings.iter().filter_map(|r| r.accent_color).collect();
+    // Verify 2 distinct contestant-accented outer shock rings (`max_ttl == 22`) were spawned for the
+    // double ultimate (separate from the shorter ivory/accent impact shockwave rings on `Impact`).
+    let accent_rings: Vec<_> = fx
+        .rings
+        .iter()
+        .filter(|r| r.max_ttl == 22)
+        .filter_map(|r| r.accent_color)
+        .collect();
     assert_eq!(
         accent_rings.len(),
         2,
-        "expected 2 contestant-accented shock rings"
+        "expected 2 contestant-accented ultimate shock rings"
     );
     assert_ne!(
         accent_rings[0], accent_rings[1],

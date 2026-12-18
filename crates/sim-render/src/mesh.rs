@@ -7,7 +7,7 @@ use sim_core::WeaponArchetype;
 use crate::camera::Camera2D;
 use crate::palette::{
     ARENA_BRONZE_GUARD, ARENA_IMPACT_DUST, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
-    ARENA_IRON_HIGHLIGHT, ARENA_LEATHER_GRIP, LinearColor, ON_SURFACE, PRIMARY,
+    ARENA_IRON_HIGHLIGHT, ARENA_LEATHER_GRIP, IMPACT_FLASH_IVORY, LinearColor, ON_SURFACE, PRIMARY,
 };
 
 /// Byte stride of a single vertex (`position: [f32; 2]` + `color: [f32; 4]`).
@@ -1160,6 +1160,51 @@ impl MeshBuilder {
         }
     }
 
+    /// Draws an open circular arc ring slice in world meters between `start_angle` and `end_angle`
+    /// radians (used for crisp top-left cel-shaded specular highlights on fighter orb rings).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_arc_ring(
+        &mut self,
+        cam: Camera2D,
+        center_m: [f32; 2],
+        inner_r_m: f32,
+        outer_r_m: f32,
+        start_angle: f32,
+        end_angle: f32,
+        segments: u16,
+        color: LinearColor,
+    ) {
+        let segs = segments.max(2);
+        let span = end_angle - start_angle;
+        if outer_r_m <= inner_r_m || outer_r_m <= 0.0 || span.abs() <= 1e-4 {
+            return;
+        }
+        let first = self.vertex_count;
+        for i in 0..=segs {
+            let t = f32::from(i) / f32::from(segs);
+            let angle = start_angle + span * t;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let inner = [
+                center_m[0] + cos_a * inner_r_m,
+                center_m[1] + sin_a * inner_r_m,
+            ];
+            let outer = [
+                center_m[0] + cos_a * outer_r_m,
+                center_m[1] + sin_a * outer_r_m,
+            ];
+            self.push_ndc_vertex(cam.world_to_ndc(inner), color);
+            self.push_ndc_vertex(cam.world_to_ndc(outer), color);
+        }
+        for i in 0..u32::from(segs) {
+            let i0 = first + i * 2;
+            let o0 = i0 + 1;
+            let i1 = i0 + 2;
+            let o1 = i0 + 3;
+            self.push_triangle(i0, o0, o1);
+            self.push_triangle(i0, o1, i1);
+        }
+    }
+
     /// Draws a rotated rectangle in world meters centered at `center_m`.
     pub fn push_world_oriented_rect(
         &mut self,
@@ -1237,9 +1282,9 @@ impl MeshBuilder {
         self.push_triangle(idx[0], idx[2], idx[3]);
     }
 
-    /// Draws a slender curved Demon Katana blade with exposed kashira pommel, wrapped tsuka grip,
-    /// and forged gold tsuba handguard outside the fighter ball rim (`start_offset_m = body_radius`),
-    /// extending its blade tip to `start_offset_m + length_m` to match the physics hitbox.
+    /// Draws a long, slender single-edge curved Demon Katana with a snug kashira pommel, compact
+    /// wrapped tsuka grip, sleek forged-gold tsuba tucked tightly against the orb's outer ink rim
+    /// (`start_offset_m + 0.09`), bright `hamon` cutting-edge gleam, and sharp `kissaki` tip.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn push_world_katana_blade(
         &mut self,
@@ -1258,33 +1303,32 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.075_f32;
-        let slim_ht = (half_thick_m * 0.80).max(0.058);
+        let outline = 0.044_f32;
+        let slim_ht = (half_thick_m * 0.56).clamp(0.036, 0.048);
 
-        // Anchor hilt cleanly at the outer ink rim of the runner ball (`body_r + 0.09`).
+        // Tuck hilt & tsuba tightly against the outer ink rim (`body_r + 0.09`) so the steel blade
+        // dominates the silhouette instead of reading like a thick-hilted dagger.
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
-        let grip_len = (length_m * 0.17).clamp(0.24, 0.34);
-        let x_kashira = x_rim + 0.035;
-        let x_tsuba = (x_kashira + grip_len).min(x_tip - 0.30);
+        let grip_len = (length_m * 0.088).clamp(0.145, 0.21);
+        let x_kashira = x_rim + 0.014;
+        let x_tsuba = (x_kashira + grip_len).min(x_tip - 0.35);
         let grip_cx = f32::midpoint(x_kashira, x_tsuba);
-        let grip_half_len = ((x_tsuba - x_kashira) * 0.5).max(0.08);
-        let grip_ht = (slim_ht * 1.12).max(0.068);
-        let tsuba_half_len = 0.052_f32;
-        let tsuba_half_span = (slim_ht * 2.85).clamp(0.18, 0.25);
+        let grip_half_len = ((x_tsuba - x_kashira) * 0.5).max(0.06);
+        let grip_ht = (slim_ht * 1.16).max(0.052);
+        let tsuba_half_len = 0.030_f32;
+        let tsuba_half_span = (slim_ht * 3.65).clamp(0.155, 0.195);
 
-        let x_blade_start = x_tsuba + 0.03;
-        let blade_span = (x_tip - x_blade_start).max(0.20);
-        let x_mid = x_blade_start + blade_span * 0.56;
-        let curve_mid = slim_ht * 0.65;
-        let curve_tip = slim_ht * 2.05;
+        let x_blade_start = x_tsuba + 0.018;
+        let blade_span = (x_tip - x_blade_start).max(0.24);
+        let curve_tip = (slim_ht * 3.40).clamp(0.13, 0.22);
 
-        // 1. Dark ink silhouette for kashira, wrapped tsuka grip, tsuba, and curved blade.
+        // 1. Crisp dark ink silhouette for kashira, tsuka grip, sleek tsuba, and curved blade.
         self.push_world_oriented_rect(
             cam,
             to_world(x_kashira, 0.0),
-            0.05 + outline,
-            grip_ht * 1.18 + outline,
+            0.032 + outline,
+            grip_ht * 1.14 + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
@@ -1304,19 +1348,21 @@ impl MeshBuilder {
             angle_rad,
             ARENA_INK_OUTLINE,
         );
-        self.push_world_curved_blade_poly(
+        self.push_world_katana_strip(
             cam,
-            to_world,
-            x_blade_start - 0.02,
-            x_mid,
-            x_tip + outline * 1.05,
-            slim_ht + outline,
-            curve_mid,
+            &to_world,
+            x_blade_start - 0.016,
+            blade_span + 0.016 + outline * 1.15,
+            slim_ht,
             curve_tip,
+            -1.0,
+            1.0,
+            outline,
+            1.0,
             ARENA_INK_OUTLINE,
         );
 
-        // 2. Dark leather tsuka grip with subtle wrap bands, bronze kashira, and forged gold tsuba.
+        // 2. Compact leather tsuka grip with fine accent wraps, bronze kashira, and gold tsuba.
         self.push_world_oriented_rect(
             cam,
             to_world(grip_cx, 0.0),
@@ -1325,13 +1371,13 @@ impl MeshBuilder {
             angle_rad,
             ARENA_LEATHER_GRIP,
         );
-        for frac in [0.30_f32, 0.68_f32] {
+        for frac in [0.32_f32, 0.68_f32] {
             let wrap_x = x_kashira + (x_tsuba - x_kashira) * frac;
             self.push_world_oriented_rect(
                 cam,
                 to_world(wrap_x, 0.0),
-                0.024,
-                grip_ht * 0.96,
+                0.014,
+                grip_ht * 0.92,
                 angle_rad,
                 accent,
             );
@@ -1339,8 +1385,8 @@ impl MeshBuilder {
         self.push_world_oriented_rect(
             cam,
             to_world(x_kashira, 0.0),
-            0.045,
-            grip_ht * 1.12,
+            0.028,
+            grip_ht * 1.08,
             angle_rad,
             ARENA_BRONZE_GUARD,
         );
@@ -1355,64 +1401,115 @@ impl MeshBuilder {
         self.push_world_oriented_rect(
             cam,
             to_world(x_tsuba, 0.0),
-            tsuba_half_len * 0.55,
-            tsuba_half_span * 0.52,
+            tsuba_half_len * 0.50,
+            tsuba_half_span * 0.42,
             angle_rad,
             accent,
         );
 
-        // 3. Curved silver-white katana blade + accent spine ridge reaching exact physical `x_tip`.
-        self.push_world_curved_blade_poly(
+        // 3. Smooth multi-segment curved single-edge katana blade:
+        //    tempered steel base -> subtle `ji` flat -> sleek `mune` accent spine -> bright `hamon` edge.
+        self.push_world_katana_strip(
             cam,
-            to_world,
+            &to_world,
             x_blade_start,
-            x_mid,
-            x_tip,
+            blade_span,
             slim_ht,
-            curve_mid,
             curve_tip,
+            -1.0,
+            1.0,
+            0.0,
+            1.0,
             ON_SURFACE,
         );
-        self.push_world_curved_blade_poly(
+        self.push_world_katana_strip(
             cam,
-            to_world,
-            x_blade_start + 0.02,
-            x_mid,
-            (x_tip - 0.10).max(x_blade_start + 0.10),
-            slim_ht * 0.44,
-            curve_mid - slim_ht * 0.44,
-            curve_tip - slim_ht * 0.44,
+            &to_world,
+            x_blade_start + 0.01,
+            (blade_span - 0.01).max(0.10),
+            slim_ht,
+            curve_tip,
+            0.02,
+            0.96,
+            0.0,
+            0.92,
+            ARENA_IRON_HIGHLIGHT,
+        );
+        self.push_world_katana_strip(
+            cam,
+            &to_world,
+            x_blade_start + 0.015,
+            (blade_span - 0.015).max(0.10),
+            slim_ht,
+            curve_tip,
+            0.42,
+            0.96,
+            0.0,
+            0.88,
             accent,
+        );
+        self.push_world_katana_strip(
+            cam,
+            &to_world,
+            x_blade_start + 0.01,
+            (blade_span - 0.01).max(0.10),
+            slim_ht,
+            curve_tip,
+            -0.98,
+            -0.26,
+            0.0,
+            0.99,
+            IMPACT_FLASH_IVORY,
         );
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_world_curved_blade_poly(
+    fn push_world_katana_strip(
         &mut self,
         cam: Camera2D,
-        to_world: impl Fn(f32, f32) -> [f32; 2],
+        to_world: &impl Fn(f32, f32) -> [f32; 2],
         x0: f32,
-        x_mid: f32,
-        x_tip: f32,
-        ht: f32,
-        curve_mid: f32,
+        span: f32,
+        slim_ht: f32,
         curve_tip: f32,
+        lo_frac: f32,
+        hi_frac: f32,
+        pad_m: f32,
+        t_max: f32,
         color: LinearColor,
     ) {
-        let pts = [
-            to_world(x0, -ht),
-            to_world(x_mid, -ht * 0.90 + curve_mid),
-            to_world(x_tip, curve_tip),
-            to_world(x_mid, ht * 0.90 + curve_mid),
-            to_world(x0, ht),
-        ];
-        let mut idx = [0_u32; 5];
-        for (slot, pt) in idx.iter_mut().zip(pts) {
-            *slot = self.push_ndc_vertex(cam.world_to_ndc(pt), color);
+        const SEGS: usize = 8;
+        let first = self.vertex_count;
+        for i in 0..=SEGS {
+            #[allow(clippy::cast_precision_loss)]
+            let t = ((i as f32) / (SEGS as f32)) * t_max.clamp(0.05, 1.0);
+            let x = x0 + span * t;
+            let sori = t.powf(1.85) * curve_tip;
+            // Gentle distal taper followed by a sharp swept single-edge `kissaki` tip after 0.80.
+            let (base_lo, base_hi) = if t <= 0.80 {
+                let w = slim_ht * (1.0 - 0.16 * (t / 0.80));
+                (-w, w)
+            } else {
+                let u = ((t - 0.80) / 0.20).clamp(0.0, 1.0);
+                let w_hi = slim_ht * 0.84 * (1.0 - u);
+                let w_lo = slim_ht * 0.84 * (-1.0 + 2.0 * u * u).min(1.0 - u);
+                (w_lo, w_hi)
+            };
+            let half = (base_hi - base_lo) * 0.5;
+            let mid = f32::midpoint(base_lo, base_hi);
+            let y_lo = sori + mid + half * lo_frac - pad_m * (1.0 - 0.35 * t);
+            let y_hi = sori + mid + half * hi_frac + pad_m * (1.0 - 0.35 * t);
+            self.push_ndc_vertex(cam.world_to_ndc(to_world(x, y_lo)), color);
+            self.push_ndc_vertex(cam.world_to_ndc(to_world(x, y_hi)), color);
         }
-        self.push_triangle(idx[0], idx[1], idx[3]);
-        self.push_triangle(idx[0], idx[3], idx[4]);
-        self.push_triangle(idx[1], idx[2], idx[3]);
+        for i in 0..u32::try_from(SEGS).unwrap_or(8) {
+            let i0 = first + i * 2;
+            let o0 = i0 + 1;
+            let i1 = i0 + 2;
+            let o1 = i0 + 3;
+            self.push_triangle(i0, o0, o1);
+            self.push_triangle(i0, o1, i1);
+        }
     }
 
     /// Draws a broad, heavy Dragon Slayer greatsword with exposed pommel, leather grip, prominent
@@ -2322,6 +2419,59 @@ impl MeshBuilder {
         self.push_world_quad_gradient(cam, right_outline, [ARENA_INK_OUTLINE; 4]);
         self.push_world_quad_gradient(cam, left_white, [ON_SURFACE; 4]);
         self.push_world_quad_gradient(cam, right_white, [ON_SURFACE; 4]);
+    }
+
+    /// Draws crisp dark-ink squinted `> <` flinch eyes inside a solid-ivory impact-flashing orb
+    /// during the initial 2–3 frames of a hit so the expression remains readable over bright ivory.
+    pub fn push_world_kurok_flinch_eyes(
+        &mut self,
+        cam: Camera2D,
+        center_m: [f32; 2],
+        body_radius_m: f32,
+        look_offset_m: [f32; 2],
+    ) {
+        let r = body_radius_m;
+        let ox = center_m[0] + look_offset_m[0];
+        let oy = center_m[1] + look_offset_m[1];
+        let eye_dx = r * 0.28;
+        let eye_y = oy - r * 0.02;
+        let half_w = r * 0.16;
+        let half_h = r * 0.12;
+        let thick = (r * 0.095).max(0.042);
+
+        // Left `>` chevron.
+        let l_tip = [ox - eye_dx + half_w * 0.7, eye_y];
+        self.push_world_segment(
+            cam,
+            [ox - eye_dx - half_w, eye_y + half_h],
+            l_tip,
+            thick,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_segment(
+            cam,
+            [ox - eye_dx - half_w, eye_y - half_h],
+            l_tip,
+            thick,
+            ARENA_INK_OUTLINE,
+        );
+
+        // Right `<` chevron.
+        let r_tip = [ox + eye_dx - half_w * 0.7, eye_y];
+        self.push_world_segment(
+            cam,
+            [ox + eye_dx + half_w, eye_y + half_h],
+            r_tip,
+            thick,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_segment(
+            cam,
+            [ox + eye_dx + half_w, eye_y - half_h],
+            r_tip,
+            thick,
+            ARENA_INK_OUTLINE,
+        );
     }
 
     /// Draws a world-space line segment with a given thickness in meters.

@@ -21,12 +21,31 @@ use crate::palette::{
     HUD_HP_RED_HIGHLIGHT, HUD_PARCHMENT_INNER_RULE, HUD_PARCHMENT_LIGHT, HUD_PARCHMENT_SHADE,
     HUD_PASSIVE_BG, HUD_PASSIVE_BG_SHADE, HUD_TEAM_LEFT_BLUE, HUD_TEAM_RIGHT_CRIMSON,
     HUD_TRACK_STONE, HUD_TRACK_STONE_SHADE, HUD_ULT_FILL_BASE, HUD_ULT_HIGHLIGHT, HUD_ULT_TIP_GLOW,
-    LinearColor, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, PARCHMENT_SHADOW, PRIMARY, PRIMARY_HOVER,
-    SAFE_ZONE_WARM_DARK, SANDSTONE_MORTAR, SANDSTONE_WARM_MID, SUCCESS, SURFACE_ELEVATED,
-    SURFACE_PANEL, TERTIARY, TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL, parse_hex_or, with_alpha,
+    IMPACT_FLASH_IVORY, LinearColor, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, ORB_CORE_BLACK,
+    OrbPalette, PARCHMENT_SHADOW, PRIMARY, PRIMARY_HOVER, SAFE_ZONE_WARM_DARK, SANDSTONE_MORTAR,
+    SANDSTONE_WARM_MID, SUCCESS, SURFACE_ELEVATED, SURFACE_PANEL, TERTIARY, TEXT_CREAM_LIGHT,
+    TEXT_DARK_CHARCOAL, orb_palette_for_weapon, resolve_contestant_orb_palettes, with_alpha,
 };
 
 const DROP_SHADOW_OFFSET_M: [f32; 2] = [0.22, -0.22];
+
+/// Render-only visual length multiplier for `WeaponArchetype::RapidSlash` (`demon_katana`) so the
+/// slender curved blade reads unmistakably as a katana instead of a dagger (`sim-core` hitbox unchanged).
+pub const KATANA_VISUAL_LENGTH_SCALE: f32 = 1.20;
+
+/// Returns the rendered weapon length in world meters (leaves `sim-core` physics hitboxes untouched).
+#[must_use]
+pub fn weapon_visual_length(
+    archetype: WeaponArchetype,
+    weapon_length: f32,
+    weapon_scale: f32,
+) -> f32 {
+    let base = weapon_length * weapon_scale;
+    match archetype {
+        WeaponArchetype::RapidSlash => base * KATANA_VISUAL_LENGTH_SCALE,
+        _ => base,
+    }
+}
 
 /// Two-line Ultimate banner `[width, height]` in the 9:16 Shorts layout.
 pub const ULTIMATE_BANNER_9X16_SIZE: [f32; 2] = [285.0, 60.0];
@@ -383,16 +402,26 @@ pub fn build_scene_mesh_with_overlays(
     // 3. Stone spawn pits.
     draw_spawn_pits(mesh, cam, arena, &prefab_poses);
 
-    // 4. Offset 2.5D ground drop shadows (cogs, bodies, weapons).
-    draw_drop_shadows(mesh, cam, arena, &prefab_poses, &contestant_map, snapshot);
+    // 4. Offset 2.5D ground drop shadows (cogs, bodies, weapons — follows victim hitstop jitter).
+    draw_drop_shadows(
+        mesh,
+        cam,
+        arena,
+        &prefab_poses,
+        &contestant_map,
+        snapshot,
+        fx,
+    );
 
     // 5. Colosseum outer stone walls & RotatingIronCog hazards.
     draw_arena_walls_and_hazards(mesh, cam, arena, &prefab_poses);
 
-    // 5.5. Semi-transparent 2D weapon arc slash trails (drawn behind balls & blades so ink outlines stay crisp).
-    draw_weapon_slash_trails(mesh, cam, &contestant_map, snapshot, fx);
+    let orb_palettes = resolve_scene_orb_palettes(snapshot, &contestant_map);
 
-    // 6. Active runner bodies & rotating weapons (cel-shaded with dark ink outlines & @kurok2d eyes).
+    // 5.5. Semi-transparent 2D weapon arc slash trails (drawn behind balls & blades so ink outlines stay crisp).
+    draw_weapon_slash_trails(mesh, cam, &contestant_map, &orb_palettes, snapshot, fx);
+
+    // 6. Active runner bodies & rotating weapons (cel-shaded vivid enamel rings, dark core & @kurok2d eyes).
     for body in &snapshot.bodies {
         if body.eliminated {
             continue;
@@ -400,12 +429,26 @@ pub fn build_scene_mesh_with_overlays(
         let Some(cfg) = contestant_map.get(body.id.as_str()) else {
             continue;
         };
-        let is_flashing = fx.hit_flash_by_runner.contains_key(&body.id);
-        draw_runner_and_weapon(mesh, cam, body, cfg, is_flashing, snapshot.tick);
+        let is_solid_flash = fx.solid_flash_by_runner.contains_key(&body.id);
+        let draw_pos = jittered_world_pos(cam, body.position, fx, &body.id);
+        let palette = orb_palettes
+            .get(body.id.as_str())
+            .copied()
+            .unwrap_or_else(|| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex));
+        draw_runner_and_weapon(
+            mesh,
+            cam,
+            body,
+            cfg,
+            draw_pos,
+            palette,
+            is_solid_flash,
+            snapshot.tick,
+        );
     }
 
     // 6.5. Deterministic flat 2D projectiles (`Arrow` & `ArcaneOrb` + short non-neon trails).
-    draw_projectiles(mesh, cam, &contestant_map, snapshot, fx);
+    draw_projectiles(mesh, cam, &contestant_map, &orb_palettes, snapshot, fx);
 
     // 6.75. Bold outlined diegetic HP integers directly beneath alive fighters (above weapons,
     // beneath floating damage popups & HUD so readouts stay legible without covering eyes).
@@ -435,23 +478,38 @@ pub fn build_scene_mesh_with_overlays(
     );
 }
 
+fn resolve_scene_orb_palettes<'a>(
+    snapshot: &'a RenderSnapshot,
+    contestant_map: &BTreeMap<&'a str, &ContestantConfig>,
+) -> BTreeMap<&'a str, OrbPalette> {
+    let ordered = ordered_hud_bodies(snapshot, contestant_map);
+    let ordered_ids: Vec<&str> = ordered.iter().map(|b| b.id.as_str()).collect();
+    resolve_contestant_orb_palettes(&ordered_ids, contestant_map)
+}
+
+fn jittered_world_pos(cam: Camera2D, pos: [f32; 2], fx: &FxState, runner_id: &str) -> [f32; 2] {
+    let [jx, jy] = fx.victim_jitter_px(runner_id);
+    if jx.abs() <= 1e-4 && jy.abs() <= 1e-4 {
+        return pos;
+    }
+    let ppm = cam.effective_ppm().max(1.0);
+    [pos[0] + jx / ppm, pos[1] - jy / ppm]
+}
+
 fn colosseum_side_team_colors(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
 ) -> (LinearColor, LinearColor) {
     let ordered = ordered_hud_bodies(snapshot, contestant_map);
+    let palettes = resolve_scene_orb_palettes(snapshot, contestant_map);
     let left = ordered
         .first()
-        .and_then(|b| contestant_map.get(b.id.as_str()))
-        .map_or(HUD_TEAM_LEFT_BLUE, |c| {
-            parse_hex_or(&c.weapon.color_hex, HUD_TEAM_LEFT_BLUE)
-        });
+        .and_then(|b| palettes.get(b.id.as_str()))
+        .map_or(HUD_TEAM_LEFT_BLUE, |p| p.hud);
     let right = ordered
         .get(1)
-        .and_then(|b| contestant_map.get(b.id.as_str()))
-        .map_or(HUD_TEAM_RIGHT_CRIMSON, |c| {
-            parse_hex_or(&c.weapon.color_hex, HUD_TEAM_RIGHT_CRIMSON)
-        });
+        .and_then(|b| palettes.get(b.id.as_str()))
+        .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| p.hud);
     (left, right)
 }
 
@@ -1578,6 +1636,7 @@ fn draw_drop_shadows(
     prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
+    fx: &FxState,
 ) {
     let shadow_color = with_alpha(ARENA_INK_OUTLINE, 0.28);
 
@@ -1606,18 +1665,28 @@ fn draw_drop_shadows(
         let Some(cfg) = contestant_map.get(body.id.as_str()) else {
             continue;
         };
+        let draw_pos = jittered_world_pos(cam, body.position, fx, &body.id);
         let shadow_pos = [
-            body.position[0] + DROP_SHADOW_OFFSET_M[0],
-            body.position[1] + DROP_SHADOW_OFFSET_M[1],
+            draw_pos[0] + DROP_SHADOW_OFFSET_M[0],
+            draw_pos[1] + DROP_SHADOW_OFFSET_M[1],
         ];
         mesh.push_world_circle(cam, shadow_pos, cfg.weapon.body_radius, 24, shadow_color);
-        let blade_len = cfg.weapon.weapon_length * body.weapon_scale;
+        let blade_len = weapon_visual_length(
+            cfg.weapon.archetype,
+            cfg.weapon.weapon_length,
+            body.weapon_scale,
+        );
+        let shadow_half_t = if cfg.weapon.archetype == WeaponArchetype::RapidSlash {
+            cfg.weapon.weapon_thickness * 0.40
+        } else {
+            cfg.weapon.weapon_thickness * 0.55
+        };
         mesh.push_world_blade(
             cam,
             shadow_pos,
             cfg.weapon.body_radius,
             blade_len,
-            cfg.weapon.weapon_thickness * 0.55,
+            shadow_half_t,
             body.weapon_angle,
             shadow_color,
         );
@@ -1765,6 +1834,7 @@ fn draw_iron_cog(
 /// Uses shortest-arc `(-π, π]` angular interpolation and subdivides fast swings so high angular
 /// velocities produce smooth curved ribbons without jagged triangles.
 #[allow(
+    clippy::too_many_lines,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
@@ -1773,6 +1843,7 @@ fn draw_weapon_slash_trails(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    orb_palettes: &BTreeMap<&str, OrbPalette>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
 ) {
@@ -1790,9 +1861,19 @@ fn draw_weapon_slash_trails(
             continue;
         }
 
-        let accent = parse_hex_or(&cfg.weapon.color_hex, PRIMARY);
+        let pal = orb_palettes
+            .get(body.id.as_str())
+            .copied()
+            .unwrap_or_else(|| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex));
+        let accent = pal.ring;
+        let rim_highlight = pal.highlight;
         let total_segs = (samples.len() - 1) as f32;
-        let inner_r = cfg.weapon.body_radius + 0.34;
+        let inner_r = cfg.weapon.body_radius
+            + if cfg.weapon.archetype == WeaponArchetype::RapidSlash {
+                0.28
+            } else {
+                0.34
+            };
 
         for seg_idx in 0..(samples.len() - 1) {
             let Some(s0) = samples.get(seg_idx) else {
@@ -1806,8 +1887,18 @@ fn draw_weapon_slash_trails(
                 continue;
             }
 
-            let outer_r0 = cfg.weapon.body_radius + cfg.weapon.weapon_length * s0.weapon_scale;
-            let outer_r1 = cfg.weapon.body_radius + cfg.weapon.weapon_length * s1.weapon_scale;
+            let outer_r0 = cfg.weapon.body_radius
+                + weapon_visual_length(
+                    cfg.weapon.archetype,
+                    cfg.weapon.weapon_length,
+                    s0.weapon_scale,
+                );
+            let outer_r1 = cfg.weapon.body_radius
+                + weapon_visual_length(
+                    cfg.weapon.archetype,
+                    cfg.weapon.weapon_length,
+                    s1.weapon_scale,
+                );
             let substeps = ((delta.abs() / 0.14).ceil() as u32).clamp(1, 8);
 
             for sub in 0..substeps {
@@ -1840,9 +1931,9 @@ fn draw_weapon_slash_trails(
                 let outer1 = [p1[0] + cos1 * r1, p1[1] + sin1 * r1];
                 let inner1 = [p1[0] + cos1 * inner_r, p1[1] + sin1 * inner_r];
 
-                // Quadratic fade along tail so leading edge behind blade reads crisp & airy.
-                let alpha0 = (t0 * t0) * 0.34;
-                let alpha1 = (t1 * t1) * 0.38;
+                // Quadratic fade along tail so leading edge behind blade reads crisp & vivid.
+                let alpha0 = (t0 * t0) * 0.36;
+                let alpha1 = (t1 * t1) * 0.44;
 
                 mesh.push_world_quad_gradient(
                     cam,
@@ -1855,19 +1946,19 @@ fn draw_weapon_slash_trails(
                     ],
                 );
 
-                // Subtle bright outer slash arc rim near the blade tip.
-                let rim_r0 = inner_r + (r0 - inner_r) * 0.80;
-                let rim_r1 = inner_r + (r1 - inner_r) * 0.80;
+                // Crisp fighter-tinted bright outer slash arc rim near the blade tip.
+                let rim_r0 = inner_r + (r0 - inner_r) * 0.78;
+                let rim_r1 = inner_r + (r1 - inner_r) * 0.78;
                 let rim_in0 = [p0[0] + cos0 * rim_r0, p0[1] + sin0 * rim_r0];
                 let rim_in1 = [p1[0] + cos1 * rim_r1, p1[1] + sin1 * rim_r1];
                 mesh.push_world_quad_gradient(
                     cam,
                     [rim_in0, outer0, outer1, rim_in1],
                     [
-                        with_alpha(ON_SURFACE, alpha0 * 0.15),
-                        with_alpha(ON_SURFACE, alpha0 * 0.55),
-                        with_alpha(ON_SURFACE, alpha1 * 0.55),
-                        with_alpha(ON_SURFACE, alpha1 * 0.15),
+                        with_alpha(rim_highlight, alpha0 * 0.20),
+                        with_alpha(rim_highlight, alpha0 * 0.78),
+                        with_alpha(rim_highlight, alpha1 * 0.78),
+                        with_alpha(rim_highlight, alpha1 * 0.20),
                     ],
                 );
             }
@@ -1886,18 +1977,28 @@ fn shortest_arc_delta(from_rad: f32, to_rad: f32) -> f32 {
     diff
 }
 
-#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss
+)]
 fn draw_runner_and_weapon(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     body: &BodySnapshot,
     cfg: &ContestantConfig,
-    is_flashing: bool,
+    draw_pos: [f32; 2],
+    palette: OrbPalette,
+    is_solid_flash: bool,
     tick: u64,
 ) {
-    let accent = parse_hex_or(&cfg.weapon.color_hex, PRIMARY);
+    let accent = palette.ring;
     let body_r = cfg.weapon.body_radius;
-    let blade_len = cfg.weapon.weapon_length * body.weapon_scale;
+    let blade_len = weapon_visual_length(
+        cfg.weapon.archetype,
+        cfg.weapon.weapon_length,
+        body.weapon_scale,
+    );
     let blade_half_t = cfg.weapon.weapon_thickness * 0.5;
     let outline_m = 0.09;
 
@@ -1907,23 +2008,23 @@ fn draw_runner_and_weapon(
         let pulse = ((tick as f32) * 0.25).sin() * 0.05;
         mesh.push_world_ring(
             cam,
-            body.position,
+            draw_pos,
             body_r * 1.34 + pulse,
             body_r * 1.48 + pulse,
             32,
-            with_alpha(accent, 0.78),
+            with_alpha(accent, 0.82),
         );
         mesh.push_world_ring(
             cam,
-            body.position,
+            draw_pos,
             body_r * 1.25 + pulse * 0.6,
             body_r * 1.31 + pulse * 0.6,
             32,
-            with_alpha(ARENA_INK_OUTLINE, 0.62),
+            with_alpha(ARENA_INK_OUTLINE, 0.68),
         );
         mesh.push_world_ring(
             cam,
-            body.position,
+            draw_pos,
             body_r * 1.12 + pulse * 0.5,
             body_r * 1.24 + pulse * 0.5,
             32,
@@ -1931,13 +2032,12 @@ fn draw_runner_and_weapon(
         );
     }
 
-    // 1. Archetype-distinct weapon silhouette with exposed hilt/crossguard outside `body_r`
-    // and blade tip synchronized to exact physical reach `body_r + weapon_length * weapon_scale`.
+    // 1. Archetype-distinct weapon silhouette with exposed hilt/crossguard outside `body_r`.
     match cfg.weapon.archetype {
         WeaponArchetype::RapidSlash => {
             mesh.push_world_katana_blade(
                 cam,
-                body.position,
+                draw_pos,
                 body_r,
                 blade_len,
                 blade_half_t,
@@ -1948,7 +2048,7 @@ fn draw_runner_and_weapon(
         WeaponArchetype::HeavyCrush => {
             mesh.push_world_greatsword_blade(
                 cam,
-                body.position,
+                draw_pos,
                 body_r,
                 blade_len,
                 blade_half_t,
@@ -1959,7 +2059,7 @@ fn draw_runner_and_weapon(
         WeaponArchetype::ChargeParry => {
             mesh.push_world_gladius_blade(
                 cam,
-                body.position,
+                draw_pos,
                 body_r,
                 blade_len,
                 blade_half_t,
@@ -1970,7 +2070,7 @@ fn draw_runner_and_weapon(
         WeaponArchetype::BattleAxe => {
             mesh.push_world_battle_axe(
                 cam,
-                body.position,
+                draw_pos,
                 body_r,
                 blade_len,
                 blade_half_t,
@@ -1981,7 +2081,7 @@ fn draw_runner_and_weapon(
         WeaponArchetype::Spear => {
             mesh.push_world_spear(
                 cam,
-                body.position,
+                draw_pos,
                 body_r,
                 blade_len,
                 blade_half_t,
@@ -1992,7 +2092,7 @@ fn draw_runner_and_weapon(
         WeaponArchetype::Shield => {
             mesh.push_world_shield(
                 cam,
-                body.position,
+                draw_pos,
                 body_r,
                 blade_len,
                 blade_half_t,
@@ -2003,7 +2103,7 @@ fn draw_runner_and_weapon(
         WeaponArchetype::Bow => {
             mesh.push_world_bow(
                 cam,
-                body.position,
+                draw_pos,
                 body_r,
                 blade_len,
                 blade_half_t,
@@ -2014,7 +2114,7 @@ fn draw_runner_and_weapon(
         WeaponArchetype::Wand => {
             mesh.push_world_wand(
                 cam,
-                body.position,
+                draw_pos,
                 body_r,
                 blade_len,
                 blade_half_t,
@@ -2024,38 +2124,55 @@ fn draw_runner_and_weapon(
         }
     }
 
-    // 2. Forged dark-steel runner ball with thick manga ink outline.
-    mesh.push_world_circle(
-        cam,
-        body.position,
-        body_r + outline_m,
-        28,
-        ARENA_INK_OUTLINE,
-    );
-    let fill = if is_flashing {
-        ARENA_IMPACT_DUST
-    } else {
-        SURFACE_PANEL
-    };
-    mesh.push_world_circle(cam, body.position, body_r, 28, fill);
-
-    // 3. Weapon-color crest ring & directional top-left cel highlight.
-    mesh.push_world_ring(cam, body.position, body_r * 0.70, body_r * 0.88, 24, accent);
-    let hi_pos = [
-        body.position[0] - body_r * 0.24,
-        body.position[1] + body_r * 0.26,
-    ];
-    mesh.push_world_circle(cam, hi_pos, body_r * 0.22, 16, with_alpha(ON_SURFACE, 0.18));
-
-    // 3.5. `@kurok2d`-style sharp white eye silhouettes slightly tracking velocity direction.
     let speed = body.velocity[0].hypot(body.velocity[1]);
     let look_offset = if speed > 0.35 {
-        let scale = (body_r * 0.12) / speed;
+        let scale = (body_r * 0.09) / speed;
         [body.velocity[0] * scale, body.velocity[1] * scale]
     } else {
         [0.0, 0.0]
     };
-    mesh.push_world_kurok_eyes(cam, body.position, body_r, look_offset);
+
+    // 2. Outer dark ink silhouette (`body_r + 0.09`) separating the vivid ring from sandstone.
+    mesh.push_world_circle(cam, draw_pos, body_r + outline_m, 32, ARENA_INK_OUTLINE);
+
+    if is_solid_flash {
+        // 2–3 frame crisp solid-ivory impact flash + dark-ink squinted `> <` flinch eyes.
+        mesh.push_world_circle(cam, draw_pos, body_r, 32, IMPACT_FLASH_IVORY);
+        mesh.push_world_kurok_flinch_eyes(cam, draw_pos, body_r, look_offset);
+        return;
+    }
+
+    // 3. Thick vivid cel-enamel signature ring (`0.70..1.00 * body_r`, zero neon bloom) +
+    //    crisp top-left specular highlight arcs -> inner dark bevel -> deep matte black core.
+    mesh.push_world_ring(cam, draw_pos, body_r * 0.70, body_r, 32, palette.ring);
+    mesh.push_world_arc_ring(
+        cam,
+        draw_pos,
+        body_r * 0.78,
+        body_r * 0.93,
+        115.0_f32.to_radians(),
+        165.0_f32.to_radians(),
+        10,
+        with_alpha(palette.highlight, 0.86),
+    );
+    mesh.push_world_arc_ring(
+        cam,
+        draw_pos,
+        body_r * 0.80,
+        body_r * 0.91,
+        172.0_f32.to_radians(),
+        180.0_f32.to_radians(),
+        4,
+        with_alpha(palette.highlight, 0.78),
+    );
+    mesh.push_world_circle(cam, draw_pos, body_r * 0.70, 28, ARENA_INK_OUTLINE);
+    mesh.push_world_circle(cam, draw_pos, body_r * 0.64, 28, ORB_CORE_BLACK);
+
+    let hi_pos = [draw_pos[0] - body_r * 0.18, draw_pos[1] + body_r * 0.20];
+    mesh.push_world_circle(cam, hi_pos, body_r * 0.14, 14, with_alpha(ON_SURFACE, 0.10));
+
+    // 3.5. `@kurok2d`-style sharp white eye silhouettes slightly tracking velocity direction.
+    mesh.push_world_kurok_eyes(cam, draw_pos, body_r, look_offset);
 }
 
 /// Draws bold outlined integer HP readouts directly beneath each alive fighter.
@@ -2111,11 +2228,10 @@ fn draw_runner_hp_readouts(
         let text_w = MeshBuilder::screen_text_width(&label, px);
         let text_h = px * 7.0;
 
-        let center_px = cam.world_to_screen_px(body.position);
-        let rim_bottom_px =
-            cam.world_to_screen_px([body.position[0], body.position[1] - body_r - 0.09])[1];
-        let raw_top_y =
-            cam.world_to_screen_px([body.position[0], body.position[1] - body_r - 0.14])[1];
+        let draw_pos = jittered_world_pos(cam, body.position, fx, &body.id);
+        let center_px = cam.world_to_screen_px(draw_pos);
+        let rim_bottom_px = cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - 0.09])[1];
+        let raw_top_y = cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - 0.14])[1];
         // Keep the readout strictly beneath the fighter rim (never pushed over body/eyes)
         // while allowing slight overlap onto the lower wall bevel and staying above bottom HUD.
         let min_top_y = rim_bottom_px + outline_reach + 1.5;
@@ -2189,13 +2305,20 @@ fn draw_projectiles(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    orb_palettes: &BTreeMap<&str, OrbPalette>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
 ) {
     for proj in &snapshot.projectiles {
-        let accent = contestant_map
+        let accent = orb_palettes
             .get(proj.owner_id.as_str())
-            .map_or(PRIMARY, |cfg| parse_hex_or(&cfg.weapon.color_hex, PRIMARY));
+            .map(|p| p.ring)
+            .or_else(|| {
+                contestant_map
+                    .get(proj.owner_id.as_str())
+                    .map(|cfg| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex).ring)
+            })
+            .unwrap_or(PRIMARY);
         let pos = [proj.x, proj.y];
         match proj.kind {
             ProjectileKind::Arrow => {
@@ -2242,9 +2365,9 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
         mesh.push_world_ring(
             cam,
             ring.pos,
-            (ring.radius - 0.12).max(0.05),
+            (ring.radius - ring.thickness.max(0.03)).max(0.04),
             ring.radius,
-            24,
+            32,
             color,
         );
     }
@@ -2283,6 +2406,29 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
                     p.radius * alpha,
                     8,
                     with_alpha(TERTIARY, alpha),
+                );
+            }
+            ParticleKind::DirectionalSpark => {
+                let speed = p.vel[0].hypot(p.vel[1]);
+                let angle = p.vel[1].atan2(p.vel[0]);
+                let half_len = (speed * 0.030 * (0.45 + 0.55 * alpha)).clamp(0.10, 0.56);
+                let half_t = (p.radius * (0.35 + 0.65 * alpha)).clamp(0.02, 0.09);
+                mesh.push_world_oriented_rect(
+                    cam,
+                    p.pos,
+                    half_len + 0.032,
+                    half_t + 0.032,
+                    angle,
+                    with_alpha(ARENA_INK_OUTLINE, alpha * 0.92),
+                );
+                let spark_col = p.color.unwrap_or(IMPACT_FLASH_IVORY);
+                mesh.push_world_oriented_rect(
+                    cam,
+                    p.pos,
+                    half_len,
+                    half_t,
+                    angle,
+                    with_alpha(spark_col, alpha),
                 );
             }
             ParticleKind::DustPuff => {
@@ -2962,6 +3108,7 @@ fn draw_hud_shorts_9x16(
     // 2. Side-by-side contestant HUD cards (Parchment Ivory in Colosseum, dark slate in Dark).
     let any_ultimate_enabled = snapshot.bodies.iter().any(|b| b.ultimate_enabled);
     let bodies = ordered_hud_bodies(snapshot, contestant_map);
+    let orb_palettes = resolve_scene_orb_palettes(snapshot, contestant_map);
     let count = bodies.len().max(1);
     let margin_x = SHORTS_HUD_MARGIN_X;
     let gap = SHORTS_HUD_CARD_GAP;
@@ -2984,9 +3131,9 @@ fn draw_hud_shorts_9x16(
         } else {
             PRIMARY
         };
-        let accent = cfg.map_or(team_fallback, |c| {
-            parse_hex_or(&c.weapon.color_hex, team_fallback)
-        });
+        let accent = orb_palettes
+            .get(body.id.as_str())
+            .map_or(team_fallback, |p| if is_colosseum { p.hud } else { p.ring });
         let label = cfg.map_or(body.id.as_str(), |c| c.weapon.display_name.as_str());
         let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
 
@@ -3516,6 +3663,7 @@ fn draw_hud_widescreen_16x9(
 
     // Contestant HUD cards in top header (symmetric height in Boss Mode; Row 4 `ULT` hidden when OFF).
     let bodies = ordered_hud_bodies(snapshot, contestant_map);
+    let orb_palettes = resolve_scene_orb_palettes(snapshot, contestant_map);
     let count = bodies.len().max(1);
     let pad = WIDESCREEN_HUD_PAD;
     let gap = WIDESCREEN_HUD_CARD_GAP;
@@ -3533,9 +3681,12 @@ fn draw_hud_widescreen_16x9(
         } else {
             PRIMARY
         };
-        let accent = cfg.map_or(team_fallback, |c| {
-            parse_hex_or(&c.weapon.color_hex, team_fallback)
-        });
+        let accent = orb_palettes
+            .get(body.id.as_str())
+            .map_or(
+                team_fallback,
+                |p| if is_tournament { p.hud } else { p.ring },
+            );
         let label = cfg.map_or(body.id.as_str(), |c| c.weapon.display_name.as_str());
         let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
 

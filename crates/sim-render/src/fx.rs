@@ -5,12 +5,37 @@ use std::f32::consts::{PI, TAU};
 
 use sim_core::{ContestantConfig, FIXED_DT, ProjectileKind, RenderSnapshot, SimEvent};
 
-use crate::palette::{LinearColor, PRIMARY, parse_hex_or};
+use crate::hitstop::{HitstopTier, HitstopTrigger};
+use crate::palette::{
+    ARENA_IMPACT_SPARK, IMPACT_FLASH_IVORY, LinearColor, resolve_fighter_orb_palette,
+};
 
 /// Maximum historical weapon samples retained per runner for 2D arc slash trails.
 pub const MAX_TRAIL_SAMPLES: usize = 7;
 /// Maximum historical positions retained per active projectile for short non-neon trails.
 pub const MAX_PROJECTILE_TRAIL_SAMPLES: usize = 5;
+
+/// Deterministic `(along_blow, perp_blow)` oscillation factors for victim micro-jitter during hitstop.
+const JITTER_PATTERN: [(f32, f32); 8] = [
+    (-1.00, 0.35),
+    (1.00, -0.45),
+    (-0.88, -0.42),
+    (0.92, 0.38),
+    (-0.80, 0.50),
+    (0.84, -0.32),
+    (-0.74, -0.48),
+    (0.76, 0.44),
+];
+
+/// Active hitstop freeze FX state tracked across both `extra_holds` and `sim-core`'s paused ticks.
+#[derive(Debug, Clone)]
+struct ActiveHitstop {
+    tier: HitstopTier,
+    victim_id: Option<String>,
+    impact_dir: [f32; 2],
+    frame_index: u32,
+    total_frames: u32,
+}
 
 /// Per-runner tick-0 baseline and live weapon spin speed tracked deterministically for HUD readouts.
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +70,8 @@ pub enum ParticleKind {
     ParrySpark,
     /// Heavy weapon impact flash & stone chip (`#C25B3E` / `#F2B84B`).
     ImpactChip,
+    /// Sharp elongated streak aligned with its velocity vector (directional hit/parry sparks).
+    DirectionalSpark,
     /// Warm wall-bounce dust puff (`#EFE9DC`).
     DustPuff,
     /// Iron hazard spark (`#7B818A` / `#C25B3E`).
@@ -58,14 +85,16 @@ pub struct Particle {
     pub pos: [f32; 2],
     /// Current velocity `[vx, vy]` in meters/second.
     pub vel: [f32; 2],
-    /// Visual radius in meters.
+    /// Visual radius (or half-thickness for `DirectionalSpark`) in meters.
     pub radius: f32,
-    /// Remaining lifetime in ticks.
+    /// Remaining lifetime in frames.
     pub ttl: u16,
-    /// Initial lifetime in ticks (for alpha fade).
+    /// Initial lifetime in frames (for alpha fade).
     pub max_ttl: u16,
     /// Particle appearance kind.
     pub kind: ParticleKind,
+    /// Optional explicit linear color override (used by `DirectionalSpark`).
+    pub color: Option<LinearColor>,
 }
 
 /// Persistent crack decal etched onto the stone floor after heavy impacts.
@@ -84,17 +113,19 @@ pub struct FloorCrack {
 pub struct ShockRing {
     /// World center `[x, y]` in meters.
     pub pos: [f32; 2],
-    /// Current radius in meters.
+    /// Current outer radius in meters.
     pub radius: f32,
+    /// Ring stroke thickness in meters.
+    pub thickness: f32,
     /// Expansion speed in meters/second.
     pub expand_speed: f32,
-    /// Remaining lifetime in ticks.
+    /// Remaining lifetime in frames.
     pub ttl: u16,
-    /// Initial lifetime in ticks.
+    /// Initial lifetime in frames.
     pub max_ttl: u16,
     /// Whether this ring is a golden parry/KO highlight or terracotta impact.
     pub is_gold: bool,
-    /// Optional contestant accent color override (used for ultimate activation outer shock rings).
+    /// Optional contestant accent color override (used for impact/ultimate shock rings).
     pub accent_color: Option<LinearColor>,
 }
 
@@ -126,8 +157,8 @@ pub struct Callout {
     pub kind: CalloutKind,
 }
 
-/// Complete deterministic FX state updated once per rendered simulation tick.
-#[derive(Debug, Default)]
+/// Complete deterministic FX state updated once per rendered frame (simulation tick or hitstop hold).
+#[derive(Debug)]
 pub struct FxState {
     /// Active transient particles.
     pub particles: Vec<Particle>,
@@ -143,18 +174,51 @@ pub struct FxState {
     pub projectile_trails: BTreeMap<u64, VecDeque<[f32; 2]>>,
     /// Per-runner initial baselines and live weapon spin speed (`BTreeMap` for determinism).
     pub runner_baselines: BTreeMap<String, RunnerHudBaseline>,
-    /// Remaining hit-flash ticks keyed by contestant ID (`BTreeMap` for determinism).
+    /// Remaining hit-flash ticks keyed by contestant ID (drives diegetic HP micro scale-pop).
     pub hit_flash_by_runner: BTreeMap<String, u16>,
+    /// Remaining solid-ivory impact flash frames (`2` Normal, `3` Heavy/KO) keyed by contestant ID.
+    pub solid_flash_by_runner: BTreeMap<String, u16>,
     /// Current decaying camera shake intensity (`0.0..=1.0`).
     pub shake_intensity: f32,
-    /// Persistent KO banner text once a match finishes.
+    /// Directional camera punch offset in screen pixels (`+Y` down); pinned during hitstop, snaps back on release.
+    pub camera_punch_px: [f32; 2],
+    /// Subtle impact micro-zoom multiplier (`1.0` neutral, up to `1.025` on KO).
+    pub camera_zoom_mult: f32,
+    /// Persistent KO banner text once a match finishes (after KO pre-shatter freeze).
     pub ko_banner: Option<String>,
+    /// Active hitstop freeze window (drives victim jitter and shake lock).
+    hitstop: Option<ActiveHitstop>,
+    /// Previous simulation tick's `hit_stop_ticks` (detects `sim-core`'s built-in skipped physics ticks).
+    prev_sim_hit_stop_ticks: u32,
     /// Last `(tick, world_pos)` where a `PARRY!` callout spawned for spatial/temporal anti-spam.
     last_parry_callout: Option<(u64, [f32; 2])>,
 }
 
+impl Default for FxState {
+    fn default() -> Self {
+        Self {
+            particles: Vec::new(),
+            cracks: Vec::new(),
+            rings: Vec::new(),
+            callouts: Vec::new(),
+            weapon_trails: BTreeMap::new(),
+            projectile_trails: BTreeMap::new(),
+            runner_baselines: BTreeMap::new(),
+            hit_flash_by_runner: BTreeMap::new(),
+            solid_flash_by_runner: BTreeMap::new(),
+            shake_intensity: 0.0,
+            camera_punch_px: [0.0, 0.0],
+            camera_zoom_mult: 1.0,
+            ko_banner: None,
+            hitstop: None,
+            prev_sim_hit_stop_ticks: 0,
+            last_parry_callout: None,
+        }
+    }
+}
+
 const MAX_CRACKS: usize = 48;
-const MAX_PARTICLES: usize = 320;
+const MAX_PARTICLES: usize = 360;
 const MAX_CALLOUTS: usize = 8;
 const PARRY_CALLOUT_COOLDOWN_TICKS: u64 = 8;
 const PARRY_CALLOUT_COOLDOWN_RADIUS_M: f32 = 1.4;
@@ -223,58 +287,118 @@ pub fn format_ultimate_strip_text(cfg: Option<&ContestantConfig>, is_active: boo
 }
 
 impl FxState {
+    /// Returns `true` while a hitstop freeze window is actively holding simulation poses.
+    #[must_use]
+    pub const fn is_hitstop_active(&self) -> bool {
+        self.hitstop.is_some()
+    }
+
+    /// Returns the deterministic screen-space micro-jitter offset (`[dx, dy]`, `+Y` down) for
+    /// `runner_id` during active hitstop; non-victims (attacker, arena) always receive `[0.0, 0.0]`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn victim_jitter_px(&self, runner_id: &str) -> [f32; 2] {
+        let Some(hs) = &self.hitstop else {
+            return [0.0, 0.0];
+        };
+        if hs.victim_id.as_deref() != Some(runner_id) {
+            return [0.0, 0.0];
+        }
+        let amp = hs.tier.jitter_amp_px();
+        if amp <= 0.0 {
+            return [0.0, 0.0];
+        }
+        let idx = usize::try_from(hs.frame_index).unwrap_or(0) % JITTER_PATTERN.len();
+        let (along, perp) = JITTER_PATTERN.get(idx).copied().unwrap_or((1.0, 0.0));
+        let decay = if hs.total_frames >= 8 {
+            1.0 - 0.25 * (hs.frame_index as f32 / hs.total_frames.max(1) as f32)
+        } else {
+            1.0
+        };
+        let d = hs.impact_dir;
+        let wx = (d[0] * along - d[1] * perp) * amp * decay;
+        let wy = (d[1] * along + d[0] * perp) * amp * decay;
+        [wx, -wy]
+    }
+
     /// Advances all active FX by one 60 Hz tick without contestant color metadata (fallback mode).
     pub fn update(&mut self, snapshot: &RenderSnapshot) {
         self.update_with_contestants(snapshot, &[]);
     }
 
-    /// Advances all active FX by one 60 Hz tick, tagging ultimate callouts and shock rings
-    /// with each contestant's accent color and concise effect sub-line.
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    /// Advances all active FX by one 60 Hz tick, tagging ultimate shock rings and sparks
+    /// with each contestant's resolved orb color.
     pub fn update_with_contestants(
         &mut self,
         snapshot: &RenderSnapshot,
         contestants: &[ContestantConfig],
     ) {
-        // Decay existing particles.
-        for p in &mut self.particles {
-            p.pos[0] += p.vel[0] * FIXED_DT;
-            p.pos[1] += p.vel[1] * FIXED_DT;
-            p.vel[0] *= 0.90;
-            p.vel[1] *= 0.90;
-            p.ttl = p.ttl.saturating_sub(1);
-        }
-        self.particles.retain(|p| p.ttl > 0);
+        self.update_with_contestants_and_events(snapshot, &snapshot.events, contestants, None);
+    }
 
-        // Decay shock rings.
-        for ring in &mut self.rings {
-            ring.radius += ring.expand_speed * FIXED_DT;
-            ring.ttl = ring.ttl.saturating_sub(1);
-        }
-        self.rings.retain(|r| r.ttl > 0);
+    /// Advances all active FX by one 60 Hz tick and activates an explicit coalesced [`HitstopTrigger`].
+    pub fn update_with_contestants_and_hitstop(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        contestants: &[ContestantConfig],
+        trigger: HitstopTrigger,
+    ) {
+        let opt = (trigger.tier != HitstopTier::None).then_some(trigger);
+        self.update_with_contestants_and_events(snapshot, &snapshot.events, contestants, opt);
+    }
 
-        // Decay callouts.
-        for callout in &mut self.callouts {
-            callout.pos[1] += 0.9 * FIXED_DT;
-            callout.ttl = callout.ttl.saturating_sub(1);
-        }
-        self.callouts.retain(|c| c.ttl > 0);
+    /// Advances sub-frame visual FX during one duplicated hitstop hold frame without duplicating
+    /// weapon/projectile trails, drifting callouts, or re-ingesting simulation events.
+    pub fn step_hitstop_hold(&mut self) {
+        self.decay_particles_and_rings();
+        self.decay_flashes();
+        self.advance_hitstop_one_frame();
+    }
 
-        // Decay per-runner hit flashes.
-        for ticks in self.hit_flash_by_runner.values_mut() {
-            *ticks = ticks.saturating_sub(1);
-        }
-        self.hit_flash_by_runner.retain(|_, ticks| *ticks > 0);
+    /// Advances all active FX for a simulation tick using an explicit slice of `events` (used by
+    /// `export.rs` to split `Impact` on KO frame 0 from `Eliminated` on the shatter frame).
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    pub fn update_with_contestants_and_events(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        events: &[SimEvent],
+        contestants: &[ContestantConfig],
+        trigger: Option<HitstopTrigger>,
+    ) {
+        let was_sim_frozen = self.prev_sim_hit_stop_ticks > 0;
 
-        // Decay camera shake smoothly.
-        self.shake_intensity = (self.shake_intensity * 0.84).max(0.0);
-        if self.shake_intensity < 0.01 {
-            self.shake_intensity = 0.0;
+        self.decay_particles_and_rings();
+        self.decay_flashes();
+        self.advance_hitstop_one_frame();
+
+        // Decay floating callouts only when motion is not held by a hitstop frame.
+        if !self.is_hitstop_active() {
+            for callout in &mut self.callouts {
+                callout.pos[1] += 0.9 * FIXED_DT;
+                callout.ttl = callout.ttl.saturating_sub(1);
+            }
+            self.callouts.retain(|c| c.ttl > 0);
+
+            self.shake_intensity = (self.shake_intensity * 0.84).max(0.0);
+            if self.shake_intensity < 0.01 {
+                self.shake_intensity = 0.0;
+            }
+            self.camera_punch_px[0] *= 0.68;
+            self.camera_punch_px[1] *= 0.68;
+            if self.camera_punch_px[0].hypot(self.camera_punch_px[1]) < 0.15 {
+                self.camera_punch_px = [0.0, 0.0];
+            }
+            self.camera_zoom_mult = 1.0 + (self.camera_zoom_mult - 1.0) * 0.66;
+            if (self.camera_zoom_mult - 1.0).abs() < 0.0005 {
+                self.camera_zoom_mult = 1.0;
+            }
         }
 
-        // Record weapon arc slash trail samples and HUD passive baselines deterministically.
+        // Record weapon arc slash trail samples and HUD passive baselines deterministically,
+        // skipping duplicate trail samples while physics is frozen by hitstop.
+        let freeze_trails = was_sim_frozen || self.is_hitstop_active();
         for body in &snapshot.bodies {
-            let parried_this_tick = snapshot.events.iter().any(|ev| {
+            let parried_this_tick = events.iter().any(|ev| {
                 matches!(
                     ev,
                     SimEvent::Parry {
@@ -286,7 +410,11 @@ impl FxState {
             });
 
             if let Some(baseline) = self.runner_baselines.get_mut(&body.id) {
-                if !body.eliminated && snapshot.hit_stop_ticks == 0 && !parried_this_tick {
+                if !body.eliminated
+                    && snapshot.hit_stop_ticks == 0
+                    && !was_sim_frozen
+                    && !parried_this_tick
+                {
                     let delta =
                         shortest_arc_delta(baseline.prev_weapon_angle, body.weapon_angle).abs();
                     if delta > 1e-4 {
@@ -316,13 +444,15 @@ impl FxState {
                 continue;
             }
             let trail = self.weapon_trails.entry(body.id.clone()).or_default();
-            trail.push_back(WeaponTrailSample {
-                position: body.position,
-                weapon_angle: body.weapon_angle,
-                weapon_scale: body.weapon_scale,
-            });
-            while trail.len() > MAX_TRAIL_SAMPLES {
-                trail.pop_front();
+            if !freeze_trails || trail.is_empty() {
+                trail.push_back(WeaponTrailSample {
+                    position: body.position,
+                    weapon_angle: body.weapon_angle,
+                    weapon_scale: body.weapon_scale,
+                });
+                while trail.len() > MAX_TRAIL_SAMPLES {
+                    trail.pop_front();
+                }
             }
         }
 
@@ -331,245 +461,469 @@ impl FxState {
         for proj in &snapshot.projectiles {
             active_proj_ids.insert(proj.id);
             let trail = self.projectile_trails.entry(proj.id).or_default();
-            trail.push_back([proj.x, proj.y]);
-            while trail.len() > MAX_PROJECTILE_TRAIL_SAMPLES {
-                trail.pop_front();
+            if !freeze_trails || trail.is_empty() {
+                trail.push_back([proj.x, proj.y]);
+                while trail.len() > MAX_PROJECTILE_TRAIL_SAMPLES {
+                    trail.pop_front();
+                }
             }
         }
         self.projectile_trails
             .retain(|id, _| active_proj_ids.contains(id));
 
-        // Ingest new discrete events deterministically.
-        for (idx, event) in snapshot.events.iter().enumerate() {
-            let seed_phase = (snapshot.tick as f32) * 0.71 + (idx as f32) * 1.37;
-            match event {
-                SimEvent::Parry { position, .. } => {
-                    self.shake_intensity = self.shake_intensity.max(0.45);
-                    self.spawn_burst(
-                        *position,
-                        10,
-                        8.5,
-                        0.14,
-                        18,
-                        ParticleKind::ParrySpark,
-                        seed_phase,
-                    );
-                    self.rings.push(ShockRing {
-                        pos: *position,
-                        radius: 0.35,
-                        expand_speed: 6.0,
-                        ttl: 12,
-                        max_ttl: 12,
-                        is_gold: true,
-                        accent_color: None,
-                    });
-                    let suppress_parry = self.last_parry_callout.is_some_and(|(tick, last_pos)| {
-                        let dt = snapshot.tick.saturating_sub(tick);
-                        let dist = (position[0] - last_pos[0]).hypot(position[1] - last_pos[1]);
-                        dt < PARRY_CALLOUT_COOLDOWN_TICKS && dist < PARRY_CALLOUT_COOLDOWN_RADIUS_M
-                    });
-                    if !suppress_parry {
-                        self.last_parry_callout = Some((snapshot.tick, *position));
-                        self.push_callout_non_overlapping(
-                            String::from("PARRY!"),
-                            [position[0], position[1] + 0.85],
-                            26,
-                            CalloutKind::Parry,
-                        );
-                    }
-                }
-                SimEvent::Impact {
-                    defender_id,
-                    damage,
-                    position,
-                    ..
-                } => {
-                    let heavy = (*damage / 25.0).clamp(0.35, 0.90);
-                    self.shake_intensity = self.shake_intensity.max(heavy);
-                    self.hit_flash_by_runner.insert(defender_id.clone(), 8);
-                    self.spawn_burst(
-                        *position,
-                        12,
-                        9.5,
-                        0.18,
-                        22,
-                        ParticleKind::ImpactChip,
-                        seed_phase,
-                    );
-                    self.rings.push(ShockRing {
-                        pos: *position,
-                        radius: 0.3,
-                        expand_speed: 5.5,
-                        ttl: 10,
-                        max_ttl: 10,
-                        is_gold: false,
-                        accent_color: None,
-                    });
-                    if self.cracks.len() < MAX_CRACKS {
-                        self.cracks.push(FloorCrack {
-                            pos: *position,
-                            angle: seed_phase,
-                            scale: (0.45 + heavy * 0.65).clamp(0.45, 1.15),
-                        });
-                    }
-                    let dmg_display = damage.round().max(1.0);
-                    self.push_callout_non_overlapping(
-                        format!("-{dmg_display:.0}"),
-                        [position[0], position[1] + 0.70],
-                        24,
-                        CalloutKind::Damage,
-                    );
-                }
-                SimEvent::WallBounce {
-                    position, speed, ..
-                } => {
-                    if *speed >= 2.0 {
-                        self.spawn_burst(
-                            *position,
-                            6,
-                            3.6,
-                            0.24,
-                            20,
-                            ParticleKind::DustPuff,
-                            seed_phase,
-                        );
-                    }
-                }
-                SimEvent::HazardHit {
-                    runner_id,
-                    position,
-                    ..
-                } => {
-                    self.shake_intensity = self.shake_intensity.max(0.55);
-                    self.hit_flash_by_runner.insert(runner_id.clone(), 6);
-                    self.spawn_burst(
-                        *position,
-                        8,
-                        7.5,
-                        0.16,
-                        16,
-                        ParticleKind::IronSpark,
-                        seed_phase,
-                    );
-                }
-                SimEvent::Eliminated { position, .. } => {
-                    self.shake_intensity = 1.0;
-                    self.spawn_burst(
-                        *position,
-                        22,
-                        11.5,
-                        0.24,
-                        38,
-                        ParticleKind::ParrySpark,
-                        seed_phase,
-                    );
-                    self.spawn_burst(
-                        *position,
-                        14,
-                        6.0,
-                        0.34,
-                        36,
-                        ParticleKind::DustPuff,
-                        seed_phase + 0.5,
-                    );
-                    self.rings.push(ShockRing {
-                        pos: *position,
-                        radius: 0.5,
-                        expand_speed: 9.5,
-                        ttl: 24,
-                        max_ttl: 24,
-                        is_gold: true,
-                        accent_color: None,
-                    });
-                    self.ko_banner = Some(String::from("KO!"));
-                }
-                SimEvent::UltimateActivated {
-                    runner_id,
-                    position,
-                    ..
-                } => {
-                    // Non-text arena activation FX only (gold + contestant-accent shock rings & sparks);
-                    // ultimate name/effect banner is displayed cleanly in the HUD card bottom strip.
-                    let cfg = contestants.iter().find(|c| c.id == *runner_id);
-                    let accent =
-                        cfg.map_or(PRIMARY, |c| parse_hex_or(&c.weapon.color_hex, PRIMARY));
+        let active_tier = trigger.as_ref().map_or(HitstopTier::None, |t| t.tier);
+        let trigger_dir = trigger.as_ref().map(|t| t.impact_dir);
 
-                    self.shake_intensity = self.shake_intensity.max(0.75);
-                    self.spawn_burst(
-                        *position,
-                        16,
-                        9.2,
-                        0.17,
-                        24,
-                        ParticleKind::ParrySpark,
-                        seed_phase,
+        // Ingest discrete events deterministically.
+        for (idx, event) in events.iter().enumerate() {
+            let seed_phase = (snapshot.tick as f32) * 0.71 + (idx as f32) * 1.37;
+            self.ingest_event(
+                snapshot,
+                event,
+                contestants,
+                active_tier,
+                trigger_dir,
+                seed_phase,
+            );
+        }
+
+        // Activate hitstop freeze window, camera punch, micro-zoom, and solid ivory flash.
+        if let Some(trig) = trigger
+            && trig.tier != HitstopTier::None
+        {
+            let punch_mag = trig.tier.camera_punch_px();
+            self.camera_punch_px = [
+                trig.impact_dir[0] * punch_mag,
+                -trig.impact_dir[1] * punch_mag,
+            ];
+            self.camera_zoom_mult = self.camera_zoom_mult.max(trig.tier.camera_zoom_mult());
+            if let Some(ref vid) = trig.victim_id {
+                let flash = trig.tier.solid_flash_frames();
+                if flash > 0 {
+                    self.solid_flash_by_runner
+                        .entry(vid.clone())
+                        .and_modify(|v| *v = (*v).max(flash))
+                        .or_insert(flash);
+                }
+                let pop_ticks = if trig.tier >= HitstopTier::Heavy {
+                    10
+                } else {
+                    8
+                };
+                self.hit_flash_by_runner
+                    .entry(vid.clone())
+                    .and_modify(|v| *v = (*v).max(pop_ticks))
+                    .or_insert(pop_ticks);
+            }
+            self.hitstop = Some(ActiveHitstop {
+                tier: trig.tier,
+                victim_id: trig.victim_id,
+                impact_dir: trig.impact_dir,
+                frame_index: 0,
+                total_frames: trig.tier.target_frames(),
+            });
+        }
+
+        self.prev_sim_hit_stop_ticks = snapshot.hit_stop_ticks;
+    }
+
+    fn decay_particles_and_rings(&mut self) {
+        for p in &mut self.particles {
+            p.pos[0] += p.vel[0] * FIXED_DT;
+            p.pos[1] += p.vel[1] * FIXED_DT;
+            let drag = if p.kind == ParticleKind::DirectionalSpark {
+                0.86
+            } else {
+                0.90
+            };
+            p.vel[0] *= drag;
+            p.vel[1] *= drag;
+            p.ttl = p.ttl.saturating_sub(1);
+        }
+        self.particles.retain(|p| p.ttl > 0);
+
+        for ring in &mut self.rings {
+            ring.radius += ring.expand_speed * FIXED_DT;
+            ring.ttl = ring.ttl.saturating_sub(1);
+        }
+        self.rings.retain(|r| r.ttl > 0);
+    }
+
+    fn decay_flashes(&mut self) {
+        for ticks in self.hit_flash_by_runner.values_mut() {
+            *ticks = ticks.saturating_sub(1);
+        }
+        self.hit_flash_by_runner.retain(|_, ticks| *ticks > 0);
+
+        for ticks in self.solid_flash_by_runner.values_mut() {
+            *ticks = ticks.saturating_sub(1);
+        }
+        self.solid_flash_by_runner.retain(|_, ticks| *ticks > 0);
+    }
+
+    fn advance_hitstop_one_frame(&mut self) {
+        if let Some(ref mut hs) = self.hitstop {
+            hs.frame_index = hs.frame_index.saturating_add(1);
+            if hs.frame_index >= hs.total_frames {
+                self.hitstop = None;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn ingest_event(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        event: &SimEvent,
+        contestants: &[ContestantConfig],
+        active_tier: HitstopTier,
+        trigger_dir: Option<[f32; 2]>,
+        seed_phase: f32,
+    ) {
+        match event {
+            SimEvent::Parry {
+                first_id,
+                second_id,
+                position,
+                ..
+            } => {
+                self.shake_intensity = self.shake_intensity.max(0.45);
+                self.spawn_burst(
+                    *position,
+                    8,
+                    8.0,
+                    0.12,
+                    16,
+                    ParticleKind::ParrySpark,
+                    seed_phase,
+                );
+                let clash_dir = trigger_dir
+                    .unwrap_or_else(|| body_dir_or(snapshot, first_id, second_id, [1.0, 0.0]));
+                let perp = [-clash_dir[1], clash_dir[0]];
+                self.spawn_directional_sparks(
+                    *position,
+                    perp,
+                    0.55,
+                    5,
+                    14.5,
+                    0.065,
+                    10,
+                    ARENA_IMPACT_SPARK,
+                    seed_phase,
+                );
+                self.spawn_directional_sparks(
+                    *position,
+                    [-perp[0], -perp[1]],
+                    0.55,
+                    5,
+                    14.5,
+                    0.065,
+                    10,
+                    IMPACT_FLASH_IVORY,
+                    seed_phase + 0.9,
+                );
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.30,
+                    thickness: 0.07,
+                    expand_speed: 7.2,
+                    ttl: 11,
+                    max_ttl: 11,
+                    is_gold: true,
+                    accent_color: None,
+                });
+                let suppress_parry = self.last_parry_callout.is_some_and(|(tick, last_pos)| {
+                    let dt = snapshot.tick.saturating_sub(tick);
+                    let dist = (position[0] - last_pos[0]).hypot(position[1] - last_pos[1]);
+                    dt < PARRY_CALLOUT_COOLDOWN_TICKS && dist < PARRY_CALLOUT_COOLDOWN_RADIUS_M
+                });
+                if !suppress_parry {
+                    self.last_parry_callout = Some((snapshot.tick, *position));
+                    self.push_callout_non_overlapping(
+                        String::from("PARRY!"),
+                        [position[0], position[1] + 0.85],
+                        26,
+                        CalloutKind::Parry,
                     );
+                }
+            }
+            SimEvent::Impact {
+                attacker_id,
+                defender_id,
+                damage,
+                position,
+                ..
+            } => {
+                let is_heavy = active_tier >= HitstopTier::Heavy || *damage >= 18.0;
+                let heavy = (*damage / 25.0).clamp(0.38, 0.92);
+                self.shake_intensity =
+                    self.shake_intensity
+                        .max(if is_heavy { heavy.max(0.75) } else { heavy });
+                self.hit_flash_by_runner
+                    .insert(defender_id.clone(), if is_heavy { 10 } else { 8 });
+                let flash_len = if is_heavy { 3 } else { 2 };
+                self.solid_flash_by_runner
+                    .entry(defender_id.clone())
+                    .and_modify(|v| *v = (*v).max(flash_len))
+                    .or_insert(flash_len);
+
+                let att_pal = resolve_fighter_orb_palette(contestants, attacker_id);
+                let dir = trigger_dir
+                    .unwrap_or_else(|| body_dir_or(snapshot, attacker_id, defender_id, [1.0, 0.0]));
+
+                self.spawn_burst(
+                    *position,
+                    if is_heavy { 12 } else { 8 },
+                    if is_heavy { 10.5 } else { 8.5 },
+                    0.15,
+                    20,
+                    ParticleKind::ImpactChip,
+                    seed_phase,
+                );
+                // Sharp elongated directional sparks spraying in the direction of the blow.
+                self.spawn_directional_sparks(
+                    *position,
+                    dir,
+                    0.66,
+                    if is_heavy { 12 } else { 7 },
+                    if is_heavy { 18.0 } else { 14.0 },
+                    if is_heavy { 0.075 } else { 0.060 },
+                    if is_heavy { 13 } else { 10 },
+                    IMPACT_FLASH_IVORY,
+                    seed_phase,
+                );
+                self.spawn_directional_sparks(
+                    *position,
+                    dir,
+                    0.82,
+                    if is_heavy { 6 } else { 4 },
+                    if is_heavy { 15.0 } else { 11.5 },
+                    0.065,
+                    12,
+                    att_pal.highlight,
+                    seed_phase + 1.1,
+                );
+                // Fast-expanding thin shockwave ring at the exact point of contact.
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.24,
+                    thickness: 0.065,
+                    expand_speed: if is_heavy { 10.5 } else { 8.0 },
+                    ttl: 10,
+                    max_ttl: 10,
+                    is_gold: false,
+                    accent_color: Some(IMPACT_FLASH_IVORY),
+                });
+                if is_heavy {
                     self.rings.push(ShockRing {
                         pos: *position,
                         radius: 0.42,
-                        expand_speed: 7.5,
-                        ttl: 18,
-                        max_ttl: 18,
-                        is_gold: true,
-                        accent_color: None,
-                    });
-                    self.rings.push(ShockRing {
-                        pos: *position,
-                        radius: 0.75,
-                        expand_speed: 10.5,
-                        ttl: 22,
-                        max_ttl: 22,
+                        thickness: 0.085,
+                        expand_speed: 13.0,
+                        ttl: 14,
+                        max_ttl: 14,
                         is_gold: false,
-                        accent_color: Some(accent),
+                        accent_color: Some(att_pal.ring),
                     });
                 }
-                SimEvent::UltimateEnded { position, .. } => {
+                if self.cracks.len() < MAX_CRACKS {
+                    self.cracks.push(FloorCrack {
+                        pos: *position,
+                        angle: seed_phase,
+                        scale: (0.45 + heavy * 0.65).clamp(0.45, 1.15),
+                    });
+                }
+                let dmg_display = damage.round().max(1.0);
+                self.push_callout_non_overlapping(
+                    format!("-{dmg_display:.0}"),
+                    [position[0], position[1] + 0.70],
+                    24,
+                    CalloutKind::Damage,
+                );
+            }
+            SimEvent::WallBounce {
+                position, speed, ..
+            } => {
+                if *speed >= 2.0 {
                     self.spawn_burst(
                         *position,
                         6,
-                        3.2,
-                        0.20,
-                        16,
+                        3.6,
+                        0.24,
+                        20,
                         ParticleKind::DustPuff,
                         seed_phase,
                     );
                 }
-                SimEvent::ProjectileSpawned {
-                    projectile_kind,
-                    position,
-                    ..
-                } => {
-                    let kind = match projectile_kind {
-                        ProjectileKind::Arrow => ParticleKind::DustPuff,
-                        ProjectileKind::ArcaneOrb => ParticleKind::ParrySpark,
-                    };
-                    self.spawn_burst(*position, 4, 2.8, 0.11, 10, kind, seed_phase);
-                }
-                SimEvent::ProjectileHit {
-                    target_id,
-                    damage,
-                    position,
-                    ..
-                } => {
-                    self.shake_intensity = self.shake_intensity.max(0.32);
-                    self.hit_flash_by_runner.insert(target_id.clone(), 6);
-                    self.spawn_burst(
-                        *position,
-                        8,
-                        7.2,
-                        0.15,
-                        16,
-                        ParticleKind::ImpactChip,
-                        seed_phase,
-                    );
-                    let dmg_display = damage.round().max(1.0);
-                    self.push_callout_non_overlapping(
-                        format!("-{dmg_display:.0}"),
-                        [position[0], position[1] + 0.65],
-                        22,
-                        CalloutKind::Damage,
-                    );
-                }
+            }
+            SimEvent::HazardHit {
+                runner_id,
+                position,
+                ..
+            } => {
+                self.shake_intensity = self.shake_intensity.max(0.55);
+                self.hit_flash_by_runner.insert(runner_id.clone(), 6);
+                self.solid_flash_by_runner.insert(runner_id.clone(), 1);
+                self.spawn_burst(
+                    *position,
+                    8,
+                    7.5,
+                    0.16,
+                    16,
+                    ParticleKind::IronSpark,
+                    seed_phase,
+                );
+            }
+            SimEvent::Eliminated { position, .. } => {
+                self.shake_intensity = 1.0;
+                self.spawn_burst(
+                    *position,
+                    22,
+                    11.5,
+                    0.24,
+                    38,
+                    ParticleKind::ParrySpark,
+                    seed_phase,
+                );
+                self.spawn_burst(
+                    *position,
+                    14,
+                    6.0,
+                    0.34,
+                    36,
+                    ParticleKind::DustPuff,
+                    seed_phase + 0.5,
+                );
+                self.spawn_directional_sparks(
+                    *position,
+                    [1.0, 0.0],
+                    PI,
+                    16,
+                    19.0,
+                    0.08,
+                    18,
+                    IMPACT_FLASH_IVORY,
+                    seed_phase + 0.3,
+                );
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.45,
+                    thickness: 0.11,
+                    expand_speed: 11.5,
+                    ttl: 24,
+                    max_ttl: 24,
+                    is_gold: true,
+                    accent_color: None,
+                });
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.25,
+                    thickness: 0.075,
+                    expand_speed: 16.0,
+                    ttl: 16,
+                    max_ttl: 16,
+                    is_gold: false,
+                    accent_color: Some(IMPACT_FLASH_IVORY),
+                });
+                self.ko_banner = Some(String::from("KO!"));
+            }
+            SimEvent::UltimateActivated {
+                runner_id,
+                position,
+                ..
+            } => {
+                let accent = resolve_fighter_orb_palette(contestants, runner_id).ring;
+                self.shake_intensity = self.shake_intensity.max(0.75);
+                self.spawn_burst(
+                    *position,
+                    16,
+                    9.2,
+                    0.17,
+                    24,
+                    ParticleKind::ParrySpark,
+                    seed_phase,
+                );
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.42,
+                    thickness: 0.10,
+                    expand_speed: 7.5,
+                    ttl: 18,
+                    max_ttl: 18,
+                    is_gold: true,
+                    accent_color: None,
+                });
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.75,
+                    thickness: 0.11,
+                    expand_speed: 10.5,
+                    ttl: 22,
+                    max_ttl: 22,
+                    is_gold: false,
+                    accent_color: Some(accent),
+                });
+            }
+            SimEvent::UltimateEnded { position, .. } => {
+                self.spawn_burst(
+                    *position,
+                    6,
+                    3.2,
+                    0.20,
+                    16,
+                    ParticleKind::DustPuff,
+                    seed_phase,
+                );
+            }
+            SimEvent::ProjectileSpawned {
+                projectile_kind,
+                position,
+                ..
+            } => {
+                let kind = match projectile_kind {
+                    ProjectileKind::Arrow => ParticleKind::DustPuff,
+                    ProjectileKind::ArcaneOrb => ParticleKind::ParrySpark,
+                };
+                self.spawn_burst(*position, 4, 2.8, 0.11, 10, kind, seed_phase);
+            }
+            SimEvent::ProjectileHit {
+                owner_id,
+                target_id,
+                damage,
+                position,
+                ..
+            } => {
+                self.shake_intensity = self.shake_intensity.max(0.32);
+                self.hit_flash_by_runner.insert(target_id.clone(), 6);
+                self.solid_flash_by_runner.insert(target_id.clone(), 1);
+                let dir = body_dir_or(snapshot, owner_id, target_id, [1.0, 0.0]);
+                self.spawn_directional_sparks(
+                    *position,
+                    dir,
+                    0.65,
+                    5,
+                    12.0,
+                    0.055,
+                    9,
+                    IMPACT_FLASH_IVORY,
+                    seed_phase,
+                );
+                self.spawn_burst(
+                    *position,
+                    6,
+                    7.0,
+                    0.14,
+                    15,
+                    ParticleKind::ImpactChip,
+                    seed_phase,
+                );
+                let dmg_display = damage.round().max(1.0);
+                self.push_callout_non_overlapping(
+                    format!("-{dmg_display:.0}"),
+                    [position[0], position[1] + 0.65],
+                    22,
+                    CalloutKind::Damage,
+                );
             }
         }
     }
@@ -598,6 +952,45 @@ impl FxState {
                 ttl,
                 max_ttl: ttl,
                 kind,
+                color: None,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+    fn spawn_directional_sparks(
+        &mut self,
+        origin: [f32; 2],
+        dir: [f32; 2],
+        half_spread_rad: f32,
+        count: usize,
+        speed: f32,
+        radius: f32,
+        ttl: u16,
+        color: LinearColor,
+        phase: f32,
+    ) {
+        let available = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let to_spawn = count.min(available);
+        let base_angle = dir[1].atan2(dir[0]);
+        let denom = count.saturating_sub(1).max(1) as f32;
+        for i in 0..to_spawn {
+            let u = if count <= 1 {
+                0.0
+            } else {
+                (i as f32 / denom) * 2.0 - 1.0
+            };
+            let jitter = ((phase + i as f32 * 2.17).sin()) * 0.14;
+            let angle = base_angle + u * half_spread_rad + jitter;
+            let spd_var = 0.68 + 0.58 * ((phase * 1.9 + i as f32 * 1.73).cos().abs());
+            self.particles.push(Particle {
+                pos: origin,
+                vel: [angle.cos() * speed * spd_var, angle.sin() * speed * spd_var],
+                radius,
+                ttl,
+                max_ttl: ttl,
+                kind: ParticleKind::DirectionalSpark,
+                color: Some(color),
             });
         }
     }
@@ -659,6 +1052,23 @@ impl FxState {
             max_ttl: ttl,
             kind,
         });
+    }
+}
+
+fn body_dir_or(snap: &RenderSnapshot, from_id: &str, to_id: &str, fallback: [f32; 2]) -> [f32; 2] {
+    let Some(a) = snap.bodies.iter().find(|b| b.id == from_id) else {
+        return fallback;
+    };
+    let Some(b) = snap.bodies.iter().find(|b| b.id == to_id) else {
+        return fallback;
+    };
+    let dx = b.position[0] - a.position[0];
+    let dy = b.position[1] - a.position[1];
+    let len = dx.hypot(dy);
+    if len.is_finite() && len > 1e-4 {
+        [dx / len, dy / len]
+    } else {
+        fallback
     }
 }
 

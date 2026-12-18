@@ -98,11 +98,13 @@ pub enum SfxKind {
     WallClack,
     /// Iron cog scrape for arena hazard contacts.
     HazardGrind,
+    /// Short low-mid impact thump (`48 ms`, `100–215 Hz`) + crisp transient layered on melee hits & KO blows.
+    ImpactPunch,
 }
 
 impl SfxKind {
     /// Every recipe, in preview order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Parry,
         Self::SlashLight,
         Self::HitHeavy,
@@ -115,6 +117,7 @@ impl SfxKind {
         Self::WallTap,
         Self::WallClack,
         Self::HazardGrind,
+        Self::ImpactPunch,
     ];
 
     /// Rendered voice length in milliseconds (includes the decay tail).
@@ -126,6 +129,7 @@ impl SfxKind {
             Self::HitHeavy => 160,
             Self::PierceThrust | Self::WallTap => 80,
             Self::WallClack => 36,
+            Self::ImpactPunch => 48,
             Self::BowRelease => 110,
             Self::MagicCast => 75,
             Self::HazardGrind => 150,
@@ -177,6 +181,7 @@ impl SfxKind {
             Self::WallTap => "WallTap",
             Self::WallClack => "WallClack",
             Self::HazardGrind => "HazardGrind",
+            Self::ImpactPunch => "ImpactPunch",
         }
     }
 }
@@ -480,6 +485,7 @@ pub fn synthesize(kind: SfxKind, params: SfxParams, seed: u64) -> Vec<f32> {
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng),
         SfxKind::WallClack => wall_clack(n, pitch, params.intensity, &mut rng),
         SfxKind::HazardGrind => hazard_grind(n, pitch, &mut rng),
+        SfxKind::ImpactPunch => impact_punch(n, pitch, params.intensity, &mut rng),
     };
     finalize(&mut buf, variation.gain_mult * kind.output_gain());
     buf
@@ -778,6 +784,35 @@ fn hazard_grind(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
             let fm = (TAU * 420.0 * pitch * t + modulator).sin();
             let grit = rng.next_bipolar() * 0.3;
             (fm * 0.7 + grit) * (-t * 20.0).exp()
+        })
+        .collect()
+}
+
+fn impact_punch(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Compact low-mid body thump (100–215 Hz sweep, ~42 ms) + crisp 1.8–4.8 kHz attack transient
+    // so melee hits and KO blows punch cleanly through mobile speakers above the 60 Hz master HPF.
+    let start_hz = (-20.0_f32).mul_add(intensity, 215.0) * pitch;
+    let end_hz = (-15.0_f32).mul_add(intensity, 115.0) * pitch;
+    let drive = 0.9_f32.mul_add(intensity, 1.8);
+    let click_gain = 0.55_f32.mul_add(intensity, 1.15);
+    let body_dur = 0.008_f32.mul_add(intensity, 0.036);
+    let mut osc = Osc::default();
+    let mut click_bp = Biquad::band(1_800.0, 4_800.0);
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let body = saturate(osc.tick(glide(t, start_hz, end_hz, body_dur)), drive)
+                * attack(t, 0.0008)
+                * decay(t, body_dur);
+            let snap = if t < 0.009 {
+                click_bp.process(rng.next_bipolar())
+                    * attack(t, 0.0003)
+                    * decay(t, 0.0075)
+                    * click_gain
+            } else {
+                0.0
+            };
+            body + snap
         })
         .collect()
 }

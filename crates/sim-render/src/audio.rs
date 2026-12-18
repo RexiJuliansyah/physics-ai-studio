@@ -19,6 +19,7 @@ use sim_core::{
 };
 
 use crate::error::RenderError;
+use crate::hitstop::HitstopTier;
 use crate::procedural_sfx::{
     Ducker, EventCooldown, MasterBus, ParryCombo, SfxKind, SfxParams, db_to_gain, event_seed,
     impact_sfx_for, synthesize,
@@ -162,6 +163,18 @@ impl AudioTrack {
         events: &[SimEvent],
         arena_half_width: f32,
     ) {
+        self.mix_frame_events_with_tier(frame_index, events, arena_half_width, HitstopTier::None);
+    }
+
+    /// Mixes all discrete events from a single expanded render frame at exact sample offset,
+    /// scaling the layered [`SfxKind::ImpactPunch`] thump on `Impact` events according to `tier`.
+    pub fn mix_frame_events_with_tier(
+        &mut self,
+        frame_index: u64,
+        events: &[SimEvent],
+        arena_half_width: f32,
+        tier: HitstopTier,
+    ) {
         let start = usize::try_from(frame_index)
             .unwrap_or(usize::MAX)
             .saturating_mul(SAMPLES_PER_TICK);
@@ -183,23 +196,57 @@ impl AudioTrack {
             self.refresh_mix(start, start.saturating_add(Ducker::WINDOW_SAMPLES));
         }
 
+        let mut punch_emitted = false;
         for (event_id, event) in events.iter().enumerate() {
             let seed = event_seed(self.match_seed, frame_index, event_id as u64);
-            let mut voices: Vec<Voice> = Vec::with_capacity(2);
-            self.voices_for_event(event, start, seed, inv_half_w, &mut voices);
+            let mut voices: Vec<Voice> = Vec::with_capacity(3);
+            self.voices_for_event(event, start, seed, inv_half_w, tier, &mut voices);
+            if voices.iter().any(|v| v.kind == SfxKind::ImpactPunch) {
+                punch_emitted = true;
+            }
             for voice in voices {
                 self.play(start, voice);
             }
         }
+
+        // If a KO blow occurred without a same-frame `Impact` (e.g. hazard/projectile/self-damage),
+        // still drop a tight KO impact punch on frame 0 of the pre-shatter freeze.
+        if tier == HitstopTier::Ko && !punch_emitted {
+            let pan = events.first().map_or(0.0, |ev| match ev {
+                SimEvent::Impact { position, .. }
+                | SimEvent::ProjectileHit { position, .. }
+                | SimEvent::HazardHit { position, .. }
+                | SimEvent::Eliminated { position, .. } => {
+                    sanitize(position[0] * inv_half_w).clamp(-0.6, 0.6)
+                }
+                _ => 0.0,
+            });
+            let seed = event_seed(self.match_seed, frame_index, 0x4B4F_504E);
+            self.play(
+                start,
+                Voice {
+                    kind: SfxKind::ImpactPunch,
+                    params: SfxParams {
+                        pitch: 0.94,
+                        intensity: 1.0,
+                    },
+                    gain: 0.58,
+                    pan,
+                    seed,
+                    bus: Bus::Sfx,
+                },
+            );
+        }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn voices_for_event(
         &mut self,
         event: &SimEvent,
         start: usize,
         seed: u64,
         inv_half_w: f32,
+        tier: HitstopTier,
         out: &mut Vec<Voice>,
     ) {
         let pan_of = |p: [f32; 2], limit: f32| sanitize(p[0] * inv_half_w).clamp(-limit, limit);
@@ -265,6 +312,26 @@ impl AudioTrack {
                 out.push(Voice {
                     params,
                     ..sfx(kind, gain, pan)
+                });
+                let effective_tier = if tier.is_hit() {
+                    tier
+                } else if damage >= HEAVY_CRIT_DAMAGE {
+                    HitstopTier::Heavy
+                } else {
+                    HitstopTier::Normal
+                };
+                let (punch_gain, punch_intensity, punch_pitch) = match effective_tier {
+                    HitstopTier::Ko => (0.62_f32, 1.0_f32, 0.94_f32),
+                    HitstopTier::Heavy => (0.48_f32, 0.82_f32, 0.98_f32),
+                    _ => (0.28_f32, 0.35_f32, 1.04_f32),
+                };
+                out.push(Voice {
+                    seed: seed ^ 0x494D_5054_u64,
+                    params: SfxParams {
+                        pitch: punch_pitch,
+                        intensity: punch_intensity,
+                    },
+                    ..sfx(SfxKind::ImpactPunch, punch_gain, pan * 0.7)
                 });
             }
             SimEvent::WallBounce {
