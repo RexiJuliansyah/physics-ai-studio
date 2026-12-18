@@ -1757,22 +1757,33 @@ fn shorts_9x16_colosseum_theme_renders_warm_sandstone_parchment_and_clean_safe_z
         let i = (y * stride + x) * 4;
         [rgba[i], rgba[i + 1], rgba[i + 2]]
     };
-    let is_parchment = |c: [u8; 3]| -> bool { c[0] >= 225 && c[1] >= 218 && c[2] >= 200 };
+    let is_warm_parchment = |c: [u8; 3]| -> bool {
+        c[0] >= 200
+            && c[0] <= 246
+            && c[1] >= 175
+            && c[2] >= 130
+            && c[2] <= 202
+            && c[0] > c[1]
+            && c[1] > c[2]
+            && c[0].saturating_sub(c[2]) >= 28
+    };
+    let is_bright_parchment =
+        |c: [u8; 3]| -> bool { c[0] >= 210 && c[1] >= 184 && c[2] >= 140 && c[0] >= c[2] };
     let is_warm_sandstone = |c: [u8; 3]| -> bool { c[0] >= 48 && c[0] > c[1] && c[1] > c[2] };
 
-    // 1. Top HUD cards must use Parchment Ivory fill.
-    let left_hud_card = px(200, 282);
-    let right_hud_card = px(820, 282);
+    // 1. Top HUD cards must use warm aged parchment fill (never stark white).
+    let left_hud_card = px(200, 287);
+    let right_hud_card = px(820, 287);
     assert!(
-        is_parchment(left_hud_card) && is_parchment(right_hud_card),
-        "9:16 Colosseum top HUD cards must be parchment ivory, got left={left_hud_card:?} right={right_hud_card:?}"
+        is_warm_parchment(left_hud_card) && is_warm_parchment(right_hud_card),
+        "9:16 Colosseum top HUD cards must be warm aged parchment, got left={left_hud_card:?} right={right_hud_card:?}"
     );
 
-    // 2. Bottom stats plaque (`y = 1404..1476`, `x = 180..900`) must be Parchment Ivory.
+    // 2. Bottom stats plaque (`y = 1404..1476`, `x = 180..900`) must be warm aged parchment.
     let stats_plaque = px(210, 1418);
     assert!(
-        is_parchment(stats_plaque),
-        "9:16 Colosseum bottom stats plaque must be parchment ivory, got {stats_plaque:?}"
+        is_warm_parchment(stats_plaque),
+        "9:16 Colosseum bottom stats plaque must be warm aged parchment, got {stats_plaque:?}"
     );
 
     // 3. Outer Colosseum arena surroundings (above arena & outside decagon) must be Warm Sandstone.
@@ -1800,7 +1811,7 @@ fn shorts_9x16_colosseum_theme_renders_warm_sandstone_parchment_and_clean_safe_z
         for x in (915_usize..1050_usize).step_by(3) {
             let c = px(x, y);
             assert!(
-                !is_parchment(c),
+                !is_bright_parchment(c),
                 "right YouTube Shorts action column ({x}, {y}) must stay free of parchment UI, got {c:?}"
             );
         }
@@ -1911,7 +1922,7 @@ fn hook_callout_banner_renders_at_t0_fades_by_t150_hides_at_t200_and_respects_sa
         "hook callout must disappear completely by output_t = 2.0s"
     );
 
-    // At output_t = 0.0s, plaque region must contain parchment ivory, gold border, and dark charcoal text pixels.
+    // At output_t = 0.0s, plaque region must contain warm aged parchment, gold border, and dark charcoal text pixels.
     let mut parchment_px = 0_usize;
     let mut gold_px = 0_usize;
     let mut charcoal_px = 0_usize;
@@ -1926,7 +1937,11 @@ fn hook_callout_banner_renders_at_t0_fades_by_t150_hides_at_t200_and_respects_sa
         for x in x0..x1 {
             let i = (y * stride + x) * 4;
             let (r, g, b) = (frame_t0[i], frame_t0[i + 1], frame_t0[i + 2]);
-            if r >= 230 && g >= 224 && b >= 208 {
+            if (200..=246).contains(&r)
+                && g >= 175
+                && (130..=202).contains(&b)
+                && r.saturating_sub(b) >= 28
+            {
                 parchment_px += 1;
             } else if r >= 200 && g >= 140 && b <= 90 {
                 gold_px += 1;
@@ -1937,7 +1952,7 @@ fn hook_callout_banner_renders_at_t0_fades_by_t150_hides_at_t200_and_respects_sa
     }
     assert!(
         parchment_px > 10_000,
-        "expected visible Parchment Ivory plaque at t=0.0s, found {parchment_px} px"
+        "expected visible warm aged parchment plaque at t=0.0s, found {parchment_px} px"
     );
     assert!(
         gold_px > 1_500,
@@ -2147,6 +2162,469 @@ fn chamfered_square_open_arena_renders_cleanly_in_9x16_and_16x9()
         let rgba = renderer.render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?;
         assert_eq!(rgba.len(), usize::try_from(w * h * 4)?);
     }
+
+    Ok(())
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn diegetic_hp_number_replaces_mini_bar_transitions_color_hides_on_ko_and_clamps_bottom()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    cfg.rules.ultimates_enabled = true;
+    let body_r = cfg
+        .contestants
+        .iter()
+        .find(|c| c.id == "demon_katana")
+        .ok_or("missing demon_katana")?
+        .weapon
+        .body_radius;
+
+    let render_cfg = RenderConfig::new(AspectRatio::Vertical9x16);
+    let (width, height) = render_cfg.dimensions();
+    let stride = usize::try_from(width)?;
+    let height_usize = usize::try_from(height)?;
+    let cam = Camera2D::fit_arena(render_cfg, &cfg.arena);
+    let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+
+    let is_hp_green = |r: u8, g: u8, b: u8| -> bool {
+        g >= 150 && g > r.saturating_add(40) && g > b.saturating_add(40)
+    };
+    let is_hp_amber = |r: u8, g: u8, b: u8| -> bool {
+        r >= 200 && g >= 140 && b <= 90 && r > g.saturating_add(25)
+    };
+    let is_hp_red = |r: u8, g: u8, b: u8| -> bool {
+        r >= 195 && g <= 105 && b <= 105 && r > g.saturating_add(85)
+    };
+    let is_dark_ink = |r: u8, g: u8, b: u8| -> bool { r <= 42 && g <= 40 && b <= 38 };
+
+    let render_state = |renderer: &mut OffscreenRenderer,
+                        pos: [f32; 2],
+                        hp_frac: f32,
+                        eliminated: bool,
+                        flash_ticks: u16,
+                        shake: f32,
+                        tick: u64|
+     -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let world = SimulationWorld::try_new(&cfg)?;
+        let mut snap = world.snapshot();
+        snap.tick = tick;
+        for body in &mut snap.bodies {
+            if body.id == "demon_katana" {
+                body.position = pos;
+                body.velocity = [0.0, 0.0];
+                body.weapon_angle = std::f32::consts::FRAC_PI_2;
+                body.hp = body.max_hp * hp_frac;
+                body.eliminated = eliminated;
+            } else {
+                body.position = [3.2, 2.8];
+                body.velocity = [0.0, 0.0];
+                body.eliminated = true;
+                body.hp = 0.0;
+            }
+        }
+        let mut fx = FxState::default();
+        fx.update_with_contestants(&snap, &cfg.contestants);
+        if flash_ticks > 0 {
+            fx.hit_flash_by_runner
+                .insert(String::from("demon_katana"), flash_ticks);
+        }
+        fx.shake_intensity = shake;
+        Ok(renderer
+            .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+            .to_vec())
+    };
+
+    let scan_band =
+        |frame: &[u8], pos: [f32; 2], cam_used: Camera2D| -> (usize, usize, usize, usize, usize) {
+            let center_px = cam_used.world_to_screen_px(pos);
+            let rim_bottom = cam_used.world_to_screen_px([pos[0], pos[1] - body_r - 0.09])[1];
+            let x0 = (center_px[0] - 68.0).max(0.0) as usize;
+            let x1 = ((center_px[0] + 68.0) as usize).min(stride);
+            let y0 = (rim_bottom + 1.0).max(0.0) as usize;
+            let y1 = ((rim_bottom + 62.0) as usize).min(height_usize);
+            let (mut green, mut amber, mut red, mut ink, mut max_green_run) = (0, 0, 0, 0, 0);
+            for y in y0..y1 {
+                let mut run = 0_usize;
+                for x in x0..x1 {
+                    let i = (y * stride + x) * 4;
+                    let (r, g, b) = (frame[i], frame[i + 1], frame[i + 2]);
+                    if is_hp_green(r, g, b) {
+                        green += 1;
+                        run += 1;
+                        max_green_run = max_green_run.max(run);
+                    } else {
+                        run = 0;
+                        if is_hp_amber(r, g, b) {
+                            amber += 1;
+                        } else if is_hp_red(r, g, b) {
+                            red += 1;
+                        } else if is_dark_ink(r, g, b) {
+                            ink += 1;
+                        }
+                    }
+                }
+            }
+            (green, amber, red, ink, max_green_run)
+        };
+
+    let open_pos = [-1.8_f32, 0.4];
+    // 1. Healthy (> 60%): bold outlined green integer, NO solid horizontal mini HP bar strip.
+    let f_full = render_state(&mut renderer, open_pos, 1.0, false, 0, 0.0, 20)?;
+    let (g_full, a_full, r_full, ink_full, max_run) = scan_band(&f_full, open_pos, cam);
+    assert!(
+        g_full >= 120 && ink_full >= 180 && a_full == 0 && r_full == 0,
+        "100% HP must render bold outlined green digits (g={g_full}, a={a_full}, r={r_full}, ink={ink_full})"
+    );
+    assert!(
+        max_run < 40,
+        "mini HP bar must be removed (found unbroken horizontal green run of {max_run} px)"
+    );
+
+    // 2. Hit-flash micro scale-pop enlarges the readout deterministically.
+    let f_pop = render_state(&mut renderer, open_pos, 1.0, false, 8, 0.0, 20)?;
+    let (g_pop, ..) = scan_band(&f_pop, open_pos, cam);
+    assert!(
+        g_pop > g_full,
+        "hit-flash pop should enlarge HP readout (base={g_full}, pop={g_pop})"
+    );
+
+    // 3. Mid (30%..=60%): 50% must be warm amber (not legacy green > 45%).
+    let f_mid = render_state(&mut renderer, open_pos, 0.50, false, 0, 0.0, 20)?;
+    let (g_mid, a_mid, r_mid, ..) = scan_band(&f_mid, open_pos, cam);
+    assert!(
+        a_mid >= 80 && g_mid == 0 && r_mid == 0,
+        "50% HP must render amber digits (g={g_mid}, a={a_mid}, r={r_mid})"
+    );
+
+    // 4. Low (< 30%): 25% must be sharp red (not legacy amber > 20%).
+    let f_low = render_state(&mut renderer, open_pos, 0.25, false, 0, 0.0, 20)?;
+    let (g_low, a_low, r_low, ..) = scan_band(&f_low, open_pos, cam);
+    assert!(
+        r_low >= 80 && g_low == 0 && a_low == 0,
+        "25% HP must render red digits (g={g_low}, a={a_low}, r={r_low})"
+    );
+
+    // 5. KO / eliminated: HP readout must be hidden completely.
+    let f_ko = render_state(&mut renderer, open_pos, 0.0, true, 0, 0.0, 20)?;
+    let (g_ko, a_ko, r_ko, ..) = scan_band(&f_ko, open_pos, cam);
+    assert_eq!(
+        g_ko + a_ko + r_ko,
+        0,
+        "eliminated fighter must hide diegetic HP readout"
+    );
+
+    // 6. Flush against bottom flat floor under max downward shake + max scale-pop:
+    //    - Must NOT cover the fighter ball body/eyes.
+    //    - Must remain visible strictly above the bottom stats plaque (`y < 1400`).
+    let down_tick = (1_u64..200)
+        .find(|&t| {
+            let mut c = cam;
+            c.set_shake(t, 1.0);
+            c.shake_offset_px[1] > 12.0
+        })
+        .ok_or("could not find downward shake tick")?;
+    let mut cam_shake = cam;
+    cam_shake.set_shake(down_tick, 1.0);
+    let floor_pos = [0.0_f32, -5.5 + body_r];
+    let f_floor = render_state(&mut renderer, floor_pos, 1.0, false, 8, 1.0, down_tick)?;
+    let ball_c = cam_shake.world_to_screen_px(floor_pos);
+    let ball_r_px = cam_shake.meters_to_px(body_r - 0.05);
+    let mut green_on_ball = 0_usize;
+    let bx0 = (ball_c[0] - ball_r_px).max(0.0) as usize;
+    let bx1 = ((ball_c[0] + ball_r_px) as usize).min(stride);
+    let by0 = (ball_c[1] - ball_r_px).max(0.0) as usize;
+    let by1 = ((ball_c[1] + ball_r_px) as usize).min(height_usize);
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            #[allow(clippy::cast_precision_loss)]
+            let dist = ((x as f32) - ball_c[0]).hypot((y as f32) - ball_c[1]);
+            if dist <= ball_r_px {
+                let i = (y * stride + x) * 4;
+                if is_hp_green(f_floor[i], f_floor[i + 1], f_floor[i + 2]) {
+                    green_on_ball += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        green_on_ball, 0,
+        "clamped HP readout must never overlap fighter body/eyes"
+    );
+
+    let rim_y = cam_shake.world_to_screen_px([0.0, floor_pos[1] - body_r - 0.09])[1] as usize;
+    let mut green_above_plaque = 0_usize;
+    let mut green_on_plaque = 0_usize;
+    let sx0 = (ball_c[0] - 80.0).max(0.0) as usize;
+    let sx1 = ((ball_c[0] + 80.0) as usize).min(stride);
+    for y in rim_y..1400_usize {
+        for x in sx0..sx1 {
+            let i = (y * stride + x) * 4;
+            if is_hp_green(f_floor[i], f_floor[i + 1], f_floor[i + 2]) {
+                green_above_plaque += 1;
+            }
+        }
+    }
+    for y in 1400..height_usize {
+        for x in sx0..sx1 {
+            let i = (y * stride + x) * 4;
+            if is_hp_green(f_floor[i], f_floor[i + 1], f_floor[i + 2]) {
+                green_on_plaque += 1;
+            }
+        }
+    }
+    assert!(
+        green_above_plaque >= 100,
+        "floor-clamped HP readout must stay visible above stats plaque, found {green_above_plaque} px"
+    );
+    assert_eq!(
+        green_on_plaque, 0,
+        "floor-clamped HP readout must stay strictly above y=1400 stats plaque"
+    );
+
+    Ok(())
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn colosseum_kurok2d_hud_uses_warm_parchment_dividers_and_keeps_clearance_in_9x16_and_16x9()
+-> Result<(), Box<dyn std::error::Error>> {
+    let is_warm_parchment = |c: [u8; 3]| -> bool {
+        c[0] >= 200
+            && c[0] <= 246
+            && c[1] >= 175
+            && c[2] >= 130
+            && c[2] <= 202
+            && c[0] > c[1]
+            && c[1] > c[2]
+            && c[0].saturating_sub(c[2]) >= 28
+    };
+    let is_pure_white = |c: [u8; 3]| -> bool { c[0] >= 245 && c[1] >= 245 && c[2] >= 245 };
+
+    let mut cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    cfg.rules.ultimates_enabled = true;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    snap.tick = 180;
+    for body in &mut snap.bodies {
+        body.ultimate_enabled = true;
+        body.ultimate_duration_ticks = 180;
+        if body.id == "demon_katana" {
+            body.ultimate_gauge = 55.0;
+            body.ultimate_active_ticks = 0;
+        } else {
+            body.ultimate_gauge = 0.0;
+            body.ultimate_active_ticks = 90;
+        }
+    }
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &cfg.contestants);
+    fx.shake_intensity = 1.0;
+
+    // 1. 9:16 Colosseum checks.
+    let cfg_9x16 = RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Colosseum);
+    let (w9, h9) = cfg_9x16.dimensions();
+    let s9 = usize::try_from(w9)?;
+    let h9_u = usize::try_from(h9)?;
+    let mut r9 = OffscreenRenderer::try_new(cfg_9x16)?;
+    let f9 = r9
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+        .to_vec();
+    let px9 = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * s9 + x) * 4;
+        [f9[i], f9[i + 1], f9[i + 2]]
+    };
+
+    // Vertical parchment gradient inside the unobstructed right-card gap column (x = 950 is between content and badge).
+    let cam9 = Camera2D::fit_arena(cfg_9x16, &cfg.arena);
+    let card_w =
+        (f32::from(u16::try_from(w9)?) - SHORTS_HUD_MARGIN_X * 2.0 - SHORTS_HUD_CARD_GAP) * 0.5;
+    let right_layout = hud_card_layout(
+        cam9,
+        SHORTS_HUD_MARGIN_X + card_w + SHORTS_HUD_CARD_GAP,
+        card_w,
+        274.0,
+        172.0,
+        1,
+        2,
+    );
+    let gap_x = (right_layout.content_right + 8.0) as usize;
+    let top_p = px9(gap_x, 288);
+    let bot_p = px9(gap_x, 428);
+    assert!(
+        is_warm_parchment(top_p) && is_warm_parchment(bot_p),
+        "9:16 card interior must be warm aged parchment gradient (top={top_p:?}, bot={bot_p:?})"
+    );
+    assert!(
+        top_p[0] > bot_p[0] && top_p[1] > bot_p[1] && top_p[2] > bot_p[2],
+        "9:16 card parchment should shade warmer/darker toward the bottom (top={top_p:?}, bot={bot_p:?})"
+    );
+
+    // Top team trim matches weapon colors: left demon_katana (blue-slate), right dragon_slayer (crimson).
+    let left_trim = px9(280, 275);
+    let right_trim = px9(800, 275);
+    assert!(
+        left_trim[2] > left_trim[0],
+        "left card top trim must carry blue-slate team accent, got {left_trim:?}"
+    );
+    assert!(
+        right_trim[0] > right_trim[1].saturating_add(35),
+        "right card top trim must carry crimson team accent, got {right_trim:?}"
+    );
+
+    // Ultimate sub-cards use warm aged parchment (zero pure white) and never spill below y = 512.
+    let mut sub_parchment = 0_usize;
+    let mut sub_white = 0_usize;
+    for y in 454..510_usize {
+        for x in 38..319_usize {
+            let c = px9(x, y);
+            if is_warm_parchment(c) {
+                sub_parchment += 1;
+            }
+            if is_pure_white(c) {
+                sub_white += 1;
+            }
+        }
+    }
+    assert!(
+        sub_parchment > 4_000 && sub_white == 0,
+        "9:16 ultimate sub-card must be warm parchment with zero pure white (p={sub_parchment}, w={sub_white})"
+    );
+
+    let mut snap_no_ult = snap.clone();
+    for body in &mut snap_no_ult.bodies {
+        body.ultimate_enabled = false;
+        body.ultimate_active_ticks = 0;
+        body.ultimate_gauge = 0.0;
+    }
+    let f9_no_ult = r9
+        .render_frame(&cfg.arena, &cfg.contestants, &snap_no_ult, &fx)?
+        .to_vec();
+    for y in 513..536_usize {
+        for x in 32..325_usize {
+            let i = (y * s9 + x) * 4;
+            let c = [f9[i], f9[i + 1], f9[i + 2]];
+            let c0 = [f9_no_ult[i], f9_no_ult[i + 1], f9_no_ult[i + 2]];
+            assert!(
+                c == c0,
+                "ultimate sub-card spilled below y=512 at ({x}, {y}): got {c:?} vs {c0:?}"
+            );
+        }
+    }
+
+    // Bottom stats plaque (`y = 1404..1476`) has at least 2 distinct vertical bronze dividers (`|`).
+    let mut divider_cols = Vec::new();
+    for x in 240..840_usize {
+        let mut tall_run = 0_usize;
+        let mut best_run = 0_usize;
+        for y in 1418..1462_usize {
+            let [r, g, b] = px9(x, y);
+            let is_divider = (95..=175).contains(&r)
+                && (75..=145).contains(&g)
+                && (50..=115).contains(&b)
+                && r > g
+                && g > b;
+            if is_divider {
+                tall_run += 1;
+                best_run = best_run.max(tall_run);
+            } else {
+                tall_run = 0;
+            }
+        }
+        if best_run >= 24 {
+            divider_cols.push(x);
+        }
+    }
+    let divider_groups = divider_cols
+        .windows(2)
+        .filter(|pair| pair[1] > pair[0] + 4)
+        .count()
+        + usize::from(!divider_cols.is_empty());
+    assert!(
+        divider_groups >= 2,
+        "bottom stats plaque must draw 2 vertical bronze dividers between TIME | PARRY | HITS (found {divider_groups})"
+    );
+
+    // Bottom safe zone (`y >= 1502`) remains warm dark stone under max shake.
+    for y in (1502..h9_u).step_by(4) {
+        for x in (0..s9).step_by(4) {
+            let [r, g, b] = px9(x, y);
+            assert!(
+                r <= 62 && g <= 52 && b <= 42 && r >= b,
+                "9:16 bottom safe zone leaked at ({x}, {y}): [{r}, {g}, {b}]"
+            );
+        }
+    }
+
+    // 2. 16:9 Colosseum check (with tournament banner).
+    let cfg_16 = RenderConfig::new(AspectRatio::Widescreen16x9).with_theme(RenderTheme::Colosseum);
+    let (w16, h16) = cfg_16.dimensions();
+    let s16 = usize::try_from(w16)?;
+    let mut r16 = OffscreenRenderer::try_new(cfg_16)?;
+    let f16 = r16
+        .render_frame_with_banner(
+            &cfg.arena,
+            &cfg.contestants,
+            &snap,
+            &fx,
+            Some("SEASON 1 - SEMIFINAL"),
+        )?
+        .to_vec();
+    let px16 = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * s16 + x) * 4;
+        [f16[i], f16[i + 1], f16[i + 2]]
+    };
+    let mut card16_parchment = 0_usize;
+    let mut card16_white = 0_usize;
+    for y in 48..136_usize {
+        for x in 100..450_usize {
+            let c = px16(x, y);
+            if is_warm_parchment(c) {
+                card16_parchment += 1;
+            }
+            if is_pure_white(c) {
+                card16_white += 1;
+            }
+        }
+    }
+    assert!(
+        card16_parchment > 5_000 && card16_white == 0,
+        "16:9 Colosseum HUD card must use warm aged parchment with zero pure white (p={card16_parchment}, w={card16_white})"
+    );
+
+    // 16:9 Ultimate sub-card text must stay strictly inside its inset parchment area (zero bleed onto bevel).
+    let sub16_top_bevel_y = (ULTIMATE_BANNER_Y_16X9 + 36.0 + 3.0) as usize;
+    let sub16_bot_bevel_y = (ULTIMATE_BANNER_Y_16X9 + 36.0 + 39.0) as usize;
+    for y in [sub16_top_bevel_y, sub16_bot_bevel_y] {
+        for x in 36..380_usize {
+            let [r, g, b] = px16(x, y);
+            assert!(
+                !(r <= 42 && g <= 38 && b <= 34),
+                "16:9 ultimate sub-card text bled onto bevel at ({x}, {y}): [{r}, {g}, {b}]"
+            );
+        }
+    }
+
+    let mut footer16_parchment = 0_usize;
+    for y in (usize::try_from(h16)? - 44)..(usize::try_from(h16)? - 8) {
+        for x in 620..1300_usize {
+            if is_warm_parchment(px16(x, y)) {
+                footer16_parchment += 1;
+            }
+        }
+    }
+    assert!(
+        footer16_parchment > 4_000,
+        "16:9 Colosseum footer should render a warm parchment stats plaque, found {footer16_parchment} px"
+    );
 
     Ok(())
 }

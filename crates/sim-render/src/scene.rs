@@ -13,11 +13,15 @@ use crate::camera::Camera2D;
 use crate::fx::{CalloutKind, FxState, ParticleKind, format_ultimate_banner_lines};
 use crate::mesh::MeshBuilder;
 use crate::palette::{
-    ACCENT_STEEL_BLUE, ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
+    ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
     ARENA_IRON_HIGHLIGHT, ARENA_STONE_BASE, ARENA_STONE_LIGHT, ARENA_STONE_SHADOW, BADGE_ELIM_RED,
     BADGE_WIN_GREEN, BG_SANDSTONE_DARK, BG_SANDSTONE_LIGHT, BG_SANDSTONE_MED, BORDER_SUBTLE,
-    BRONZE_BORDER, ERROR, GOLD_ACCENT, LinearColor, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED,
-    PARCHMENT_CREAM_TINT, PARCHMENT_IVORY, PARCHMENT_SHADOW, PRIMARY, PRIMARY_HOVER,
+    BRONZE_BORDER, ERROR, GOLD_ACCENT, HP_TEXT_HEALTHY, HP_TEXT_LOW, HP_TEXT_MID, HUD_BRONZE_DARK,
+    HUD_BRONZE_LIGHT, HUD_BRONZE_MID, HUD_DIVIDER, HUD_HP_AMBER_HIGHLIGHT, HUD_HP_HIGHLIGHT,
+    HUD_HP_RED_HIGHLIGHT, HUD_PARCHMENT_INNER_RULE, HUD_PARCHMENT_LIGHT, HUD_PARCHMENT_SHADE,
+    HUD_PASSIVE_BG, HUD_PASSIVE_BG_SHADE, HUD_TEAM_LEFT_BLUE, HUD_TEAM_RIGHT_CRIMSON,
+    HUD_TRACK_STONE, HUD_TRACK_STONE_SHADE, HUD_ULT_FILL_BASE, HUD_ULT_HIGHLIGHT, HUD_ULT_TIP_GLOW,
+    LinearColor, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, PARCHMENT_SHADOW, PRIMARY, PRIMARY_HOVER,
     SAFE_ZONE_WARM_DARK, SANDSTONE_MORTAR, SANDSTONE_WARM_MID, SUCCESS, SURFACE_ELEVATED,
     SURFACE_PANEL, TERTIARY, TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL, parse_hex_or, with_alpha,
 };
@@ -362,7 +366,7 @@ pub fn build_scene_mesh_with_overlays(
     // 0.5. Warm Sandstone Colosseum outer tribunes, pillars, and cloth banners.
     match (cam.aspect, theme) {
         (crate::AspectRatio::Widescreen16x9, RenderTheme::Colosseum) => {
-            draw_tournament_colosseum_surroundings(mesh, cam);
+            draw_tournament_colosseum_surroundings(mesh, cam, &contestant_map, snapshot);
         }
         (crate::AspectRatio::Vertical9x16, RenderTheme::Colosseum) => {
             draw_shorts_colosseum_surroundings(mesh, cam, &contestant_map, snapshot);
@@ -403,6 +407,18 @@ pub fn build_scene_mesh_with_overlays(
     // 6.5. Deterministic flat 2D projectiles (`Arrow` & `ArcaneOrb` + short non-neon trails).
     draw_projectiles(mesh, cam, &contestant_map, snapshot, fx);
 
+    // 6.75. Bold outlined diegetic HP integers directly beneath alive fighters (above weapons,
+    // beneath floating damage popups & HUD so readouts stay legible without covering eyes).
+    draw_runner_hp_readouts(
+        mesh,
+        cam,
+        arena,
+        &prefab_poses,
+        &contestant_map,
+        snapshot,
+        fx,
+    );
+
     // 7. Dynamic FX (shock rings, sparks, dust puffs, floating callouts).
     draw_fx_layer(mesh, cam, fx);
 
@@ -419,10 +435,35 @@ pub fn build_scene_mesh_with_overlays(
     );
 }
 
+fn colosseum_side_team_colors(
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+) -> (LinearColor, LinearColor) {
+    let ordered = ordered_hud_bodies(snapshot, contestant_map);
+    let left = ordered
+        .first()
+        .and_then(|b| contestant_map.get(b.id.as_str()))
+        .map_or(HUD_TEAM_LEFT_BLUE, |c| {
+            parse_hex_or(&c.weapon.color_hex, HUD_TEAM_LEFT_BLUE)
+        });
+    let right = ordered
+        .get(1)
+        .and_then(|b| contestant_map.get(b.id.as_str()))
+        .map_or(HUD_TEAM_RIGHT_CRIMSON, |c| {
+            parse_hex_or(&c.weapon.color_hex, HUD_TEAM_RIGHT_CRIMSON)
+        });
+    (left, right)
+}
+
 /// Draws the 16:9 Tournament Colosseum outer stone tribunes, architectural pillars, and left/right
-/// cloth banners outside the sunlit decagon arena floor.
+/// cloth banners outside the sunlit arena floor, synced to each fighter's weapon color.
 #[allow(clippy::too_many_lines)]
-fn draw_tournament_colosseum_surroundings(mesh: &mut MeshBuilder, cam: Camera2D) {
+fn draw_tournament_colosseum_surroundings(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+) {
     let w = cam.width_px;
     let h = cam.height_px;
     let center = cam.screen_center_px;
@@ -492,8 +533,10 @@ fn draw_tournament_colosseum_surroundings(mesh: &mut MeshBuilder, cam: Camera2D)
     draw_colosseum_side_structure(mesh, cam, 240.0, center[1], false);
     draw_colosseum_side_structure(mesh, cam, w - 240.0, center[1], true);
 
-    // 4. Vertical hanging cloth banners with bronze rods & gold fringe (left crimson, right steel blue).
-    draw_hanging_banner(mesh, cam, 56.0, 366.0, 108.0, 354.0, BADGE_ELIM_RED);
+    // 4. Vertical hanging cloth banners synced with left/right fighter colors (bronze rods & gold fringe).
+    let (left_banner_color, right_banner_color) =
+        colosseum_side_team_colors(contestant_map, snapshot);
+    draw_hanging_banner(mesh, cam, 56.0, 366.0, 108.0, 354.0, left_banner_color);
     draw_hanging_banner(
         mesh,
         cam,
@@ -501,7 +544,7 @@ fn draw_tournament_colosseum_surroundings(mesh: &mut MeshBuilder, cam: Camera2D)
         366.0,
         108.0,
         354.0,
-        ACCENT_STEEL_BLUE,
+        right_banner_color,
     );
 
     // 5. Outer bronze-gold architectural border rails framing the 16:9 broadcast.
@@ -897,19 +940,8 @@ fn draw_shorts_colosseum_surroundings(
     // 3. Slim stone pillars & hanging vertical banners in the open upper-left / upper-right
     // pockets outside the Decagon wall (`y = 532..726 < 900`, 100% clear of the Ultimate banners
     // at `y = 452..512` and the right YouTube Shorts action column at `x >= 910, y >= 950`).
-    let ordered = ordered_hud_bodies(snapshot, contestant_map);
-    let left_banner_color = ordered
-        .first()
-        .and_then(|b| contestant_map.get(b.id.as_str()))
-        .map_or(BADGE_ELIM_RED, |c| {
-            parse_hex_or(&c.weapon.color_hex, BADGE_ELIM_RED)
-        });
-    let right_banner_color = ordered
-        .get(1)
-        .and_then(|b| contestant_map.get(b.id.as_str()))
-        .map_or(ACCENT_STEEL_BLUE, |c| {
-            parse_hex_or(&c.weapon.color_hex, ACCENT_STEEL_BLUE)
-        });
+    let (left_banner_color, right_banner_color) =
+        colosseum_side_team_colors(contestant_map, snapshot);
 
     draw_shorts_slim_pillar(mesh, cam, 114.0, 534.0, 34.0, 134.0);
     draw_shorts_slim_pillar(mesh, cam, w - 114.0 - 34.0, 534.0, 34.0, 134.0);
@@ -2024,35 +2056,132 @@ fn draw_runner_and_weapon(
         [0.0, 0.0]
     };
     mesh.push_world_kurok_eyes(cam, body.position, body_r, look_offset);
+}
 
-    // 4. Diegetic mini HP bar directly beneath runner ball.
-    let hp_ratio = if body.max_hp > 0.0 {
-        (body.hp / body.max_hp).clamp(0.0, 1.0)
-    } else {
-        0.0
+/// Draws bold outlined integer HP readouts directly beneath each alive fighter.
+///
+/// Readouts are hidden on KO (`eliminated` or `hp <= 0.0`), transition cleanly across `> 60%`
+/// (green), `30%..=60%` (amber), and `< 30%` (red), apply a deterministic micro scale-pop from
+/// `fx.hit_flash_by_runner`, and clamp below the ball rim (never covering the body/eyes) while
+/// staying strictly clear of the bottom HUD stats plaque.
+fn draw_runner_hp_readouts(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    arena: &ArenaConfig,
+    prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+) {
+    let hud_bottom_limit = match cam.aspect {
+        crate::AspectRatio::Vertical9x16 => 1394.0_f32,
+        crate::AspectRatio::Widescreen16x9 => cam.height_px - 58.0_f32,
     };
-    let bar_center = cam.world_to_screen_px([body.position[0], body.position[1] - body_r - 0.36]);
-    let bar_w = cam.meters_to_px(body_r * 2.1).clamp(48.0, 120.0);
-    let bar_h = 8.0_f32;
-    let bx = bar_center[0] - bar_w * 0.5;
-    let by = bar_center[1];
-    mesh.push_screen_rect(
-        cam,
-        bx - 2.0,
-        by - 2.0,
-        bar_w + 4.0,
-        bar_h + 4.0,
-        ARENA_INK_OUTLINE,
-    );
-    mesh.push_screen_rect(cam, bx, by, bar_w, bar_h, NEUTRAL);
-    let hp_color = if hp_ratio > 0.45 {
-        SUCCESS
-    } else if hp_ratio > 0.20 {
-        PRIMARY
+    let shadow_color = with_alpha(PARCHMENT_SHADOW, 0.72);
+    let shadow_dy = 3.0_f32;
+
+    for body in &snapshot.bodies {
+        if body.eliminated || !body.hp.is_finite() || body.hp <= 0.0 {
+            continue;
+        }
+        let Some(cfg) = contestant_map.get(body.id.as_str()) else {
+            continue;
+        };
+        let body_r = cfg.weapon.body_radius;
+        let hp_ratio = if body.max_hp > 0.0 {
+            (body.hp / body.max_hp).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill_color = if hp_ratio > 0.60 {
+            HP_TEXT_HEALTHY
+        } else if hp_ratio >= 0.30 {
+            HP_TEXT_MID
+        } else {
+            HP_TEXT_LOW
+        };
+        let hp_display = body.hp.ceil().clamp(0.0, 99_999.0);
+        let label = format!("{hp_display:.0}");
+
+        let base_px = cam.meters_to_px(0.075).clamp(3.8, 5.2);
+        let flash_ticks = fx.hit_flash_by_runner.get(&body.id).copied().unwrap_or(0);
+        let pop = (f32::from(flash_ticks) / 8.0).clamp(0.0, 1.0);
+        let px = base_px * (1.0 + 0.16 * pop);
+        let outline_reach = (px * 0.70).max(2.7);
+        let text_w = MeshBuilder::screen_text_width(&label, px);
+        let text_h = px * 7.0;
+
+        let center_px = cam.world_to_screen_px(body.position);
+        let rim_bottom_px =
+            cam.world_to_screen_px([body.position[0], body.position[1] - body_r - 0.09])[1];
+        let raw_top_y =
+            cam.world_to_screen_px([body.position[0], body.position[1] - body_r - 0.14])[1];
+        // Keep the readout strictly beneath the fighter rim (never pushed over body/eyes)
+        // while allowing slight overlap onto the lower wall bevel and staying above bottom HUD.
+        let min_top_y = rim_bottom_px + outline_reach + 1.5;
+        let hud_max_top_y = hud_bottom_limit - text_h - outline_reach - shadow_dy;
+        let top_y = raw_top_y.max(min_top_y).min(hud_max_top_y);
+
+        let half_span = text_w * 0.5 + outline_reach + 2.0;
+        let (min_x, max_x) = arena_hp_horizontal_bounds(cam, arena, prefab_poses, half_span);
+        let cx = center_px[0].clamp(min_x, max_x);
+
+        mesh.push_screen_text_centered_bold_outlined(
+            cam,
+            &label,
+            cx,
+            top_y,
+            px,
+            fill_color,
+            ARENA_INK_OUTLINE,
+            Some(shadow_color),
+        );
+    }
+}
+
+fn arena_hp_horizontal_bounds(
+    cam: Camera2D,
+    arena: &ArenaConfig,
+    prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
+    half_span: f32,
+) -> (f32, f32) {
+    let screen_min = (20.0 + half_span).min(cam.width_px * 0.5);
+    let screen_max = (cam.width_px - 20.0 - half_span).max(screen_min);
+    let mut left_px = f32::INFINITY;
+    let mut right_px = f32::NEG_INFINITY;
+    for node in &arena.nodes {
+        let (pos, rot) = prefab_poses.get(node.id.as_str()).copied().unwrap_or((
+            node.anchor_position.unwrap_or([0.0, 0.0]),
+            node.rotation_deg.to_radians(),
+        ));
+        match node.prefab {
+            PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                ..
+            } => {
+                for v in chamfered_square_world_vertices(pos, rot, half_extent, chamfer) {
+                    let sx = cam.world_to_screen_px(v)[0];
+                    left_px = left_px.min(sx);
+                    right_px = right_px.max(sx);
+                }
+            }
+            PrefabKind::ColosseumRing { outer_radius, .. } => {
+                let c = cam.world_to_screen_px(pos)[0];
+                let r = cam.meters_to_px(outer_radius);
+                left_px = left_px.min(c - r);
+                right_px = right_px.max(c + r);
+            }
+            PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. } => {}
+        }
+    }
+    if left_px.is_finite() && right_px.is_finite() && right_px > left_px {
+        let min_x = (left_px - 8.0 + half_span).max(screen_min);
+        let max_x = (right_px + 8.0 - half_span).min(screen_max).max(min_x);
+        (min_x, max_x)
     } else {
-        ERROR
-    };
-    mesh.push_screen_rect(cam, bx, by, bar_w * hp_ratio, bar_h, hp_color);
+        (screen_min, screen_max)
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -2262,6 +2391,428 @@ pub fn hud_contestant_order(
         .collect()
 }
 
+/// Styling specification for a warm aged-parchment HUD card or plaque.
+#[derive(Debug, Clone, Copy)]
+struct ParchmentFrameSpec {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    outer_ink: f32,
+    gold_rim_w: f32,
+    trim: f32,
+    outer_side_trim: f32,
+    outer_side_right: bool,
+    inner_ink: f32,
+    rule_inset: f32,
+    rivet_arm: f32,
+    rivet_thick: f32,
+    rivet_overhang: f32,
+    shadow_offset: [f32; 2],
+    trim_color: LinearColor,
+    gold_rim_color: LinearColor,
+    alpha: f32,
+}
+
+/// Draws a `Kurok2D` warm aged-parchment card/plaque with solid shadow, dark ink rim, beveled trim,
+/// vertical parchment gradient, recessed inner rule, and 4 stepped bronze corner rivet brackets.
+#[allow(clippy::too_many_lines)]
+fn draw_parchment_card_frame(mesh: &mut MeshBuilder, cam: Camera2D, spec: ParchmentFrameSpec) {
+    let a = spec.alpha.clamp(0.0, 1.0);
+    if a <= 0.001 || spec.w <= 0.0 || spec.h <= 0.0 {
+        return;
+    }
+    let ink = with_alpha(ARENA_INK_OUTLINE, a);
+    let pad_out = spec.outer_ink + spec.gold_rim_w;
+
+    if spec.shadow_offset[0].abs() > 0.0 || spec.shadow_offset[1].abs() > 0.0 {
+        mesh.push_screen_rect(
+            cam,
+            spec.x + spec.shadow_offset[0],
+            spec.y + spec.shadow_offset[1],
+            spec.w,
+            spec.h,
+            with_alpha(PARCHMENT_SHADOW, 0.78 * a),
+        );
+    }
+
+    mesh.push_screen_rect(
+        cam,
+        spec.x - pad_out,
+        spec.y - pad_out,
+        spec.w + pad_out * 2.0,
+        spec.h + pad_out * 2.0,
+        ink,
+    );
+    if spec.gold_rim_w > 0.0 {
+        mesh.push_screen_rect(
+            cam,
+            spec.x - spec.gold_rim_w,
+            spec.y - spec.gold_rim_w,
+            spec.w + spec.gold_rim_w * 2.0,
+            spec.h + spec.gold_rim_w * 2.0,
+            with_alpha(spec.gold_rim_color, a),
+        );
+    }
+
+    // Beveled team-accent or bronze frame wrapping all four edges.
+    mesh.push_screen_rect(
+        cam,
+        spec.x - 1.0,
+        spec.y - 1.0,
+        spec.w + 2.0,
+        spec.h + 2.0,
+        with_alpha(spec.trim_color, a),
+    );
+    mesh.push_screen_rect(
+        cam,
+        spec.x - 1.0,
+        spec.y - 1.0,
+        spec.w + 2.0,
+        1.5,
+        with_alpha(TEXT_CREAM_LIGHT, 0.18 * a),
+    );
+    mesh.push_screen_rect(
+        cam,
+        spec.x - 1.0,
+        spec.y + spec.h - 0.5,
+        spec.w + 2.0,
+        1.5,
+        with_alpha(ARENA_INK_OUTLINE, 0.24 * a),
+    );
+
+    // Inner dark ink lip & warm aged parchment gradient surface.
+    let left_t = if spec.outer_side_right {
+        spec.trim
+    } else {
+        spec.outer_side_trim
+    };
+    let right_t = if spec.outer_side_right {
+        spec.outer_side_trim
+    } else {
+        spec.trim
+    };
+    let ix = spec.x + left_t;
+    let iy = spec.y + spec.trim;
+    let iw = (spec.w - left_t - right_t).max(4.0);
+    let ih = (spec.h - spec.trim * 2.0).max(4.0);
+    mesh.push_screen_rect(cam, ix, iy, iw, ih, ink);
+
+    let px = ix + spec.inner_ink;
+    let py = iy + spec.inner_ink;
+    let pw = (iw - spec.inner_ink * 2.0).max(2.0);
+    let ph = (ih - spec.inner_ink * 2.0).max(2.0);
+    mesh.push_screen_rect_vgrad(
+        cam,
+        px,
+        py,
+        pw,
+        ph,
+        with_alpha(HUD_PARCHMENT_LIGHT, a),
+        with_alpha(HUD_PARCHMENT_SHADE, a),
+    );
+    // Subtle top sunlit edge & lower inner aging vignette.
+    mesh.push_screen_rect(cam, px, py, pw, 2.0, with_alpha(TEXT_CREAM_LIGHT, 0.26 * a));
+    let vig_h = 5.0_f32.min(ph * 0.25);
+    mesh.push_screen_rect_vgrad(
+        cam,
+        px,
+        py + ph - vig_h,
+        pw,
+        vig_h,
+        with_alpha(HUD_BRONZE_DARK, 0.0),
+        with_alpha(HUD_BRONZE_DARK, 0.16 * a),
+    );
+
+    // Recessed inner hairline border.
+    if spec.rule_inset > 0.0 && pw > spec.rule_inset * 2.0 + 8.0 && ph > spec.rule_inset * 2.0 + 8.0
+    {
+        let rx = px + spec.rule_inset;
+        let ry = py + spec.rule_inset;
+        let rw = pw - spec.rule_inset * 2.0;
+        let rh = ph - spec.rule_inset * 2.0;
+        let rt = 1.5_f32;
+        let rule = with_alpha(HUD_PARCHMENT_INNER_RULE, 0.88 * a);
+        mesh.push_screen_rect(cam, rx, ry, rw, rt, rule);
+        mesh.push_screen_rect(cam, rx, ry + rh - rt, rw, rt, rule);
+        mesh.push_screen_rect(cam, rx, ry, rt, rh, rule);
+        mesh.push_screen_rect(cam, rx + rw - rt, ry, rt, rh, rule);
+    }
+
+    if spec.rivet_arm > 0.0 && spec.rivet_thick > 0.0 {
+        draw_bronze_corner_rivets(mesh, cam, spec, pad_out);
+    }
+}
+
+/// Draws four stepped L-shaped forged bronze corner brackets with square rivet studs.
+fn draw_bronze_corner_rivets(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    spec: ParchmentFrameSpec,
+    pad_out: f32,
+) {
+    let a = spec.alpha.clamp(0.0, 1.0);
+    let ink = with_alpha(ARENA_INK_OUTLINE, a);
+    let dark = with_alpha(HUD_BRONZE_DARK, a);
+    let mid = with_alpha(HUD_BRONZE_MID, a);
+    let light = with_alpha(HUD_BRONZE_LIGHT, a);
+    let ink_pad = 1.5_f32;
+    let expand = pad_out + spec.rivet_overhang - ink_pad;
+    let left = spec.x - expand;
+    let top = spec.y - expand;
+    let right = spec.x + spec.w + expand;
+    let bottom = spec.y + spec.h + expand;
+    let arm = spec.rivet_arm;
+    let thick = spec.rivet_thick;
+    let blk = thick + 4.0;
+    let stud = (blk * 0.42).max(4.0);
+
+    let corners = [
+        (left, top, false, false),
+        (right, top, true, false),
+        (left, bottom, false, true),
+        (right, bottom, true, true),
+    ];
+    for (cx, cy, flip_x, flip_y) in corners {
+        let hx = if flip_x { cx - arm } else { cx };
+        let hy = if flip_y { cy - thick } else { cy };
+        let vx = if flip_x { cx - thick } else { cx };
+        let vy = if flip_y { cy - arm } else { cy };
+        let bx = if flip_x { cx - blk } else { cx };
+        let by = if flip_y { cy - blk } else { cy };
+
+        // Outer dark ink silhouette.
+        mesh.push_screen_rect(
+            cam,
+            hx - ink_pad,
+            hy - ink_pad,
+            arm + ink_pad * 2.0,
+            thick + ink_pad * 2.0,
+            ink,
+        );
+        mesh.push_screen_rect(
+            cam,
+            vx - ink_pad,
+            vy - ink_pad,
+            thick + ink_pad * 2.0,
+            arm + ink_pad * 2.0,
+            ink,
+        );
+        mesh.push_screen_rect(
+            cam,
+            bx - ink_pad,
+            by - ink_pad,
+            blk + ink_pad * 2.0,
+            blk + ink_pad * 2.0,
+            ink,
+        );
+
+        // Dark bronze base & hammered mid bronze fill.
+        mesh.push_screen_rect(cam, hx, hy, arm, thick, dark);
+        mesh.push_screen_rect(cam, vx, vy, thick, arm, dark);
+        mesh.push_screen_rect(cam, bx, by, blk, blk, dark);
+
+        let ins = 1.0_f32;
+        mesh.push_screen_rect(
+            cam,
+            hx + ins,
+            hy + ins,
+            arm - ins * 2.0,
+            thick - ins * 2.0,
+            mid,
+        );
+        mesh.push_screen_rect(
+            cam,
+            vx + ins,
+            vy + ins,
+            thick - ins * 2.0,
+            arm - ins * 2.0,
+            mid,
+        );
+        mesh.push_screen_rect(
+            cam,
+            bx + ins,
+            by + ins,
+            blk - ins * 2.0,
+            blk - ins * 2.0,
+            mid,
+        );
+
+        // Sunlit top/left bevel highlight.
+        mesh.push_screen_rect(cam, hx + ins, hy + ins, arm - ins * 2.0, 1.5, light);
+        mesh.push_screen_rect(cam, vx + ins, vy + ins, 1.5, arm - ins * 2.0, light);
+
+        // Center forged rivet stud matching ChamferedSquare corner pillar caps.
+        let sx = bx + (blk - stud) * 0.5;
+        let sy = by + (blk - stud) * 0.5;
+        mesh.push_screen_rect(cam, sx, sy, stud, stud, ink);
+        if stud > 2.5 {
+            mesh.push_screen_rect(cam, sx + 1.0, sy + 1.0, stud - 2.0, stud - 2.0, light);
+        }
+    }
+}
+
+/// Parameters for a recessed dark-stone HUD gauge bar (`HP` or `ULT`) with tactile highlights.
+#[derive(Debug, Clone, Copy)]
+struct GaugeBarStyle {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ratio: f32,
+    fill_color: LinearColor,
+    highlight_color: LinearColor,
+    active_ring: Option<LinearColor>,
+    leading_sheen: Option<LinearColor>,
+}
+
+fn draw_colosseum_gauge_bar(mesh: &mut MeshBuilder, cam: Camera2D, style: GaugeBarStyle) {
+    if style.w <= 0.0 || style.h <= 0.0 {
+        return;
+    }
+    if let Some(ring) = style.active_ring {
+        mesh.push_screen_rect(
+            cam,
+            style.x - 3.5,
+            style.y - 3.5,
+            style.w + 7.0,
+            style.h + 7.0,
+            ring,
+        );
+    }
+    mesh.push_screen_rect(
+        cam,
+        style.x - 2.0,
+        style.y - 2.0,
+        style.w + 4.0,
+        style.h + 4.0,
+        ARENA_INK_OUTLINE,
+    );
+    mesh.push_screen_rect(cam, style.x, style.y, style.w, style.h, HUD_TRACK_STONE);
+    let track_shadow_h = (style.h * 0.24).clamp(2.0, 4.0);
+    mesh.push_screen_rect(
+        cam,
+        style.x,
+        style.y,
+        style.w,
+        track_shadow_h,
+        HUD_TRACK_STONE_SHADE,
+    );
+
+    let ratio = style.ratio.clamp(0.0, 1.0);
+    let fill_w = style.w * ratio;
+    if fill_w <= 0.5 {
+        return;
+    }
+    mesh.push_screen_rect(cam, style.x, style.y, fill_w, style.h, style.fill_color);
+    let hi_h = (style.h * 0.25).clamp(2.0, 4.5);
+    mesh.push_screen_rect(cam, style.x, style.y, fill_w, hi_h, style.highlight_color);
+    let shade_h = (style.h * 0.18).clamp(1.5, 3.0);
+    mesh.push_screen_rect(
+        cam,
+        style.x,
+        style.y + style.h - shade_h,
+        fill_w,
+        shade_h,
+        with_alpha(ARENA_INK_OUTLINE, 0.24),
+    );
+    if let Some(sheen) = style.leading_sheen
+        && ratio > 0.02
+        && ratio < 0.995
+        && fill_w > 8.0
+    {
+        let sheen_w = (style.w * 0.08).clamp(8.0, 22.0).min(fill_w);
+        mesh.push_screen_rect_hgrad(
+            cam,
+            style.x + fill_w - sheen_w,
+            style.y,
+            sheen_w,
+            style.h,
+            with_alpha(sheen, 0.0),
+            with_alpha(sheen, 0.72),
+        );
+        mesh.push_screen_rect(
+            cam,
+            style.x + fill_w - 2.0,
+            style.y,
+            2.0,
+            style.h,
+            with_alpha(sheen, 0.92),
+        );
+    }
+    if ratio < 0.995 {
+        mesh.push_screen_rect(
+            cam,
+            style.x + fill_w,
+            style.y,
+            1.5,
+            style.h,
+            with_alpha(ARENA_INK_OUTLINE, 0.55),
+        );
+    }
+}
+
+fn colosseum_hp_bar_colors(eliminated: bool, hp_ratio: f32) -> (LinearColor, LinearColor) {
+    if eliminated {
+        (BADGE_ELIM_RED, HUD_HP_RED_HIGHLIGHT)
+    } else if hp_ratio > 0.60 {
+        (BADGE_WIN_GREEN, HUD_HP_HIGHLIGHT)
+    } else if hp_ratio >= 0.30 {
+        (GOLD_ACCENT, HUD_HP_AMBER_HIGHLIGHT)
+    } else {
+        (BADGE_ELIM_RED, HUD_HP_RED_HIGHLIGHT)
+    }
+}
+
+/// Draws centered `TIME | PARRY | HITS` metrics separated by crisp vertical bronze divider bars.
+#[allow(clippy::too_many_arguments)]
+fn draw_stats_metrics_row(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    snapshot: &RenderSnapshot,
+    center_x: f32,
+    center_y: f32,
+    max_w: f32,
+    max_text_px: f32,
+    div_h: f32,
+    text_color: LinearColor,
+) {
+    let time_str = format!("TIME {:.1}S", snapshot.elapsed_secs);
+    let parry_str = format!("PARRY {}", snapshot.stats.total_parries);
+    let hits_str = format!("HITS {}", snapshot.stats.total_impacts);
+
+    let unit_text_w = MeshBuilder::screen_text_width(&time_str, 1.0)
+        + MeshBuilder::screen_text_width(&parry_str, 1.0)
+        + MeshBuilder::screen_text_width(&hits_str, 1.0);
+    let div_w = 2.5_f32;
+    let gap_factor = 3.8_f32;
+    let raw_w = unit_text_w * max_text_px + 2.0 * (max_text_px * gap_factor * 2.0 + div_w);
+    let scale = if raw_w > max_w && raw_w > 0.0 {
+        max_w / raw_w
+    } else {
+        1.0
+    };
+    let text_px = (max_text_px * scale).max(1.2);
+    let div_gap = text_px * gap_factor;
+    let w_time = MeshBuilder::screen_text_width(&time_str, text_px);
+    let w_parry = MeshBuilder::screen_text_width(&parry_str, text_px);
+    let w_hits = MeshBuilder::screen_text_width(&hits_str, text_px);
+    let total_w = w_time + w_parry + w_hits + 2.0 * (div_gap * 2.0 + div_w);
+
+    let mut cur_x = center_x - total_w * 0.5;
+    let text_y = center_y - text_px * 3.5;
+    let div_y = center_y - div_h * 0.5;
+    mesh.push_screen_text(cam, &time_str, cur_x, text_y, text_px, text_color, None);
+    cur_x += w_time + div_gap;
+    mesh.push_screen_rect(cam, cur_x, div_y, div_w, div_h, HUD_DIVIDER);
+    cur_x += div_w + div_gap;
+    mesh.push_screen_text(cam, &parry_str, cur_x, text_y, text_px, text_color, None);
+    cur_x += w_parry + div_gap;
+    mesh.push_screen_rect(cam, cur_x, div_y, div_w, div_h, HUD_DIVIDER);
+    cur_x += div_w + div_gap;
+    mesh.push_screen_text(cam, &hits_str, cur_x, text_y, text_px, text_color, None);
+}
+
 #[allow(
     clippy::cast_precision_loss,
     clippy::too_many_lines,
@@ -2425,37 +2976,45 @@ fn draw_hud_shorts_9x16(
         let body = *body;
         let cx = margin_x + (idx as f32) * (card_w + gap);
         let cfg = contestant_map.get(body.id.as_str()).copied();
-        let accent = cfg.map_or(PRIMARY, |c| parse_hex_or(&c.weapon.color_hex, PRIMARY));
+        let layout = hud_card_layout(cam, cx, card_w, card_y, card_h, idx, count);
+        let team_fallback = if layout.align_right {
+            HUD_TEAM_RIGHT_CRIMSON
+        } else if idx == 0 {
+            HUD_TEAM_LEFT_BLUE
+        } else {
+            PRIMARY
+        };
+        let accent = cfg.map_or(team_fallback, |c| {
+            parse_hex_or(&c.weapon.color_hex, team_fallback)
+        });
         let label = cfg.map_or(body.id.as_str(), |c| c.weapon.display_name.as_str());
         let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
 
-        let layout = hud_card_layout(cam, cx, card_w, card_y, card_h, idx, count);
         if is_colosseum {
-            mesh.push_screen_rect(
+            draw_parchment_card_frame(
+                mesh,
                 cam,
-                cx + 4.0,
-                card_y + 4.0,
-                card_w,
-                card_h,
-                PARCHMENT_SHADOW,
+                ParchmentFrameSpec {
+                    x: cx,
+                    y: card_y,
+                    w: card_w,
+                    h: card_h,
+                    outer_ink: 2.0,
+                    gold_rim_w: 0.0,
+                    trim: 4.0,
+                    outer_side_trim: 8.0,
+                    outer_side_right: layout.align_right,
+                    inner_ink: 1.5,
+                    rule_inset: 3.5,
+                    rivet_arm: 20.0,
+                    rivet_thick: 7.0,
+                    rivet_overhang: 2.0,
+                    shadow_offset: [4.0, 4.0],
+                    trim_color: accent,
+                    gold_rim_color: GOLD_ACCENT,
+                    alpha: 1.0,
+                },
             );
-            mesh.push_screen_rect(
-                cam,
-                cx - 3.5,
-                card_y - 3.5,
-                card_w + 7.0,
-                card_h + 7.0,
-                PARCHMENT_SHADOW,
-            );
-            mesh.push_screen_rect(
-                cam,
-                cx - 2.5,
-                card_y - 2.5,
-                card_w + 5.0,
-                card_h + 5.0,
-                BRONZE_BORDER,
-            );
-            mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, PARCHMENT_IVORY);
         } else {
             mesh.push_screen_rect(
                 cam,
@@ -2466,15 +3025,15 @@ fn draw_hud_shorts_9x16(
                 BORDER_SUBTLE,
             );
             mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, SURFACE_ELEVATED);
+            mesh.push_screen_rect(
+                cam,
+                layout.accent_x,
+                card_y,
+                layout.accent_w,
+                card_h,
+                accent,
+            );
         }
-        mesh.push_screen_rect(
-            cam,
-            layout.accent_x,
-            card_y,
-            layout.accent_w,
-            card_h,
-            accent,
-        );
 
         let is_ult_ready_or_active = body.ultimate_enabled
             && (body.ultimate_active_ticks > 0 || body.ultimate_gauge >= 99.5);
@@ -2488,6 +3047,7 @@ fn draw_hud_shorts_9x16(
             accent,
             is_ult_ready_or_active,
             layout.align_right,
+            is_colosseum,
         );
 
         let content_x = layout.content_left;
@@ -2550,9 +3110,17 @@ fn draw_hud_shorts_9x16(
                 row2_y - 1.5,
                 p_pill_w + 3.0,
                 badge_h + 3.0,
-                BRONZE_BORDER,
+                HUD_BRONZE_DARK,
             );
-            mesh.push_screen_rect(cam, content_x, row2_y, p_pill_w, badge_h, GOLD_ACCENT);
+            mesh.push_screen_rect_vgrad(
+                cam,
+                content_x,
+                row2_y,
+                p_pill_w,
+                badge_h,
+                HUD_PASSIVE_BG,
+                HUD_PASSIVE_BG_SHADE,
+            );
             mesh.push_screen_text(
                 cam,
                 "PASSIVE",
@@ -2627,46 +3195,44 @@ fn draw_hud_shorts_9x16(
         } else {
             0.0
         };
-        mesh.push_screen_rect(
-            cam,
-            bar_x - 2.0,
-            bar_y - 2.0,
-            bar_w + 4.0,
-            bar_h + 4.0,
-            if is_colosseum {
-                PARCHMENT_SHADOW
-            } else {
-                ARENA_INK_OUTLINE
-            },
-        );
-        mesh.push_screen_rect(
-            cam,
-            bar_x,
-            bar_y,
-            bar_w,
-            bar_h,
-            if is_colosseum {
-                BG_SANDSTONE_DARK
-            } else {
-                NEUTRAL
-            },
-        );
-        let fill_color = if body.eliminated {
-            if is_colosseum { BADGE_ELIM_RED } else { ERROR }
-        } else if hp_ratio > 0.45 {
-            if is_colosseum {
-                BADGE_WIN_GREEN
-            } else {
-                SUCCESS
-            }
-        } else if hp_ratio > 0.20 {
-            if is_colosseum { GOLD_ACCENT } else { PRIMARY }
-        } else if is_colosseum {
-            BADGE_ELIM_RED
+        if is_colosseum {
+            let (fill_color, highlight_color) = colosseum_hp_bar_colors(body.eliminated, hp_ratio);
+            draw_colosseum_gauge_bar(
+                mesh,
+                cam,
+                GaugeBarStyle {
+                    x: bar_x,
+                    y: bar_y,
+                    w: bar_w,
+                    h: bar_h,
+                    ratio: hp_ratio,
+                    fill_color,
+                    highlight_color,
+                    active_ring: None,
+                    leading_sheen: None,
+                },
+            );
         } else {
-            ERROR
-        };
-        mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
+            mesh.push_screen_rect(
+                cam,
+                bar_x - 2.0,
+                bar_y - 2.0,
+                bar_w + 4.0,
+                bar_h + 4.0,
+                ARENA_INK_OUTLINE,
+            );
+            mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
+            let fill_color = if body.eliminated {
+                ERROR
+            } else if hp_ratio > 0.60 {
+                SUCCESS
+            } else if hp_ratio >= 0.30 {
+                PRIMARY
+            } else {
+                ERROR
+            };
+            mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
+        }
 
         // Row 4: Conditional `ULT` gauge / active countdown drain bar (hidden completely when OFF),
         // paired with a clean two-line effect banner directly beneath the card.
@@ -2683,7 +3249,7 @@ fn draw_hud_shorts_9x16(
                 24.0,
                 2.2,
                 2.0,
-                is_colosseum.then_some(TEXT_DARK_CHARCOAL),
+                is_colosseum,
             );
 
             let (headline, effect_label) = format_ultimate_banner_lines(cfg);
@@ -2716,48 +3282,47 @@ fn draw_hud_shorts_9x16(
         }
     }
 
-    // 3. Compact stats plaque directly below the decagon (`y = 1404..=1476`, `x = 180..=900`),
+    // 3. Compact stats plaque directly below the arena (`y = 1404..=1476`, `x = 180..=900`),
     // keeping `x <= 900` clear of YouTube right buttons and `y >= 1498` (22%) clean bottom safe zone.
     let pill_w = 720.0_f32;
     let pill_h = 72.0_f32;
     let pill_x = (w - pill_w) * 0.5;
     let pill_y = 1404.0_f32;
     if is_colosseum {
-        mesh.push_screen_rect(
-            cam,
-            pill_x + 4.0,
-            pill_y + 4.0,
-            pill_w,
-            pill_h,
-            PARCHMENT_SHADOW,
-        );
-        mesh.push_screen_rect(
-            cam,
-            pill_x - 3.5,
-            pill_y - 3.5,
-            pill_w + 7.0,
-            pill_h + 7.0,
-            PARCHMENT_SHADOW,
-        );
-        mesh.push_screen_rect(
-            cam,
-            pill_x - 2.5,
-            pill_y - 2.5,
-            pill_w + 5.0,
-            pill_h + 5.0,
-            BRONZE_BORDER,
-        );
-        mesh.push_screen_rect(cam, pill_x, pill_y, pill_w, pill_h, PARCHMENT_IVORY);
-        draw_corner_brackets(
+        draw_parchment_card_frame(
             mesh,
             cam,
-            pill_x + 4.0,
-            pill_y + 4.0,
-            pill_w - 8.0,
-            pill_h - 8.0,
-            14.0,
-            3.0,
-            GOLD_ACCENT,
+            ParchmentFrameSpec {
+                x: pill_x,
+                y: pill_y,
+                w: pill_w,
+                h: pill_h,
+                outer_ink: 2.0,
+                gold_rim_w: 0.0,
+                trim: 3.5,
+                outer_side_trim: 3.5,
+                outer_side_right: false,
+                inner_ink: 1.5,
+                rule_inset: 4.0,
+                rivet_arm: 18.0,
+                rivet_thick: 6.5,
+                rivet_overhang: 2.0,
+                shadow_offset: [4.0, 4.0],
+                trim_color: HUD_BRONZE_MID,
+                gold_rim_color: GOLD_ACCENT,
+                alpha: 1.0,
+            },
+        );
+        draw_stats_metrics_row(
+            mesh,
+            cam,
+            snapshot,
+            w * 0.5,
+            pill_y + pill_h * 0.5,
+            pill_w - 64.0,
+            3.6,
+            pill_h * 0.50,
+            TEXT_DARK_CHARCOAL,
         );
     } else {
         mesh.push_screen_rect(
@@ -2769,26 +3334,21 @@ fn draw_hud_shorts_9x16(
             BORDER_SUBTLE,
         );
         mesh.push_screen_rect(cam, pill_x, pill_y, pill_w, pill_h, SURFACE_ELEVATED);
+        let pill_text = format!(
+            "TIME {:.1}S   PARRY {}   HITS {}",
+            snapshot.elapsed_secs, snapshot.stats.total_parries, snapshot.stats.total_impacts
+        );
+        let pill_text_size = 3.8_f32;
+        mesh.push_screen_text_centered(
+            cam,
+            &pill_text,
+            w * 0.5,
+            pill_y + (pill_h - pill_text_size * 7.0) * 0.5,
+            pill_text_size,
+            ON_SURFACE,
+            None,
+        );
     }
-
-    let pill_text = format!(
-        "TIME {:.1}S   PARRY {}   HITS {}",
-        snapshot.elapsed_secs, snapshot.stats.total_parries, snapshot.stats.total_impacts
-    );
-    let pill_text_size = 3.8_f32;
-    mesh.push_screen_text_centered(
-        cam,
-        &pill_text,
-        w * 0.5,
-        pill_y + (pill_h - pill_text_size * 7.0) * 0.5,
-        pill_text_size,
-        if is_colosseum {
-            TEXT_DARK_CHARCOAL
-        } else {
-            ON_SURFACE
-        },
-        None,
-    );
 
     // 3.5. Optional opening retention hook callout plaque (e.g. `"PICK YOUR WINNER!"`)
     // placed cleanly at `x ≈ 220..860`, `y ≈ 532..596` beneath Ultimate banners.
@@ -2965,51 +3525,56 @@ fn draw_hud_widescreen_16x9(
         let body = *body;
         let cx = pad + (idx as f32) * (card_w + gap);
         let cfg = contestant_map.get(body.id.as_str()).copied();
-        let accent = cfg.map_or(PRIMARY, |c| parse_hex_or(&c.weapon.color_hex, PRIMARY));
+        let layout = hud_card_layout(cam, cx, card_w, card_y, card_h, idx, count);
+        let team_fallback = if layout.align_right {
+            HUD_TEAM_RIGHT_CRIMSON
+        } else if idx == 0 {
+            HUD_TEAM_LEFT_BLUE
+        } else {
+            PRIMARY
+        };
+        let accent = cfg.map_or(team_fallback, |c| {
+            parse_hex_or(&c.weapon.color_hex, team_fallback)
+        });
         let label = cfg.map_or(body.id.as_str(), |c| c.weapon.display_name.as_str());
         let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
 
-        let layout = hud_card_layout(cam, cx, card_w, card_y, card_h, idx, count);
-        let strip_color = if is_tournament {
-            if layout.align_right {
-                ACCENT_STEEL_BLUE
-            } else {
-                BADGE_ELIM_RED
-            }
-        } else {
-            accent
-        };
-
         if is_tournament {
-            // Warm Parchment Ivory card with solid 2D shadow & forged bronze border.
-            mesh.push_screen_rect(
+            draw_parchment_card_frame(
+                mesh,
                 cam,
-                cx + 4.0,
-                card_y + 4.0,
-                card_w,
-                card_h,
-                PARCHMENT_SHADOW,
+                ParchmentFrameSpec {
+                    x: cx,
+                    y: card_y,
+                    w: card_w,
+                    h: card_h,
+                    outer_ink: 1.5,
+                    gold_rim_w: 0.0,
+                    trim: 2.5,
+                    outer_side_trim: 5.5,
+                    outer_side_right: layout.align_right,
+                    inner_ink: 1.0,
+                    rule_inset: 0.0,
+                    rivet_arm: 14.0,
+                    rivet_thick: 4.5,
+                    rivet_overhang: 1.5,
+                    shadow_offset: [3.0, 3.0],
+                    trim_color: accent,
+                    gold_rim_color: GOLD_ACCENT,
+                    alpha: 1.0,
+                },
             );
-            mesh.push_screen_rect(
-                cam,
-                cx - 2.5,
-                card_y - 2.5,
-                card_w + 5.0,
-                card_h + 5.0,
-                BRONZE_BORDER,
-            );
-            mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, PARCHMENT_IVORY);
         } else {
             mesh.push_screen_rect(cam, cx, card_y, card_w, card_h, SURFACE_PANEL);
+            mesh.push_screen_rect(
+                cam,
+                layout.accent_x,
+                card_y,
+                layout.accent_w,
+                card_h,
+                accent,
+            );
         }
-        mesh.push_screen_rect(
-            cam,
-            layout.accent_x,
-            card_y,
-            layout.accent_w,
-            card_h,
-            strip_color,
-        );
 
         let is_ult_ready_or_active = body.ultimate_enabled
             && (body.ultimate_active_ticks > 0 || body.ultimate_gauge >= 99.5);
@@ -3023,6 +3588,7 @@ fn draw_hud_widescreen_16x9(
             accent,
             is_ult_ready_or_active,
             layout.align_right,
+            is_tournament,
         );
 
         let content_x = layout.content_left;
@@ -3047,12 +3613,17 @@ fn draw_hud_widescreen_16x9(
         let name_max_w = (dmg_x - content_x - 18.0).max(56.0);
         let unit_name_w = MeshBuilder::screen_text_width(label, 1.0).max(6.0);
         let name_px = (name_max_w / unit_name_w).clamp(1.6, 2.3);
-        mesh.push_screen_text(cam, label, content_x, card_y + 6.0, name_px, name_col, None);
+        let row1_y = if is_tournament {
+            card_y + 7.5
+        } else {
+            card_y + 6.0
+        };
+        mesh.push_screen_text(cam, label, content_x, row1_y, name_px, name_col, None);
         mesh.push_screen_text(
             cam,
             &readout.dmg_label,
             dmg_x,
-            card_y + 6.0 + ((name_px - dmg_font_size) * 7.0 * 0.5).max(0.0),
+            row1_y + ((name_px - dmg_font_size) * 7.0 * 0.5).max(0.0),
             dmg_font_size,
             dmg_col,
             None,
@@ -3070,9 +3641,17 @@ fn draw_hud_widescreen_16x9(
                 row2_y - 1.0,
                 p_w + 2.0,
                 p_h + 2.0,
-                BRONZE_BORDER,
+                HUD_BRONZE_DARK,
             );
-            mesh.push_screen_rect(cam, content_x, row2_y, p_w, p_h, GOLD_ACCENT);
+            mesh.push_screen_rect_vgrad(
+                cam,
+                content_x,
+                row2_y,
+                p_w,
+                p_h,
+                HUD_PASSIVE_BG,
+                HUD_PASSIVE_BG_SHADE,
+            );
             mesh.push_screen_text(
                 cam,
                 "PASSIVE",
@@ -3155,34 +3734,35 @@ fn draw_hud_widescreen_16x9(
         let bar_w = (content_right - bar_x).max(20.0);
 
         if is_tournament {
-            mesh.push_screen_rect(
+            let (fill_color, highlight_color) = colosseum_hp_bar_colors(body.eliminated, hp_ratio);
+            draw_colosseum_gauge_bar(
+                mesh,
                 cam,
-                bar_x - 1.5,
-                bar_y - 1.5,
-                bar_w + 3.0,
-                bar_h + 3.0,
-                PARCHMENT_SHADOW,
+                GaugeBarStyle {
+                    x: bar_x,
+                    y: bar_y,
+                    w: bar_w,
+                    h: bar_h,
+                    ratio: hp_ratio,
+                    fill_color,
+                    highlight_color,
+                    active_ring: None,
+                    leading_sheen: None,
+                },
             );
-            mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, PARCHMENT_CREAM_TINT);
         } else {
             mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
-        }
-        let fill_color = if body.eliminated {
-            if is_tournament { BADGE_ELIM_RED } else { ERROR }
-        } else if hp_ratio > 0.45 {
-            if is_tournament {
-                BADGE_WIN_GREEN
-            } else {
+            let fill_color = if body.eliminated {
+                ERROR
+            } else if hp_ratio > 0.60 {
                 SUCCESS
-            }
-        } else if hp_ratio > 0.20 {
-            if is_tournament { GOLD_ACCENT } else { PRIMARY }
-        } else if is_tournament {
-            BADGE_ELIM_RED
-        } else {
-            ERROR
-        };
-        mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
+            } else if hp_ratio >= 0.30 {
+                PRIMARY
+            } else {
+                ERROR
+            };
+            mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
+        }
 
         // Row 4: Conditional `ULT` gauge / active countdown drain bar (hidden completely when OFF),
         // paired with a clean thin effect strip tucked in the outer margin below the header.
@@ -3191,7 +3771,7 @@ fn draw_hud_widescreen_16x9(
                 mesh,
                 cam,
                 body,
-                strip_color,
+                accent,
                 content_x,
                 bar_x,
                 card_y + 74.0,
@@ -3199,7 +3779,7 @@ fn draw_hud_widescreen_16x9(
                 14.0,
                 1.6,
                 1.5,
-                is_tournament.then_some(TEXT_DARK_CHARCOAL),
+                is_tournament,
             );
 
             let (headline, effect_label) = format_ultimate_banner_lines(cfg);
@@ -3212,7 +3792,7 @@ fn draw_hud_widescreen_16x9(
                     banner,
                     &headline,
                     &effect_label,
-                    strip_color,
+                    accent,
                     is_ult_ready_or_active,
                     2.6,
                     2.0,
@@ -3245,7 +3825,46 @@ fn draw_hud_widescreen_16x9(
             footer_h,
             with_alpha(BG_SANDSTONE_DARK, 0.94),
         );
-        mesh.push_screen_rect(cam, 0.0, fy, w, 3.0, GOLD_ACCENT);
+        mesh.push_screen_rect(cam, 0.0, fy, w, 2.5, HUD_BRONZE_MID);
+        let plaque_w = 660.0_f32;
+        let plaque_h = 38.0_f32;
+        let plaque_x = (w - plaque_w) * 0.5;
+        let plaque_y = fy + 8.0;
+        draw_parchment_card_frame(
+            mesh,
+            cam,
+            ParchmentFrameSpec {
+                x: plaque_x,
+                y: plaque_y,
+                w: plaque_w,
+                h: plaque_h,
+                outer_ink: 1.5,
+                gold_rim_w: 0.0,
+                trim: 2.5,
+                outer_side_trim: 2.5,
+                outer_side_right: false,
+                inner_ink: 1.0,
+                rule_inset: 0.0,
+                rivet_arm: 12.0,
+                rivet_thick: 4.0,
+                rivet_overhang: 1.0,
+                shadow_offset: [0.0, 0.0],
+                trim_color: HUD_BRONZE_MID,
+                gold_rim_color: GOLD_ACCENT,
+                alpha: 1.0,
+            },
+        );
+        draw_stats_metrics_row(
+            mesh,
+            cam,
+            snapshot,
+            w * 0.5,
+            plaque_y + plaque_h * 0.5,
+            plaque_w - 48.0,
+            2.6,
+            20.0,
+            TEXT_DARK_CHARCOAL,
+        );
     } else {
         mesh.push_screen_rect(
             cam,
@@ -3256,26 +3875,21 @@ fn draw_hud_widescreen_16x9(
             with_alpha(SURFACE_ELEVATED, 0.92),
         );
         mesh.push_screen_rect(cam, 0.0, fy, w, 2.0, BORDER_SUBTLE);
+        let footer_text = format!(
+            "TIME {:.1}S   PARRY {}   HITS {}",
+            snapshot.elapsed_secs, snapshot.stats.total_parries, snapshot.stats.total_impacts
+        );
+        let footer_px = 3.0_f32;
+        mesh.push_screen_text_centered(
+            cam,
+            &footer_text,
+            w * 0.5,
+            fy + (footer_h - footer_px * 7.0) * 0.5,
+            footer_px,
+            ON_SURFACE,
+            None,
+        );
     }
-
-    let footer_text = format!(
-        "TIME {:.1}S   PARRY {}   HITS {}",
-        snapshot.elapsed_secs, snapshot.stats.total_parries, snapshot.stats.total_impacts
-    );
-    let footer_px = 3.0_f32;
-    mesh.push_screen_text_centered(
-        cam,
-        &footer_text,
-        w * 0.5,
-        fy + (footer_h - footer_px * 7.0) * 0.5,
-        footer_px,
-        if is_tournament {
-            TEXT_CREAM_LIGHT
-        } else {
-            ON_SURFACE
-        },
-        None,
-    );
 
     // Optional opening retention hook callout plaque in 16:9.
     if let Some(overlay) = hook_callout {
@@ -3390,62 +4004,57 @@ fn draw_hook_callout_plaque(
     let y = base_y + y_offset;
     let is_colosseum = theme == RenderTheme::Colosseum;
 
-    // 1. Offset 2D drop shadow + outer dark ink rim + thick hammered gold frame.
-    let shadow_col = with_alpha(
-        if is_colosseum {
-            PARCHMENT_SHADOW
-        } else {
-            ARENA_INK_OUTLINE
-        },
-        0.82 * alpha,
-    );
-    mesh.push_screen_rect(cam, x + 5.0, y + 6.0, w, h, shadow_col);
-    mesh.push_screen_rect(
-        cam,
-        x - 6.0,
-        y - 6.0,
-        w + 12.0,
-        h + 12.0,
-        with_alpha(
-            if is_colosseum {
-                PARCHMENT_SHADOW
-            } else {
-                ARENA_INK_OUTLINE
-            },
-            alpha,
-        ),
-    );
-    mesh.push_screen_rect(
-        cam,
-        x - 4.0,
-        y - 4.0,
-        w + 8.0,
-        h + 8.0,
-        with_alpha(GOLD_ACCENT, alpha),
-    );
-
+    // 1. Offset 2D drop shadow + outer dark ink rim + hammered gold/bronze aged parchment plaque.
     if is_colosseum {
-        mesh.push_screen_rect(
-            cam,
-            x - 1.0,
-            y - 1.0,
-            w + 2.0,
-            h + 2.0,
-            with_alpha(BRONZE_BORDER, alpha),
-        );
-        mesh.push_screen_rect(cam, x, y, w, h, with_alpha(PARCHMENT_IVORY, alpha));
-        draw_corner_brackets(
+        draw_parchment_card_frame(
             mesh,
             cam,
-            x + 5.0,
-            y + 5.0,
-            w - 10.0,
-            h - 10.0,
-            14.0,
-            3.0,
-            with_alpha(GOLD_ACCENT, alpha),
+            ParchmentFrameSpec {
+                x,
+                y,
+                w,
+                h,
+                outer_ink: 3.0,
+                gold_rim_w: 3.0,
+                trim: 1.5,
+                outer_side_trim: 1.5,
+                outer_side_right: false,
+                inner_ink: 1.0,
+                rule_inset: 4.0,
+                rivet_arm: 16.0,
+                rivet_thick: 5.5,
+                rivet_overhang: 0.0,
+                shadow_offset: [5.0, 6.0],
+                trim_color: HUD_BRONZE_DARK,
+                gold_rim_color: GOLD_ACCENT,
+                alpha,
+            },
         );
     } else {
+        mesh.push_screen_rect(
+            cam,
+            x + 5.0,
+            y + 6.0,
+            w,
+            h,
+            with_alpha(ARENA_INK_OUTLINE, 0.82 * alpha),
+        );
+        mesh.push_screen_rect(
+            cam,
+            x - 6.0,
+            y - 6.0,
+            w + 12.0,
+            h + 12.0,
+            with_alpha(ARENA_INK_OUTLINE, alpha),
+        );
+        mesh.push_screen_rect(
+            cam,
+            x - 4.0,
+            y - 4.0,
+            w + 8.0,
+            h + 8.0,
+            with_alpha(GOLD_ACCENT, alpha),
+        );
         mesh.push_screen_rect(cam, x, y, w, h, with_alpha(SURFACE_ELEVATED, alpha));
     }
 
@@ -3486,8 +4095,8 @@ fn draw_hook_callout_plaque(
     }
 }
 
-/// Warm Parchment Ivory variant of the two-line Ultimate banner for 16:9 Tournament matches.
-#[allow(clippy::too_many_arguments)]
+/// Warm aged-parchment variant of the two-line Ultimate banner for `RenderTheme::Colosseum`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn draw_tournament_ultimate_banner(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -3510,57 +4119,78 @@ fn draw_tournament_ultimate_banner(
         return;
     }
 
-    let border_w = if is_highlighted { 3.0_f32 } else { 2.0_f32 };
-    let border_color = if is_highlighted {
+    // Strictly inset inside `rect` so the bottom ink rim stays at exact `y + h` (e.g. `y <= 512.0`
+    // in 9:16), preserving the full 30 px clearance above the ChamferedSquare flat top wall.
+    let bevel_color = if is_highlighted {
         GOLD_ACCENT
     } else {
-        BRONZE_BORDER
+        HUD_BRONZE_MID
     };
-    mesh.push_screen_rect(
+    mesh.push_screen_rect(cam, x, y, w, h, ARENA_INK_OUTLINE);
+    mesh.push_screen_rect(cam, x + 2.0, y + 2.0, w - 4.0, h - 4.0, bevel_color);
+    if !is_highlighted {
+        mesh.push_screen_rect(cam, x + 2.0, y + 2.0, w - 4.0, 1.5, HUD_BRONZE_LIGHT);
+        mesh.push_screen_rect(cam, x + 2.0, y + h - 3.5, w - 4.0, 1.5, HUD_BRONZE_DARK);
+    }
+    mesh.push_screen_rect(cam, x + 4.5, y + 4.5, w - 9.0, h - 9.0, ARENA_INK_OUTLINE);
+
+    let px = x + 5.5;
+    let py = y + 5.5;
+    let pw = (w - 11.0).max(4.0);
+    let ph = (h - 11.0).max(4.0);
+    mesh.push_screen_rect_vgrad(
         cam,
-        x + 4.0,
-        y + 4.0,
-        w,
-        h,
-        with_alpha(PARCHMENT_SHADOW, 0.80),
+        px,
+        py,
+        pw,
+        ph,
+        HUD_PARCHMENT_LIGHT,
+        HUD_PARCHMENT_SHADE,
     );
     mesh.push_screen_rect(
         cam,
-        x - border_w,
-        y - border_w,
-        w + border_w * 2.0,
-        h + border_w * 2.0,
-        border_color,
+        px,
+        py + ph - 3.0,
+        pw,
+        3.0,
+        with_alpha(HUD_BRONZE_DARK, 0.16),
     );
-    mesh.push_screen_rect(cam, x, y, w, h, PARCHMENT_IVORY);
 
-    let accent_w = 8.0_f32;
-    let accent_x = if align_right { x + w - accent_w } else { x };
-    mesh.push_screen_rect(cam, accent_x, y, accent_w, h, accent);
+    let accent_w = 5.0_f32;
+    let accent_x = if align_right { px + pw - accent_w } else { px };
+    mesh.push_screen_rect(cam, accent_x, py, accent_w, ph, accent);
 
-    let pad_inner = 10.0_f32;
+    let pad_inner = 9.0_f32;
     let text_left = if align_right {
-        x + pad_inner
+        px + pad_inner
     } else {
-        x + accent_w + pad_inner
+        px + accent_w + pad_inner
     };
     let text_right = if align_right {
-        x + w - accent_w - pad_inner
+        px + pw - accent_w - pad_inner
     } else {
-        x + w - pad_inner
+        px + pw - pad_inner
     };
     let text_area_w = (text_right - text_left).max(20.0);
 
-    let headline_px = MeshBuilder::fit_screen_text_size(headline, text_area_w, headline_max_px);
-    let effect_px = MeshBuilder::fit_screen_text_size(effect, text_area_w, effect_max_px)
+    let mut headline_px = MeshBuilder::fit_screen_text_size(headline, text_area_w, headline_max_px);
+    let mut effect_px = MeshBuilder::fit_screen_text_size(effect, text_area_w, effect_max_px)
         .min(headline_px * 0.82);
     if headline_px <= 0.0 || effect_px <= 0.0 {
         return;
     }
 
-    let gap_y = 4.0_f32;
+    let mut gap_y = if h <= 46.0 { 3.0_f32 } else { 4.0_f32 };
+    let max_text_h = (ph - 4.0).max(8.0);
+    let raw_h = headline_px * 7.0 + gap_y + effect_px * 7.0;
+    if raw_h > max_text_h {
+        let v_scale = max_text_h / raw_h;
+        headline_px *= v_scale;
+        effect_px *= v_scale;
+        gap_y *= v_scale;
+    }
     let block_h = headline_px * 7.0 + gap_y + effect_px * 7.0;
-    let top_y = y + (h - block_h) * 0.5;
+    let top_y = py + (ph - block_h) * 0.5;
     let headline_w = MeshBuilder::screen_text_width(headline, headline_px);
     let effect_w = MeshBuilder::screen_text_width(effect, effect_px);
     let name_start_x = if align_right {
@@ -3597,7 +4227,7 @@ fn draw_tournament_ultimate_banner(
 /// Draws a weapon icon badge with a flat 2D contestant-colored backing aura and subtle frame.
 /// When `is_ult_highlighted` is true (`ACTIVE` or `READY`), reinforces the frame with `#F2B84B` + accent.
 /// `mirror_x` horizontally reflects the weapon silhouette for mirrored right-hand cards.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn draw_weapon_icon_badge_framed(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -3608,15 +4238,19 @@ fn draw_weapon_icon_badge_framed(
     accent: LinearColor,
     is_ult_highlighted: bool,
     mirror_x: bool,
+    is_colosseum: bool,
 ) {
-    if is_ult_highlighted {
+    let center = [badge_x + badge_size * 0.5, badge_y + badge_size * 0.5];
+    let diamond_half = badge_size * 0.30;
+    if is_colosseum {
+        // Recessed bronze/iron inset emblem badge with team-tinted well.
         mesh.push_screen_rect(
             cam,
             badge_x - 3.0,
             badge_y - 3.0,
             badge_size + 6.0,
             badge_size + 6.0,
-            ARENA_IMPACT_SPARK,
+            ARENA_INK_OUTLINE,
         );
         mesh.push_screen_rect(
             cam,
@@ -3624,53 +4258,143 @@ fn draw_weapon_icon_badge_framed(
             badge_y - 1.5,
             badge_size + 3.0,
             badge_size + 3.0,
-            accent,
-        );
-    } else {
-        mesh.push_screen_rect(
-            cam,
-            badge_x - 1.5,
-            badge_y - 1.5,
-            badge_size + 3.0,
-            badge_size + 3.0,
-            BORDER_SUBTLE,
-        );
-        mesh.push_screen_rect(
-            cam,
-            badge_x - 0.5,
-            badge_y - 0.5,
-            badge_size + 1.0,
-            badge_size + 1.0,
-            with_alpha(accent, 0.55),
-        );
-    }
-    mesh.push_screen_rect(cam, badge_x, badge_y, badge_size, badge_size, SURFACE_PANEL);
-
-    // Subtle flat 2D contestant-colored backing diamond & inner medallion behind the weapon silhouette.
-    let center = [badge_x + badge_size * 0.5, badge_y + badge_size * 0.5];
-    let diamond_half = badge_size * 0.30;
-    mesh.push_screen_oriented_rect(
-        cam,
-        center,
-        diamond_half,
-        diamond_half,
-        FRAC_PI_4,
-        with_alpha(accent, if is_ult_highlighted { 0.34 } else { 0.22 }),
-    );
-    mesh.push_screen_circle(
-        cam,
-        center,
-        badge_size * 0.27,
-        20,
-        with_alpha(
             if is_ult_highlighted {
                 ARENA_IMPACT_SPARK
             } else {
-                accent
+                HUD_BRONZE_MID
             },
-            if is_ult_highlighted { 0.26 } else { 0.16 },
-        ),
-    );
+        );
+        if !is_ult_highlighted {
+            mesh.push_screen_rect(
+                cam,
+                badge_x - 1.5,
+                badge_y - 1.5,
+                badge_size + 3.0,
+                1.5,
+                HUD_BRONZE_LIGHT,
+            );
+            mesh.push_screen_rect(
+                cam,
+                badge_x - 1.5,
+                badge_y + badge_size,
+                badge_size + 3.0,
+                1.5,
+                HUD_BRONZE_DARK,
+            );
+        }
+        mesh.push_screen_rect(
+            cam,
+            badge_x,
+            badge_y,
+            badge_size,
+            badge_size,
+            ARENA_INK_OUTLINE,
+        );
+        let well_x = badge_x + 1.5;
+        let well_y = badge_y + 1.5;
+        let well_s = (badge_size - 3.0).max(4.0);
+        mesh.push_screen_rect(cam, well_x, well_y, well_s, well_s, PARCHMENT_SHADOW);
+        mesh.push_screen_rect(
+            cam,
+            well_x,
+            well_y,
+            well_s,
+            well_s,
+            with_alpha(accent, if is_ult_highlighted { 0.86 } else { 0.72 }),
+        );
+        mesh.push_screen_rect(
+            cam,
+            well_x,
+            well_y,
+            well_s,
+            3.0,
+            with_alpha(ARENA_INK_OUTLINE, 0.34),
+        );
+        mesh.push_screen_rect(
+            cam,
+            well_x,
+            well_y + well_s - 1.5,
+            well_s,
+            1.5,
+            with_alpha(TEXT_CREAM_LIGHT, 0.14),
+        );
+        mesh.push_screen_oriented_rect(
+            cam,
+            center,
+            diamond_half,
+            diamond_half,
+            FRAC_PI_4,
+            with_alpha(
+                if is_ult_highlighted {
+                    ARENA_IMPACT_SPARK
+                } else {
+                    HUD_BRONZE_LIGHT
+                },
+                if is_ult_highlighted { 0.28 } else { 0.14 },
+            ),
+        );
+    } else {
+        if is_ult_highlighted {
+            mesh.push_screen_rect(
+                cam,
+                badge_x - 3.0,
+                badge_y - 3.0,
+                badge_size + 6.0,
+                badge_size + 6.0,
+                ARENA_IMPACT_SPARK,
+            );
+            mesh.push_screen_rect(
+                cam,
+                badge_x - 1.5,
+                badge_y - 1.5,
+                badge_size + 3.0,
+                badge_size + 3.0,
+                accent,
+            );
+        } else {
+            mesh.push_screen_rect(
+                cam,
+                badge_x - 1.5,
+                badge_y - 1.5,
+                badge_size + 3.0,
+                badge_size + 3.0,
+                BORDER_SUBTLE,
+            );
+            mesh.push_screen_rect(
+                cam,
+                badge_x - 0.5,
+                badge_y - 0.5,
+                badge_size + 1.0,
+                badge_size + 1.0,
+                with_alpha(accent, 0.55),
+            );
+        }
+        mesh.push_screen_rect(cam, badge_x, badge_y, badge_size, badge_size, SURFACE_PANEL);
+
+        // Subtle flat 2D contestant-colored backing diamond & inner medallion behind the weapon silhouette.
+        mesh.push_screen_oriented_rect(
+            cam,
+            center,
+            diamond_half,
+            diamond_half,
+            FRAC_PI_4,
+            with_alpha(accent, if is_ult_highlighted { 0.34 } else { 0.22 }),
+        );
+        mesh.push_screen_circle(
+            cam,
+            center,
+            badge_size * 0.27,
+            20,
+            with_alpha(
+                if is_ult_highlighted {
+                    ARENA_IMPACT_SPARK
+                } else {
+                    accent
+                },
+                if is_ult_highlighted { 0.26 } else { 0.16 },
+            ),
+        );
+    }
     mesh.push_weapon_icon_badge(
         cam, badge_x, badge_y, badge_size, archetype, accent, mirror_x,
     );
@@ -3813,7 +4537,11 @@ fn draw_ultimate_banner(
 /// - Full (`>= 99.5`): bright amber (`#F2B84B`) full bar with `"READY"` + `#1B1917` outline.
 /// - Active (`ultimate_active_ticks > 0`): contestant-accent outer border + `#F2B84B` countdown
 ///   drain bar (`ultimate_active_ticks / ultimate_duration_ticks`) with `"ACTIVE"` + `#1B1917` outline.
-#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
 fn draw_ultimate_bar_row(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -3826,15 +4554,17 @@ fn draw_ultimate_bar_row(
     bar_h: f32,
     label_font_size: f32,
     max_status_font_size: f32,
-    label_color_override: Option<LinearColor>,
+    is_colosseum: bool,
 ) {
     let is_active = body.ultimate_active_ticks > 0;
     let is_ready = !is_active && body.ultimate_gauge >= 99.5;
-    let label_color = label_color_override.unwrap_or(if is_active || is_ready {
+    let label_color = if is_colosseum {
+        TEXT_DARK_CHARCOAL
+    } else if is_active || is_ready {
         ARENA_IMPACT_SPARK
     } else {
         PRIMARY
-    });
+    };
 
     mesh.push_screen_text(
         cam,
@@ -3846,36 +4576,6 @@ fn draw_ultimate_bar_row(
         None,
     );
 
-    if is_active {
-        // Contestant accent outer frame highlighting which fighter owns the active ultimate.
-        mesh.push_screen_rect(
-            cam,
-            bar_x - 3.5,
-            bar_y - 3.5,
-            bar_w + 7.0,
-            bar_h + 7.0,
-            accent,
-        );
-        mesh.push_screen_rect(
-            cam,
-            bar_x - 1.5,
-            bar_y - 1.5,
-            bar_w + 3.0,
-            bar_h + 3.0,
-            ARENA_INK_OUTLINE,
-        );
-    } else {
-        mesh.push_screen_rect(
-            cam,
-            bar_x - 2.0,
-            bar_y - 2.0,
-            bar_w + 4.0,
-            bar_h + 4.0,
-            ARENA_INK_OUTLINE,
-        );
-    }
-    mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
-
     let fill_ratio = if is_active {
         if body.ultimate_duration_ticks > 0 {
             (body.ultimate_active_ticks as f32 / body.ultimate_duration_ticks as f32)
@@ -3886,12 +4586,65 @@ fn draw_ultimate_bar_row(
     } else {
         (body.ultimate_gauge / 100.0).clamp(0.0, 1.0)
     };
-    let fill_color = if is_active || is_ready {
-        ARENA_IMPACT_SPARK
+
+    if is_colosseum {
+        let fill_color = if is_active || is_ready {
+            ARENA_IMPACT_SPARK
+        } else {
+            HUD_ULT_FILL_BASE
+        };
+        draw_colosseum_gauge_bar(
+            mesh,
+            cam,
+            GaugeBarStyle {
+                x: bar_x,
+                y: bar_y,
+                w: bar_w,
+                h: bar_h,
+                ratio: fill_ratio,
+                fill_color,
+                highlight_color: HUD_ULT_HIGHLIGHT,
+                active_ring: is_active.then_some(accent),
+                leading_sheen: Some(HUD_ULT_TIP_GLOW),
+            },
+        );
     } else {
-        PRIMARY
-    };
-    mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * fill_ratio, bar_h, fill_color);
+        if is_active {
+            // Contestant accent outer frame highlighting which fighter owns the active ultimate.
+            mesh.push_screen_rect(
+                cam,
+                bar_x - 3.5,
+                bar_y - 3.5,
+                bar_w + 7.0,
+                bar_h + 7.0,
+                accent,
+            );
+            mesh.push_screen_rect(
+                cam,
+                bar_x - 1.5,
+                bar_y - 1.5,
+                bar_w + 3.0,
+                bar_h + 3.0,
+                ARENA_INK_OUTLINE,
+            );
+        } else {
+            mesh.push_screen_rect(
+                cam,
+                bar_x - 2.0,
+                bar_y - 2.0,
+                bar_w + 4.0,
+                bar_h + 4.0,
+                ARENA_INK_OUTLINE,
+            );
+        }
+        mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
+        let fill_color = if is_active || is_ready {
+            ARENA_IMPACT_SPARK
+        } else {
+            PRIMARY
+        };
+        mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * fill_ratio, bar_h, fill_color);
+    }
 
     let status_text = if is_active {
         Some("ACTIVE")

@@ -1,6 +1,6 @@
 //! Zero-`unsafe` 2D vector mesh builder for cel-shaded geometry, particles, and crisp HUD glyphs.
 
-use std::f32::consts::{FRAC_PI_4, PI, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI, TAU};
 
 use sim_core::WeaponArchetype;
 
@@ -725,6 +725,50 @@ impl MeshBuilder {
         }
         self.push_triangle(idx[0], idx[1], idx[2]);
         self.push_triangle(idx[0], idx[2], idx[3]);
+    }
+
+    /// Draws an axis-aligned screen-space rectangle with a smooth vertical gradient (`top -> bottom`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_screen_rect_vgrad(
+        &mut self,
+        cam: Camera2D,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        top_color: LinearColor,
+        bottom_color: LinearColor,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.push_screen_quad_gradient(
+            cam,
+            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            [top_color, top_color, bottom_color, bottom_color],
+        );
+    }
+
+    /// Draws an axis-aligned screen-space rectangle with a smooth horizontal gradient (`left -> right`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_screen_rect_hgrad(
+        &mut self,
+        cam: Camera2D,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        left_color: LinearColor,
+        right_color: LinearColor,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.push_screen_quad_gradient(
+            cam,
+            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            [left_color, right_color, right_color, left_color],
+        );
     }
 
     /// Draws a filled regular N-gon in screen pixel coordinates (`+Y` down).
@@ -2406,6 +2450,70 @@ impl MeshBuilder {
             inner_pad,
         );
         self.push_screen_text_layer(cam, text, start_x, top_y_px, pixel_size, fill_color, 0.0);
+    }
+
+    /// Draws centered bold 5x7 text with an 8-direction thick ink outline and optional drop shadow.
+    ///
+    /// Designed for high-speed diegetic HP readouts over textured warm sandstone so digits remain
+    /// chunky and legible while keeping interior glyph counters (`0`, `6`, `8`, `9`) crisp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_screen_text_centered_bold_outlined(
+        &mut self,
+        cam: Camera2D,
+        text: &str,
+        center_x_px: f32,
+        top_y_px: f32,
+        pixel_size: f32,
+        fill_color: LinearColor,
+        outline_color: LinearColor,
+        shadow_color: Option<LinearColor>,
+    ) {
+        let total_w = Self::screen_text_width(text, pixel_size);
+        if total_w <= 0.0 {
+            return;
+        }
+        let start_x = center_x_px - total_w * 0.5;
+        let bold_pad = (pixel_size * 0.14).max(0.5);
+        let stroke_r = (pixel_size * 0.56).max(2.2);
+        let diag = stroke_r * FRAC_1_SQRT_2;
+
+        if let Some(shadow) = shadow_color {
+            self.push_screen_text_layer(
+                cam,
+                text,
+                start_x + 1.5,
+                top_y_px + 3.0,
+                pixel_size,
+                shadow,
+                bold_pad + stroke_r * 0.88,
+            );
+        }
+
+        let offsets = [
+            [stroke_r, 0.0],
+            [-stroke_r, 0.0],
+            [0.0, stroke_r],
+            [0.0, -stroke_r],
+            [diag, diag],
+            [diag, -diag],
+            [-diag, diag],
+            [-diag, -diag],
+        ];
+        for [ox, oy] in offsets {
+            self.push_screen_text_layer(
+                cam,
+                text,
+                start_x + ox,
+                top_y_px + oy,
+                pixel_size,
+                outline_color,
+                bold_pad,
+            );
+        }
+
+        self.push_screen_text_layer(
+            cam, text, start_x, top_y_px, pixel_size, fill_color, bold_pad,
+        );
     }
 
     /// Draws crisp 5x7 geometric pixel-block text starting at `(start_x_px, top_y_px)`.

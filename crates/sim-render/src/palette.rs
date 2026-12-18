@@ -94,6 +94,53 @@ pub const ACCENT_STEEL_BLUE: LinearColor = srgb_hex(42, 109, 122, 1.0);
 /// Deep warm stone wall bottom edge for 9:16 `YouTube` Shorts safe zone (`#1E1711`).
 pub const SAFE_ZONE_WARM_DARK: LinearColor = srgb_hex(30, 23, 17, 1.0);
 
+// --- Kurok2D Warm Parchment & Bronze HUD + Diegetic HP Tokens ---
+
+/// Sunlit warm aged parchment upper card surface (`#EFE0C0`).
+pub const HUD_PARCHMENT_LIGHT: LinearColor = srgb_hex(0xEF, 0xE0, 0xC0, 1.0);
+/// Shaded warm aged parchment lower card surface (`#D6BC90`).
+pub const HUD_PARCHMENT_SHADE: LinearColor = srgb_hex(0xD6, 0xBC, 0x90, 1.0);
+/// Subtle recessed inner hairline rule on aged parchment plaques (`#B5966A`).
+pub const HUD_PARCHMENT_INNER_RULE: LinearColor = srgb_hex(0xB5, 0x96, 0x6A, 1.0);
+/// Shaded forged bronze corner bracket bevel & rivet ring (`#4A3724`).
+pub const HUD_BRONZE_DARK: LinearColor = srgb_hex(0x4A, 0x37, 0x24, 1.0);
+/// Hammered forged bronze plaque border & corner bracket body (`#8A6A43`).
+pub const HUD_BRONZE_MID: LinearColor = srgb_hex(0x8A, 0x6A, 0x43, 1.0);
+/// Sunlit bronze corner bracket highlight & rivet stud center (`#C49B5C`).
+pub const HUD_BRONZE_LIGHT: LinearColor = srgb_hex(0xC4, 0x9B, 0x5C, 1.0);
+/// Fallback left-side slate-blue team trim & emblem well (`#3B5B78`).
+pub const HUD_TEAM_LEFT_BLUE: LinearColor = srgb_hex(0x3B, 0x5B, 0x78, 1.0);
+/// Fallback right-side crimson team trim & emblem well (`#8E2E2B`).
+pub const HUD_TEAM_RIGHT_CRIMSON: LinearColor = srgb_hex(0x8E, 0x2E, 0x2B, 1.0);
+/// Thin vertical bronze divider separating metrics inside the stats plaque (`#8C7252`).
+pub const HUD_DIVIDER: LinearColor = srgb_hex(0x8C, 0x72, 0x52, 1.0);
+/// Recessed dark warm-stone HP/ULT gauge bar track (`#3A332B`).
+pub const HUD_TRACK_STONE: LinearColor = srgb_hex(0x3A, 0x33, 0x2B, 1.0);
+/// Upper recessed inner shadow inside dark-stone gauge tracks (`#28221C`).
+pub const HUD_TRACK_STONE_SHADE: LinearColor = srgb_hex(0x28, 0x22, 0x1C, 1.0);
+/// Tactile top highlight strip on healthy green HP bars (`#7FD677`).
+pub const HUD_HP_HIGHLIGHT: LinearColor = srgb_hex(0x7F, 0xD6, 0x77, 1.0);
+/// Tactile top highlight strip on mid-range amber HP bars (`#F7D174`).
+pub const HUD_HP_AMBER_HIGHLIGHT: LinearColor = srgb_hex(0xF7, 0xD1, 0x74, 1.0);
+/// Tactile top highlight strip on low-HP crimson bars (`#E87B75`).
+pub const HUD_HP_RED_HIGHLIGHT: LinearColor = srgb_hex(0xE8, 0x7B, 0x75, 1.0);
+/// Warm glowing forged-amber base fill for charging ULT gauge bars (`#D9822B`).
+pub const HUD_ULT_FILL_BASE: LinearColor = srgb_hex(0xD9, 0x82, 0x2B, 1.0);
+/// Luminous top highlight strip on ULT gauge bars (`#F7CA63`).
+pub const HUD_ULT_HIGHLIGHT: LinearColor = srgb_hex(0xF7, 0xCA, 0x63, 1.0);
+/// Crisp warm-cream leading-edge sheen on charging ULT gauge bars (`#FFF0B8`).
+pub const HUD_ULT_TIP_GLOW: LinearColor = srgb_hex(0xFF, 0xF0, 0xB8, 1.0);
+/// Warm gold-parchment upper fill for `PASSIVE` pill badges (`#E8C978`).
+pub const HUD_PASSIVE_BG: LinearColor = srgb_hex(0xE8, 0xC9, 0x78, 1.0);
+/// Warm gold-parchment lower shading for `PASSIVE` pill badges (`#D5B05A`).
+pub const HUD_PASSIVE_BG_SHADE: LinearColor = srgb_hex(0xD5, 0xB0, 0x5A, 1.0);
+/// Crisp healthy diegetic HP readout (`> 60%`) beneath fighter balls (`#4FC44B`).
+pub const HP_TEXT_HEALTHY: LinearColor = srgb_hex(0x4F, 0xC4, 0x4B, 1.0);
+/// Warm amber/gold diegetic HP readout (`30%..=60%`) beneath fighter balls (`#F0B030`).
+pub const HP_TEXT_MID: LinearColor = srgb_hex(0xF0, 0xB0, 0x30, 1.0);
+/// Sharp urgent red diegetic HP readout (`< 30%`) beneath fighter balls (`#E8423C`).
+pub const HP_TEXT_LOW: LinearColor = srgb_hex(0xE8, 0x42, 0x3C, 1.0);
+
 /// Returns a copy of `color` with its alpha channel replaced.
 #[must_use]
 pub const fn with_alpha(color: LinearColor, alpha: f32) -> LinearColor {
