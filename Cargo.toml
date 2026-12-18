@@ -44,3 +44,9 @@ panic = "deny"
 dbg_macro = "deny"
 indexing_slicing = "warn"
 module_name_repetitions = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
