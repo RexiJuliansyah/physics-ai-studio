@@ -914,30 +914,54 @@ fn ultimate_two_line_banners_show_two_rows_clear_arena_and_hide_when_off()
         };
         let card_w = (width_f - margin * 2.0 - gap) / 2.0;
 
-        // Ring geometry (world ring centre -> screen px + outer decagon corner halo radius).
-        let (ring_id, ring_outer_r, ring_segments) = cfg
+        // Arena outer halo geometry in screen pixels (supports both `ColosseumRing` and `ChamferedSquare`).
+        #[allow(clippy::items_after_statements)]
+        enum HaloShape {
+            Circle { center_px: [f32; 2], radius_px: f32 },
+            ConvexVerts(Vec<[f32; 2]>),
+        }
+        let halo_shape = cfg
             .arena
             .nodes
             .iter()
-            .find_map(|node| match node.prefab {
-                PrefabKind::ColosseumRing {
-                    outer_radius,
-                    segments,
-                    ..
-                } => Some((node.id.as_str(), outer_radius, segments)),
-                _ => None,
+            .find_map(|node| {
+                let (world_pos, world_rot) = snap
+                    .prefabs
+                    .iter()
+                    .find(|p| p.id == node.id)
+                    .map_or(([0.0, 0.0], 0.0), |p| (p.position, p.rotation_rad));
+                match node.prefab {
+                    PrefabKind::ColosseumRing {
+                        outer_radius,
+                        segments,
+                        ..
+                    } => {
+                        let cos_half = (std::f32::consts::PI / f32::from(segments.max(8)))
+                            .cos()
+                            .max(0.5);
+                        Some(HaloShape::Circle {
+                            center_px: cam.world_to_screen_px(world_pos),
+                            radius_px: ((outer_radius + 0.18) / cos_half) * cam.effective_ppm(),
+                        })
+                    }
+                    PrefabKind::ChamferedSquare {
+                        half_extent,
+                        chamfer,
+                        ..
+                    } => {
+                        let (hh, hc) =
+                            sim_core::chamfered_square_inner_params(half_extent, chamfer, -0.18);
+                        let verts =
+                            sim_core::chamfered_square_world_vertices(world_pos, world_rot, hh, hc)
+                                .into_iter()
+                                .map(|v| cam.world_to_screen_px(v))
+                                .collect();
+                        Some(HaloShape::ConvexVerts(verts))
+                    }
+                    _ => None,
+                }
             })
-            .ok_or("arena must contain a ColosseumRing")?;
-        let ring_center_world = snap
-            .prefabs
-            .iter()
-            .find(|p| p.id == ring_id)
-            .map_or([0.0, 0.0], |p| p.position);
-        let ring_center_px = cam.world_to_screen_px(ring_center_world);
-        let cos_half = (std::f32::consts::PI / f32::from(ring_segments.max(8)))
-            .cos()
-            .max(0.5);
-        let ring_halo_px = ((ring_outer_r + 0.18) / cos_half) * cam.effective_ppm();
+            .ok_or("arena must contain a boundary prefab")?;
 
         for idx in 0_usize..2 {
             let card_x = margin + (idx as f32) * (card_w + gap);
@@ -1037,14 +1061,34 @@ fn ultimate_two_line_banners_show_two_rows_clear_arena_and_hide_when_off()
                 "banner {idx} text must never overflow its box in {aspect:?}"
             );
 
-            // 5. The banner rectangle never intersects the circular arena ring (plus halo).
-            let nearest_x = ring_center_px[0].clamp(banner.x, banner.x + banner.w);
-            let nearest_y = ring_center_px[1].clamp(banner.y, banner.y + banner.h);
-            let ring_dist = (nearest_x - ring_center_px[0]).hypot(nearest_y - ring_center_px[1]);
-            assert!(
-                ring_dist > ring_halo_px + 2.0,
-                "banner {idx} overlaps the arena ring in {aspect:?} (dist={ring_dist:.1}px, radius={ring_halo_px:.1}px)"
-            );
+            // 5. The banner rectangle never intersects the arena boundary (plus halo).
+            match &halo_shape {
+                HaloShape::Circle {
+                    center_px,
+                    radius_px,
+                } => {
+                    let nearest_x = center_px[0].clamp(banner.x, banner.x + banner.w);
+                    let nearest_y = center_px[1].clamp(banner.y, banner.y + banner.h);
+                    let ring_dist = (nearest_x - center_px[0]).hypot(nearest_y - center_px[1]);
+                    assert!(
+                        ring_dist > radius_px + 2.0,
+                        "banner {idx} overlaps the arena ring in {aspect:?} (dist={ring_dist:.1}px, radius={radius_px:.1}px)"
+                    );
+                }
+                HaloShape::ConvexVerts(verts) => {
+                    let min_x = verts.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
+                    let max_x = verts.iter().map(|v| v[0]).fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = verts.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
+                    let max_y = verts.iter().map(|v| v[1]).fold(f32::NEG_INFINITY, f32::max);
+                    let gap_x = (banner.x - max_x).max(min_x - (banner.x + banner.w));
+                    let gap_y = (banner.y - max_y).max(min_y - (banner.y + banner.h));
+                    let sep = gap_x.max(gap_y);
+                    assert!(
+                        sep > 2.0,
+                        "banner {idx} overlaps chamfered arena halo in {aspect:?} (sep={sep:.1}px)"
+                    );
+                }
+            }
         }
 
         // 6. 9:16 bottom 22% Shorts safe zone stays 100% clean #16191E under max shake.
@@ -1936,8 +1980,13 @@ fn export_pre_contact_trim_and_short_post_ko_preserve_hash_and_exact_duration()
 -> Result<(), Box<dyn std::error::Error>> {
     use sim_render::{ExportOptions, export_match_to_mp4};
 
-    // Quick-KO match (20 HP each) pinned to legacy Match 14 `Classic` physics (first contact ~1.30s).
-    let mut cfg = build_duel_match(49_883, "demon_katana", "executioner_axe")?;
+    // Quick-KO match (20 HP each) pinned to legacy Match 14 `Decagon` + `Classic` physics (first contact ~1.30s).
+    let mut cfg = sim_core::build_duel_match_with_arena(
+        49_883,
+        "demon_katana",
+        "executioner_axe",
+        sim_core::ArenaPreset::Decagon,
+    )?;
     cfg.physics = sim_core::PhysicsProfile::Classic;
     for c in &mut cfg.contestants {
         c.weapon.base_hp = 20.0;
@@ -2014,5 +2063,90 @@ fn export_pre_contact_trim_and_short_post_ko_preserve_hash_and_exact_duration()
     );
 
     let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn chamfered_square_open_arena_renders_cleanly_in_9x16_and_16x9()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    cfg.rules.ultimates_enabled = true;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let snap = world.snapshot();
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &cfg.contestants);
+
+    // 1. 9:16 camera framing check: centered at y=958.0 with equal top/bottom margins inside y=512..1404.
+    let cfg_9x16_dark = RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark);
+    let cam_9x16 = Camera2D::fit_arena(cfg_9x16_dark, &cfg.arena);
+    assert!((cam_9x16.screen_center_px[1] - 958.0).abs() < 0.01);
+    let (hh, hc) = sim_core::chamfered_square_inner_params(6.0, 2.0, -0.18);
+    let halo_verts = sim_core::chamfered_square_world_vertices([0.0, 0.0], 0.0, hh, hc);
+    let min_y = halo_verts
+        .iter()
+        .map(|v| cam_9x16.world_to_screen_px(*v)[1])
+        .fold(f32::INFINITY, f32::min);
+    let max_y = halo_verts
+        .iter()
+        .map(|v| cam_9x16.world_to_screen_px(*v)[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let top_gap = min_y - 512.0;
+    let bot_gap = 1404.0 - max_y;
+    assert!(
+        top_gap > 20.0 && bot_gap > 20.0 && (top_gap - bot_gap).abs() < 1.0,
+        "expected uniform top/bottom margins in 9:16 (top={top_gap:.1}, bot={bot_gap:.1})"
+    );
+
+    // 2. Render Dark theme in both 9:16 and 16:9 and verify:
+    //    - center pixel is warm sunlit sandstone (no iron center cog artifact),
+    //    - 4 clipped outer 45-degree corner triangles stay pure `#16191E` backdrop (zero tile bleed).
+    for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
+        let render_cfg = RenderConfig::new(aspect).with_theme(RenderTheme::Dark);
+        let cam = Camera2D::fit_arena(render_cfg, &cfg.arena);
+        let (w, h) = render_cfg.dimensions();
+        let stride = usize::try_from(w)?;
+        let height_usize = usize::try_from(h)?;
+        let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+        let rgba = renderer
+            .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+            .to_vec();
+
+        let center_px = cam.world_to_screen_px([0.0, 0.0]);
+        let ci = (center_px[1] as usize * stride + center_px[0] as usize) * 4;
+        let (cr, cg, cb) = (rgba[ci], rgba[ci + 1], rgba[ci + 2]);
+        assert!(
+            cr >= 150 && cg >= 135 && cb >= 110 && cr > cb,
+            "open arena center in {aspect:?} must be sunlit warm sandstone (no cog), got [{cr}, {cg}, {cb}]"
+        );
+
+        let bg_i = ((height_usize / 2) * stride + (stride - 1)) * 4;
+        let bg = [rgba[bg_i], rgba[bg_i + 1], rgba[bg_i + 2]];
+        // Sample the 4 cut-away 45-degree corner pockets (inside ±6.0 square, well outside chamfer + halo + shadow).
+        for corner in [
+            [-5.75_f32, 5.75],
+            [5.75, 5.75],
+            [-5.75, -5.75],
+            [5.95, -5.95],
+        ] {
+            let p = cam.world_to_screen_px(corner);
+            let i = (p[1] as usize * stride + p[0] as usize) * 4;
+            let got = [rgba[i], rgba[i + 1], rgba[i + 2]];
+            assert_eq!(
+                got, bg,
+                "chamfered corner pocket {corner:?} in {aspect:?} leaked non-backdrop pixel {got:?}"
+            );
+        }
+    }
+
+    // 3. Render Colosseum theme in 9:16 and 16:9 without error and confirm clean warm sandstone surroundings.
+    for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
+        let render_cfg = RenderConfig::new(aspect).with_theme(RenderTheme::Colosseum);
+        let (w, h) = render_cfg.dimensions();
+        let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+        let rgba = renderer.render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?;
+        assert_eq!(rgba.len(), usize::try_from(w * h * 4)?);
+    }
+
     Ok(())
 }

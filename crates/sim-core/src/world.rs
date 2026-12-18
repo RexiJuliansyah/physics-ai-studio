@@ -2,7 +2,7 @@
 //! with active weapon colliders, combat resolution, and sandboxed Rhai hooks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f32::consts::TAU;
+use std::f32::consts::{SQRT_2, TAU};
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -23,7 +23,10 @@ use crate::combat::{
 };
 use crate::error::SimError;
 use crate::hunter::CompiledMatch;
-use crate::prefab::{CompiledArena, ResolvedPrefab};
+use crate::prefab::{
+    CompiledArena, ResolvedPrefab, chamfered_square_half_planes_local,
+    chamfered_square_inner_params, chamfered_square_world_vertices, rotate_2d,
+};
 use crate::projectile::{
     MAX_ACTIVE_PROJECTILES, MAX_PROJECTILES_PER_RUNNER_PER_TICK, PROJECTILE_HIT_GAUGE_FRACTION,
     PROJECTILE_KNOCKBACK_IMPULSE, PROJECTILE_PARRY_GAUGE_BONUS, PROJECTILE_VOLLEY_SPREAD_RAD,
@@ -114,11 +117,17 @@ struct DynamicPrefabState {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ArenaRingWall {
+struct WallHalfPlane {
+    /// Unit outward normal pointing away from the playable interior.
+    outward_normal: [f32; 2],
+    /// Signed distance from `center` to the inner wall face (`(p - center) · n <= distance`).
+    distance: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ArenaBoundary {
     center: [f32; 2],
-    inner_apothem: f32,
-    rotation_rad: f32,
-    segments: u16,
+    planes: Vec<WallHalfPlane>,
 }
 
 /// Headless, deterministic 2D physics simulation world with weapon combat and sandboxed Rhai hooks.
@@ -132,7 +141,7 @@ pub struct SimulationWorld {
     initial_contestants: usize,
     arena_half_width: f32,
     arena_half_height: f32,
-    arena_ring: Option<ArenaRingWall>,
+    arena_boundary: Option<ArenaBoundary>,
     cog_obstacles: BTreeMap<String, f32>,
     integration_parameters: IntegrationParameters,
     physics_pipeline: PhysicsPipeline,
@@ -232,7 +241,7 @@ impl SimulationWorld {
             ..IntegrationParameters::default()
         };
 
-        let (arena_ring, cog_obstacles) = extract_arena_bounds(compiled);
+        let (arena_boundary, cog_obstacles) = extract_arena_bounds(compiled);
 
         Ok(Self {
             physics: config.physics,
@@ -241,7 +250,7 @@ impl SimulationWorld {
             initial_contestants: runners.len(),
             arena_half_width: compiled.width_meters * 0.5,
             arena_half_height: compiled.height_meters * 0.5,
-            arena_ring,
+            arena_boundary,
             cog_obstacles,
             integration_parameters,
             physics_pipeline: PhysicsPipeline::new(),
@@ -776,20 +785,37 @@ impl SimulationWorld {
     }
 
     fn nearest_wall_inward_normal(&self, pos: [f32; 2]) -> [f32; 2] {
-        if let Some(ring) = self.arena_ring {
-            let step = TAU / f32::from(ring.segments);
-            let mut best_proj = f32::NEG_INFINITY;
+        if let Some(boundary) = self.arena_boundary.as_ref() {
+            let rx = pos[0] - boundary.center[0];
+            let ry = pos[1] - boundary.center[1];
+            let mut best_margin = f32::INFINITY;
             let mut best_inward = [0.0_f32, 1.0_f32];
-            for idx in 0..ring.segments {
-                let theta = ring.rotation_rad + f32::from(idx) * step;
-                let (sin_t, cos_t) = theta.sin_cos();
-                let proj = (pos[0] - ring.center[0]) * cos_t + (pos[1] - ring.center[1]) * sin_t;
-                if proj > best_proj {
-                    best_proj = proj;
-                    best_inward = [-cos_t, -sin_t];
+            for plane in &boundary.planes {
+                let proj = rx * plane.outward_normal[0] + ry * plane.outward_normal[1];
+                let margin = plane.distance - proj;
+                if margin < best_margin {
+                    best_margin = margin;
+                    best_inward = [-plane.outward_normal[0], -plane.outward_normal[1]];
                 }
             }
-            best_inward
+            // Blend adjacent faces near obtuse 135-degree chamfer corners so nudges never oscillate.
+            let mut sum_x = 0.0_f32;
+            let mut sum_y = 0.0_f32;
+            let mut near_count = 0_u32;
+            for plane in &boundary.planes {
+                let proj = rx * plane.outward_normal[0] + ry * plane.outward_normal[1];
+                let margin = plane.distance - proj;
+                if margin <= best_margin + 0.14 {
+                    sum_x -= plane.outward_normal[0];
+                    sum_y -= plane.outward_normal[1];
+                    near_count += 1;
+                }
+            }
+            if near_count > 1 {
+                normalize_or_fallback(sum_x, sum_y)
+            } else {
+                best_inward
+            }
         } else {
             let dx = self.arena_half_width - pos[0].abs();
             let dy = self.arena_half_height - pos[1].abs();
@@ -855,7 +881,10 @@ impl SimulationWorld {
             return;
         }
 
-        let center = self.arena_ring.map_or([0.0, 0.0], |r| r.center);
+        let center = self
+            .arena_boundary
+            .as_ref()
+            .map_or([0.0, 0.0], |b| b.center);
         let to_target = self
             .nearest_living_opponent_id(runner_id)
             .and_then(|opp_id| self.runner_position(opp_id))
@@ -927,7 +956,10 @@ impl SimulationWorld {
                 let mut vel = [rb.linvel().x, rb.linvel().y];
 
                 if !pos[0].is_finite() || !pos[1].is_finite() {
-                    pos = self.arena_ring.map_or([0.0, 0.0], |r| r.center);
+                    pos = self
+                        .arena_boundary
+                        .as_ref()
+                        .map_or([0.0, 0.0], |b| b.center);
                 }
 
                 // Active speed floor & safe visual/anti-tunneling cap (`9.0..=18.0 m/s`).
@@ -945,31 +977,9 @@ impl SimulationWorld {
                     vel = [vel[0] * scale, vel[1] * scale];
                 }
 
-                // Anti-tunneling guardrail against `ColosseumRing` polygon half-planes.
-                if let Some(ring) = self.arena_ring {
-                    let step = TAU / f32::from(ring.segments);
-                    let max_proj = (ring.inner_apothem - radius).max(0.5);
-                    for idx in 0..ring.segments {
-                        let theta = ring.rotation_rad + f32::from(idx) * step;
-                        let (sin_t, cos_t) = theta.sin_cos();
-                        let proj =
-                            (pos[0] - ring.center[0]) * cos_t + (pos[1] - ring.center[1]) * sin_t;
-                        if proj > max_proj + 0.005 {
-                            let excess = proj - max_proj;
-                            pos[0] -= cos_t * excess;
-                            pos[1] -= sin_t * excess;
-                            let out_dot = vel[0] * cos_t + vel[1] * sin_t;
-                            if out_dot > 0.0 {
-                                let factor = (1.0 + BOUNCY_WALL_RESTITUTION) * out_dot;
-                                vel[0] -= factor * cos_t;
-                                vel[1] -= factor * sin_t;
-                                // Prevent slow floor scraping under gravity.
-                                if -sin_t > 0.45 && vel[1] < 2.5 {
-                                    vel[1] = 2.5;
-                                }
-                            }
-                        }
-                    }
+                // Anti-tunneling guardrail against dynamic convex polygon half-planes (2 passes for corners).
+                if let Some(boundary) = self.arena_boundary.as_ref() {
+                    clamp_runner_to_boundary(boundary, radius, &mut pos, &mut vel);
                 }
 
                 // Anti-tunneling guardrail against solid rotating cog hub core.
@@ -1578,14 +1588,13 @@ impl SimulationWorld {
             let mut sx = runner_pos[0] + dir[0] * spawn_offset;
             let mut sy = runner_pos[1] + dir[1] * spawn_offset;
 
-            // Keep spawn point inside the regular N-gon wall half-planes if the owner hugs the rim.
-            if let Some(ring) = self.arena_ring {
-                let step = TAU / f32::from(ring.segments);
-                let max_proj = (ring.inner_apothem - req.radius - 0.04).max(0.5);
-                for idx in 0..ring.segments {
-                    let theta = ring.rotation_rad + f32::from(idx) * step;
-                    let (sin_t, cos_t) = theta.sin_cos();
-                    let proj = (sx - ring.center[0]) * cos_t + (sy - ring.center[1]) * sin_t;
+            // Keep spawn point inside the convex arena wall half-planes if the owner hugs the rim.
+            if let Some(boundary) = self.arena_boundary.as_ref() {
+                for plane in &boundary.planes {
+                    let max_proj = (plane.distance - req.radius - 0.04).max(0.5);
+                    let [cos_t, sin_t] = plane.outward_normal;
+                    let proj =
+                        (sx - boundary.center[0]) * cos_t + (sy - boundary.center[1]) * sin_t;
                     if proj > max_proj {
                         let excess = proj - max_proj;
                         sx -= cos_t * excess;
@@ -1814,17 +1823,15 @@ impl SimulationWorld {
                 continue;
             }
 
-            // 4. Check arena boundary (`ColosseumRing` N-sided polygon half-planes or rect bounds).
-            if let Some(ring) = self.arena_ring {
-                let step = TAU / f32::from(ring.segments);
-                let max_proj = (ring.inner_apothem - proj.radius).max(0.5);
+            // 4. Check arena boundary (dynamic convex polygon half-planes or rect bounds).
+            if let Some(boundary) = self.arena_boundary.as_ref() {
                 let mut hit_face_normal: Option<[f32; 2]> = None;
                 let mut worst_excess = 0.0_f32;
-                for idx in 0..ring.segments {
-                    let theta = ring.rotation_rad + f32::from(idx) * step;
-                    let (sin_t, cos_t) = theta.sin_cos();
-                    let signed =
-                        (next[0] - ring.center[0]) * cos_t + (next[1] - ring.center[1]) * sin_t;
+                for plane in &boundary.planes {
+                    let max_proj = (plane.distance - proj.radius).max(0.5);
+                    let [cos_t, sin_t] = plane.outward_normal;
+                    let signed = (next[0] - boundary.center[0]) * cos_t
+                        + (next[1] - boundary.center[1]) * sin_t;
                     if signed >= max_proj {
                         let excess = signed - max_proj;
                         if hit_face_normal.is_none() || excess > worst_excess {
@@ -1839,11 +1846,11 @@ impl SimulationWorld {
                         proj.vx = reflected[0];
                         proj.vy = reflected[1];
                         // Push cleanly inside all polygon half-planes so corners never trap orbs.
-                        for idx in 0..ring.segments {
-                            let theta = ring.rotation_rad + f32::from(idx) * step;
-                            let (sin_t, cos_t) = theta.sin_cos();
-                            let signed = (next[0] - ring.center[0]) * cos_t
-                                + (next[1] - ring.center[1]) * sin_t;
+                        for plane in &boundary.planes {
+                            let max_proj = (plane.distance - proj.radius).max(0.5);
+                            let [cos_t, sin_t] = plane.outward_normal;
+                            let signed = (next[0] - boundary.center[0]) * cos_t
+                                + (next[1] - boundary.center[1]) * sin_t;
                             if signed > max_proj - 0.03 {
                                 let push = signed - (max_proj - 0.03);
                                 next[0] -= cos_t * push;
@@ -2119,10 +2126,41 @@ impl SimulationWorld {
     }
 }
 
+fn clamp_runner_to_boundary(
+    boundary: &ArenaBoundary,
+    radius: f32,
+    pos: &mut [f32; 2],
+    vel: &mut [f32; 2],
+) {
+    for _pass in 0..2 {
+        for plane in &boundary.planes {
+            let max_proj = (plane.distance - radius).max(0.5);
+            let [cos_t, sin_t] = plane.outward_normal;
+            let proj =
+                (pos[0] - boundary.center[0]) * cos_t + (pos[1] - boundary.center[1]) * sin_t;
+            if proj > max_proj + 0.005 {
+                let excess = proj - max_proj;
+                pos[0] -= cos_t * excess;
+                pos[1] -= sin_t * excess;
+                let out_dot = vel[0] * cos_t + vel[1] * sin_t;
+                if out_dot > 0.0 {
+                    let factor = (1.0 + BOUNCY_WALL_RESTITUTION) * out_dot;
+                    vel[0] -= factor * cos_t;
+                    vel[1] -= factor * sin_t;
+                    // Prevent slow floor scraping along flat or 45-degree bottom faces under gravity.
+                    if -sin_t > 0.45 && vel[1] < 2.5 {
+                        vel[1] = 2.5;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn extract_arena_bounds(
     compiled: &CompiledArena,
-) -> (Option<ArenaRingWall>, BTreeMap<String, f32>) {
-    let mut arena_ring = None;
+) -> (Option<ArenaBoundary>, BTreeMap<String, f32>) {
+    let mut arena_boundary = None;
     let mut cog_obstacles = BTreeMap::new();
     for (id, resolved) in &compiled.prefabs {
         match resolved.prefab {
@@ -2131,11 +2169,41 @@ fn extract_arena_bounds(
                 wall_thickness,
                 segments,
             } => {
-                arena_ring = Some(ArenaRingWall {
+                let segs = segments.max(8);
+                let step = TAU / f32::from(segs);
+                let inner_apothem = (outer_radius - wall_thickness).max(1.0);
+                let planes = (0..segs)
+                    .map(|idx| {
+                        let theta = resolved.rotation_rad + f32::from(idx) * step;
+                        let (sin_t, cos_t) = theta.sin_cos();
+                        WallHalfPlane {
+                            outward_normal: [cos_t, sin_t],
+                            distance: inner_apothem,
+                        }
+                    })
+                    .collect();
+                arena_boundary = Some(ArenaBoundary {
                     center: resolved.position,
-                    inner_apothem: (outer_radius - wall_thickness).max(1.0),
-                    rotation_rad: resolved.rotation_rad,
-                    segments: segments.max(8),
+                    planes,
+                });
+            }
+            PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                wall_thickness,
+            } => {
+                let (inner_h, inner_c) =
+                    chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
+                let planes = chamfered_square_half_planes_local(inner_h, inner_c)
+                    .into_iter()
+                    .map(|(n_local, dist)| WallHalfPlane {
+                        outward_normal: rotate_2d(n_local, resolved.rotation_rad),
+                        distance: dist.max(1.0),
+                    })
+                    .collect();
+                arena_boundary = Some(ArenaBoundary {
+                    center: resolved.position,
+                    planes,
                 });
             }
             PrefabKind::RotatingIronCog { radius, .. } => {
@@ -2144,7 +2212,7 @@ fn extract_arena_bounds(
             PrefabKind::StoneSpawnPit { .. } => {}
         }
     }
-    (arena_ring, cog_obstacles)
+    (arena_boundary, cog_obstacles)
 }
 
 fn apply_collider_material(
@@ -2227,6 +2295,25 @@ fn spawn_arena_prefabs(
                 );
                 static_prefabs.insert(id.clone(), resolved.clone());
             }
+            PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                wall_thickness,
+            } => {
+                spawn_chamfered_square(
+                    id,
+                    resolved,
+                    half_extent,
+                    chamfer,
+                    wall_thickness,
+                    physics,
+                    wall_groups,
+                    collider_set,
+                    collider_entities,
+                    next_tag,
+                );
+                static_prefabs.insert(id.clone(), resolved.clone());
+            }
             PrefabKind::StoneSpawnPit { .. } => {
                 static_prefabs.insert(id.clone(), resolved.clone());
             }
@@ -2291,6 +2378,67 @@ fn spawn_colosseum_ring(
         let collider = apply_collider_material(
             ColliderBuilder::cuboid(half_thick, half_chord)
                 .translation(Vector::new(cx, cy))
+                .rotation(theta)
+                .collision_groups(groups)
+                .user_data(tag),
+            physics,
+            0.85,
+            0.15,
+            BOUNCY_WALL_RESTITUTION,
+            BOUNCY_WALL_FRICTION,
+        )
+        .build();
+        collider_set.insert(collider);
+        collider_entities.insert(
+            tag,
+            ColliderEntity::Wall {
+                prefab_id: prefab_id.to_owned(),
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_chamfered_square(
+    prefab_id: &str,
+    resolved: &ResolvedPrefab,
+    half_extent: f32,
+    chamfer: f32,
+    wall_thickness: f32,
+    physics: PhysicsProfile,
+    groups: InteractionGroups,
+    collider_set: &mut ColliderSet,
+    collider_entities: &mut BTreeMap<u128, ColliderEntity>,
+    next_tag: &mut u128,
+) {
+    let half_thick = wall_thickness * 0.5;
+    let (mid_h, mid_c) = chamfered_square_inner_params(half_extent, chamfer, half_thick);
+    let verts =
+        chamfered_square_world_vertices(resolved.position, resolved.rotation_rad, mid_h, mid_c);
+    // Extend each wall cuboid along its tangent to the outer 135-degree miter intersection
+    // (`tan(22.5 deg) = sqrt(2) - 1`); because the arena is convex, the overlap stays strictly
+    // inside the solid wall and never protrudes into the playable interior.
+    let miter_ext = half_thick * (SQRT_2 - 1.0) + 0.02;
+
+    for idx in 0..8 {
+        let a = verts.get(idx).copied().unwrap_or([0.0, 0.0]);
+        let b = verts.get((idx + 1) % 8).copied().unwrap_or([0.0, 0.0]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-5 {
+            continue;
+        }
+        let mid_x = f32::midpoint(a[0], b[0]);
+        let mid_y = f32::midpoint(a[1], b[1]);
+        let nx = dy / len;
+        let ny = -dx / len;
+        let theta = ny.atan2(nx);
+
+        let tag = alloc_tag(next_tag);
+        let collider = apply_collider_material(
+            ColliderBuilder::cuboid(half_thick, len * 0.5 + miter_ext)
+                .translation(Vector::new(mid_x, mid_y))
                 .rotation(theta)
                 .collision_groups(groups)
                 .user_data(tag),

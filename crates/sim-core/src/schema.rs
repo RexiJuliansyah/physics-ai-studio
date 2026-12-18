@@ -23,6 +23,15 @@ pub const DEFAULT_GAUGE_PER_IMPACT: f32 = 22.0;
 /// Default Ultimate Gauge charge awarded per `1.0` HP of damage taken (`0.0..=100.0`).
 pub const DEFAULT_GAUGE_PER_DAMAGE_TAKEN: f32 = 1.1;
 
+/// Default outer half-extent `H` (in meters) for the canonical `ChamferedSquare` arena.
+pub const DEFAULT_CHAMFERED_HALF_EXTENT: f32 = 6.0;
+
+/// Default 45-degree corner chamfer cut `c` (in meters) for the canonical `ChamferedSquare` arena.
+pub const DEFAULT_CHAMFERED_CHAMFER: f32 = 2.0;
+
+/// Default uniform stone wall thickness `t` (in meters) for the canonical `ChamferedSquare` arena.
+pub const DEFAULT_CHAMFERED_WALL_THICKNESS: f32 = 0.5;
+
 /// Visual theme preset for an arena (strictly grounded non-neon Colosseum aesthetics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +79,15 @@ pub enum PrefabKind {
         wall_thickness: f32,
         /// Number of straight wall segments forming the ring (minimum 8).
         segments: u16,
+    },
+    /// Symmetric 8-vertex convex chamfered square (45-degree cut corners) with uniform wall thickness.
+    ChamferedSquare {
+        /// Outer half-extent `H` from center to each cardinal wall face in meters.
+        half_extent: f32,
+        /// Outer 45-degree corner cut length `c` in meters (`0 < c < half_extent`).
+        chamfer: f32,
+        /// Uniform perpendicular wall thickness `t` across all 8 segments in meters.
+        wall_thickness: f32,
     },
     /// Stone launch pit where contestants spawn with deterministic initial impulse.
     StoneSpawnPit {
@@ -155,6 +173,35 @@ impl WeaponArchetype {
     #[must_use]
     pub const fn is_ranged(self) -> bool {
         matches!(self, Self::Bow | Self::Wand)
+    }
+}
+
+/// Canonical selectable arena geometry preset for duels, seed hunts, and tournaments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArenaPreset {
+    /// Open 8-vertex convex chamfered square with zero center obstacles (default).
+    #[default]
+    #[serde(rename = "chamfered", alias = "chamfered_square")]
+    ChamferedSquare,
+    /// Legacy 10-sided decagon Colosseum ring (retains `RotatingIronCog` for melee-vs-melee).
+    Decagon,
+}
+
+impl ArenaPreset {
+    /// Returns the canonical lowercase CLI/schema slug (`"chamfered"` or `"decagon"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChamferedSquare => "chamfered",
+            Self::Decagon => "decagon",
+        }
+    }
+}
+
+impl std::fmt::Display for ArenaPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -369,17 +416,93 @@ pub fn match_config_schema() -> Schema {
     schema_for!(MatchConfig)
 }
 
-/// Constructs a canonical Colosseum [`MatchConfig`] suitable for deterministic verification.
+/// Constructs a canonical Colosseum [`MatchConfig`] suitable for deterministic verification
+/// using the default [`ArenaPreset::ChamferedSquare`] open arena and [`PhysicsProfile::Bouncy`].
 #[must_use]
 pub fn default_colosseum_match(seed: u64) -> MatchConfig {
+    default_colosseum_match_with_arena(seed, ArenaPreset::default())
+}
+
+/// Constructs a canonical Colosseum [`MatchConfig`] for an explicit [`ArenaPreset`].
+#[must_use]
+pub fn default_colosseum_match_with_arena(seed: u64, preset: ArenaPreset) -> MatchConfig {
     MatchConfig {
         schema_version: SCHEMA_VERSION,
         seed,
         max_duration_secs: 90.0,
-        arena: default_colosseum_arena_with_cog(),
+        arena: arena_for_preset(preset, true),
         contestants: default_colosseum_contestants(),
         rules: MatchRules::default(),
         physics: PhysicsProfile::default(),
+    }
+}
+
+/// Builds the canonical [`ArenaConfig`] for `preset`.
+///
+/// `include_center_cog` only applies to [`ArenaPreset::Decagon`] (preserving the legacy
+/// `RotatingIronCog` on melee-vs-melee matchups); [`ArenaPreset::ChamferedSquare`] is always open.
+#[must_use]
+pub fn arena_for_preset(preset: ArenaPreset, include_center_cog: bool) -> ArenaConfig {
+    match preset {
+        ArenaPreset::ChamferedSquare => default_chamfered_arena(),
+        ArenaPreset::Decagon if include_center_cog => default_colosseum_arena_with_cog(),
+        ArenaPreset::Decagon => default_colosseum_arena_open(),
+    }
+}
+
+/// Open 8-vertex Chamfered Square Colosseum arena (`H = 6.0 m`, `c = 2.0 m`, `t = 0.5 m`, 0 obstacles).
+pub(crate) fn default_chamfered_arena() -> ArenaConfig {
+    ArenaConfig {
+        schema_version: SCHEMA_VERSION,
+        id: "colosseum_chamfered".to_owned(),
+        theme: ArenaTheme::AncientColosseum,
+        width_meters: DEFAULT_ARENA_WIDTH_METERS,
+        height_meters: DEFAULT_ARENA_HEIGHT_METERS,
+        gravity: [0.0, -4.5],
+        nodes: vec![
+            PrefabNode {
+                id: "ring_main".to_owned(),
+                anchor_position: Some([0.0, 0.0]),
+                rotation_deg: 0.0,
+                prefab: PrefabKind::ChamferedSquare {
+                    half_extent: DEFAULT_CHAMFERED_HALF_EXTENT,
+                    chamfer: DEFAULT_CHAMFERED_CHAMFER,
+                    wall_thickness: DEFAULT_CHAMFERED_WALL_THICKNESS,
+                },
+            },
+            PrefabNode {
+                id: "spawn_west".to_owned(),
+                anchor_position: None,
+                rotation_deg: 0.0,
+                prefab: PrefabKind::StoneSpawnPit {
+                    radius: 1.1,
+                    launch_speed: 8.5,
+                },
+            },
+            PrefabNode {
+                id: "spawn_east".to_owned(),
+                anchor_position: None,
+                rotation_deg: 180.0,
+                prefab: PrefabKind::StoneSpawnPit {
+                    radius: 1.1,
+                    launch_speed: 8.5,
+                },
+            },
+        ],
+        connections: vec![
+            PortConnection {
+                from_node: "ring_main".to_owned(),
+                from_port: "west_bay".to_owned(),
+                to_node: "spawn_west".to_owned(),
+                to_port: "entry_port".to_owned(),
+            },
+            PortConnection {
+                from_node: "ring_main".to_owned(),
+                from_port: "east_bay".to_owned(),
+                to_node: "spawn_east".to_owned(),
+                to_port: "entry_port".to_owned(),
+            },
+        ],
     }
 }
 

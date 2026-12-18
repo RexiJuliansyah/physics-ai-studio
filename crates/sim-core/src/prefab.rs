@@ -1,6 +1,7 @@
 //! Modular prefab port definitions, deterministic port-snapping, and overlap validation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f32::consts::{FRAC_1_SQRT_2, PI, SQRT_2, TAU};
 
 use crate::error::SimError;
 use crate::schema::{
@@ -11,6 +12,158 @@ use crate::units::{MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED};
 
 /// Geometric tolerance in meters for overlap and boundary checks.
 const GEOM_EPS: f32 = 1e-4;
+
+/// Exact chamfer reduction factor (`2 - sqrt(2)`) preserving uniform perpendicular thickness
+/// across both cardinal and 45-degree chamfered edges when offsetting inward by `wall_thickness`.
+const MITER_CHAMFER_FACTOR: f32 = 2.0 - SQRT_2;
+
+/// Computes `(inner_half_extent, inner_chamfer)` inset by perpendicular distance `wall_thickness`.
+///
+/// Passing a negative `wall_thickness` inflates the polygon outward uniformly (e.g., for outer ink halos).
+#[must_use]
+pub fn chamfered_square_inner_params(
+    half_extent: f32,
+    chamfer: f32,
+    wall_thickness: f32,
+) -> (f32, f32) {
+    (
+        half_extent - wall_thickness,
+        chamfer - wall_thickness * MITER_CHAMFER_FACTOR,
+    )
+}
+
+/// Returns the 8 counter-clockwise local vertices of a symmetric chamfered square centered at `(0, 0)`.
+///
+/// Order: `(H - c, -H), (H, -H + c), (H, H - c), (H - c, H), (-H + c, H), (-H, H - c), (-H, -H + c), (-H + c, -H)`.
+#[must_use]
+pub fn chamfered_square_vertices(half_extent: f32, chamfer: f32) -> [[f32; 2]; 8] {
+    let h = half_extent;
+    let c = chamfer;
+    [
+        [h - c, -h],
+        [h, -h + c],
+        [h, h - c],
+        [h - c, h],
+        [-h + c, h],
+        [-h, h - c],
+        [-h, -h + c],
+        [-h + c, -h],
+    ]
+}
+
+/// Returns the 8 counter-clockwise world-space vertices of a chamfered square at `center` rotated by `rotation_rad`.
+#[must_use]
+pub fn chamfered_square_world_vertices(
+    center: [f32; 2],
+    rotation_rad: f32,
+    half_extent: f32,
+    chamfer: f32,
+) -> [[f32; 2]; 8] {
+    chamfered_square_vertices(half_extent, chamfer).map(|v| {
+        let r = rotate_2d(v, rotation_rad);
+        [center[0] + r[0], center[1] + r[1]]
+    })
+}
+
+/// Returns the 8 local `(outward_unit_normal, signed_distance)` half-planes of a chamfered square.
+#[must_use]
+pub(crate) fn chamfered_square_half_planes_local(
+    half_extent: f32,
+    chamfer: f32,
+) -> [([f32; 2], f32); 8] {
+    let h = half_extent;
+    let s = FRAC_1_SQRT_2;
+    let diag = (2.0 * h - chamfer) * s;
+    [
+        ([0.0, -1.0], h),
+        ([s, -s], diag),
+        ([1.0, 0.0], h),
+        ([s, s], diag),
+        ([0.0, 1.0], h),
+        ([-s, s], diag),
+        ([-1.0, 0.0], h),
+        ([-s, -s], diag),
+    ]
+}
+
+/// Returns the counter-clockwise outer boundary vertices of a boundary prefab in world meters.
+#[must_use]
+pub fn boundary_outer_vertices(
+    prefab: &PrefabKind,
+    center: [f32; 2],
+    rotation_rad: f32,
+) -> Option<Vec<[f32; 2]>> {
+    match *prefab {
+        PrefabKind::ColosseumRing {
+            outer_radius,
+            segments,
+            ..
+        } => Some(regular_ring_world_vertices(
+            center,
+            rotation_rad,
+            outer_radius,
+            segments,
+        )),
+        PrefabKind::ChamferedSquare {
+            half_extent,
+            chamfer,
+            ..
+        } => Some(
+            chamfered_square_world_vertices(center, rotation_rad, half_extent, chamfer).to_vec(),
+        ),
+        PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. } => None,
+    }
+}
+
+/// Returns the counter-clockwise inner (playable) boundary vertices of a boundary prefab in world meters.
+#[must_use]
+pub fn boundary_inner_vertices(
+    prefab: &PrefabKind,
+    center: [f32; 2],
+    rotation_rad: f32,
+) -> Option<Vec<[f32; 2]>> {
+    match *prefab {
+        PrefabKind::ColosseumRing {
+            outer_radius,
+            wall_thickness,
+            segments,
+        } => Some(regular_ring_world_vertices(
+            center,
+            rotation_rad,
+            (outer_radius - wall_thickness).max(0.0),
+            segments,
+        )),
+        PrefabKind::ChamferedSquare {
+            half_extent,
+            chamfer,
+            wall_thickness,
+        } => {
+            let (inner_h, inner_c) =
+                chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
+            Some(chamfered_square_world_vertices(center, rotation_rad, inner_h, inner_c).to_vec())
+        }
+        PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. } => None,
+    }
+}
+
+fn regular_ring_world_vertices(
+    center: [f32; 2],
+    rotation_rad: f32,
+    apothem: f32,
+    segments: u16,
+) -> Vec<[f32; 2]> {
+    let segs = segments.max(3);
+    let half_step = PI / f32::from(segs);
+    let corner_r = apothem / half_step.cos().max(0.25);
+    let start = rotation_rad + half_step;
+    let mut verts = Vec::with_capacity(usize::from(segs));
+    for i in 0..segs {
+        let angle = start + (f32::from(i) / f32::from(segs)) * TAU;
+        let (s, c) = angle.sin_cos();
+        verts.push([center[0] + c * corner_r, center[1] + s * corner_r]);
+    }
+    verts
+}
 
 /// Named snapping port exposed by a modular prefab.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,42 +214,12 @@ pub fn prefab_ports(prefab: &PrefabKind) -> Vec<PortSpec> {
             outer_radius,
             wall_thickness,
             ..
-        } => {
-            let inner_radius = (outer_radius - wall_thickness).max(0.0);
-            let bay = inner_radius * 0.65;
-            vec![
-                PortSpec {
-                    name: "entry_port",
-                    kind: PortKind::Entry,
-                    local_offset: [0.0, 0.0],
-                },
-                PortSpec {
-                    name: "center",
-                    kind: PortKind::Exit,
-                    local_offset: [0.0, 0.0],
-                },
-                PortSpec {
-                    name: "west_bay",
-                    kind: PortKind::Exit,
-                    local_offset: [-bay, 0.0],
-                },
-                PortSpec {
-                    name: "east_bay",
-                    kind: PortKind::Exit,
-                    local_offset: [bay, 0.0],
-                },
-                PortSpec {
-                    name: "north_bay",
-                    kind: PortKind::Exit,
-                    local_offset: [0.0, bay],
-                },
-                PortSpec {
-                    name: "south_bay",
-                    kind: PortKind::Exit,
-                    local_offset: [0.0, -bay],
-                },
-            ]
-        }
+        } => arena_boundary_ports((outer_radius - wall_thickness).max(0.0)),
+        PrefabKind::ChamferedSquare {
+            half_extent,
+            wall_thickness,
+            ..
+        } => arena_boundary_ports((half_extent - wall_thickness).max(0.0)),
         PrefabKind::StoneSpawnPit { radius, .. } | PrefabKind::RotatingIronCog { radius, .. } => {
             vec![
                 PortSpec {
@@ -277,6 +400,13 @@ fn validate_prefab_params(node_id: &str, prefab: &PrefabKind) -> Result<(), SimE
                     value: f32::from(segments),
                 });
             }
+        }
+        PrefabKind::ChamferedSquare {
+            half_extent,
+            chamfer,
+            wall_thickness,
+        } => {
+            validate_chamfered_square_params(half_extent, chamfer, wall_thickness)?;
         }
         PrefabKind::StoneSpawnPit {
             radius,
@@ -481,9 +611,9 @@ fn validate_bounds(
     let half_h = config.height_meters * 0.5;
 
     for prefab in prefabs.values() {
-        let r = prefab.bounding_radius;
-        if prefab.position[0].abs() + r > half_w + GEOM_EPS
-            || prefab.position[1].abs() + r > half_h + GEOM_EPS
+        let [rx, ry] = prefab_half_extents(prefab);
+        if prefab.position[0].abs() + rx > half_w + GEOM_EPS
+            || prefab.position[1].abs() + ry > half_h + GEOM_EPS
         {
             return Err(SimError::OutOfArenaBounds {
                 node_id: prefab.id.clone(),
@@ -525,6 +655,22 @@ fn check_pair_clearance(a: &ResolvedPrefab, b: &ResolvedPrefab) -> Result<(), Si
                 ..
             },
         ) => check_ring_and_interior(b, *outer_radius, *wall_thickness, a, dist),
+        (
+            PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                wall_thickness,
+            },
+            PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. },
+        ) => check_chamfered_and_interior(a, *half_extent, *chamfer, *wall_thickness, b),
+        (
+            PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. },
+            PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                wall_thickness,
+            },
+        ) => check_chamfered_and_interior(b, *half_extent, *chamfer, *wall_thickness, a),
         _ => {
             let min_dist = a.bounding_radius + b.bounding_radius;
             if dist + GEOM_EPS < min_dist {
@@ -644,16 +790,173 @@ fn find_port(prefab: &PrefabKind, name: &str) -> Option<PortSpec> {
     prefab_ports(prefab).into_iter().find(|p| p.name == name)
 }
 
+fn validate_chamfered_square_params(
+    half_extent: f32,
+    chamfer: f32,
+    wall_thickness: f32,
+) -> Result<(), SimError> {
+    if !half_extent.is_finite() || half_extent <= 0.0 {
+        return Err(SimError::InvalidDimensions {
+            field: "half_extent",
+            value: half_extent,
+        });
+    }
+    if !wall_thickness.is_finite() || wall_thickness <= 0.0 || wall_thickness >= half_extent {
+        return Err(SimError::InvalidDimensions {
+            field: "wall_thickness",
+            value: wall_thickness,
+        });
+    }
+    if !chamfer.is_finite() || chamfer <= 0.0 || chamfer >= half_extent {
+        return Err(SimError::InvalidDimensions {
+            field: "chamfer",
+            value: chamfer,
+        });
+    }
+    let (inner_h, inner_c) = chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
+    if !inner_c.is_finite() || inner_c <= 0.0 || inner_c >= inner_h {
+        return Err(SimError::InvalidDimensions {
+            field: "chamfer",
+            value: chamfer,
+        });
+    }
+    Ok(())
+}
+
 fn prefab_bounding_radius(prefab: &PrefabKind) -> f32 {
     match *prefab {
         PrefabKind::ColosseumRing { outer_radius, .. } => outer_radius,
+        PrefabKind::ChamferedSquare {
+            half_extent,
+            chamfer,
+            ..
+        } => half_extent.hypot((half_extent - chamfer).max(0.0)),
         PrefabKind::StoneSpawnPit { radius, .. } | PrefabKind::RotatingIronCog { radius, .. } => {
             radius
         }
     }
 }
 
-fn rotate_2d(v: [f32; 2], angle_rad: f32) -> [f32; 2] {
+fn prefab_half_extents(prefab: &ResolvedPrefab) -> [f32; 2] {
+    if let PrefabKind::ChamferedSquare {
+        half_extent,
+        chamfer,
+        ..
+    } = prefab.prefab
+    {
+        let mut max_x = 0.0_f32;
+        let mut max_y = 0.0_f32;
+        for v in chamfered_square_vertices(half_extent, chamfer) {
+            let r = rotate_2d(v, prefab.rotation_rad);
+            max_x = max_x.max(r[0].abs());
+            max_y = max_y.max(r[1].abs());
+        }
+        [max_x, max_y]
+    } else {
+        [prefab.bounding_radius, prefab.bounding_radius]
+    }
+}
+
+fn arena_boundary_ports(inner_span: f32) -> Vec<PortSpec> {
+    let bay = inner_span * 0.65;
+    vec![
+        PortSpec {
+            name: "entry_port",
+            kind: PortKind::Entry,
+            local_offset: [0.0, 0.0],
+        },
+        PortSpec {
+            name: "center",
+            kind: PortKind::Exit,
+            local_offset: [0.0, 0.0],
+        },
+        PortSpec {
+            name: "west_bay",
+            kind: PortKind::Exit,
+            local_offset: [-bay, 0.0],
+        },
+        PortSpec {
+            name: "east_bay",
+            kind: PortKind::Exit,
+            local_offset: [bay, 0.0],
+        },
+        PortSpec {
+            name: "north_bay",
+            kind: PortKind::Exit,
+            local_offset: [0.0, bay],
+        },
+        PortSpec {
+            name: "south_bay",
+            kind: PortKind::Exit,
+            local_offset: [0.0, -bay],
+        },
+    ]
+}
+
+fn check_chamfered_and_interior(
+    sq: &ResolvedPrefab,
+    half_extent: f32,
+    chamfer: f32,
+    wall_thickness: f32,
+    other: &ResolvedPrefab,
+) -> Result<(), SimError> {
+    let rel = rotate_2d(
+        [
+            other.position[0] - sq.position[0],
+            other.position[1] - sq.position[1],
+        ],
+        -sq.rotation_rad,
+    );
+    let (inner_h, inner_c) = chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
+    let mut max_in_excess = f32::NEG_INFINITY;
+    for (n_out, dist) in chamfered_square_half_planes_local(inner_h, inner_c) {
+        let proj = rel[0] * n_out[0] + rel[1] * n_out[1];
+        max_in_excess = max_in_excess.max((proj + other.bounding_radius) - dist);
+    }
+    if max_in_excess <= GEOM_EPS {
+        return Ok(());
+    }
+
+    let outer_verts = chamfered_square_vertices(half_extent, chamfer);
+    let mut min_outer_dist = f32::INFINITY;
+    for idx in 0..8 {
+        let a = outer_verts.get(idx).copied().unwrap_or([0.0, 0.0]);
+        let b = outer_verts
+            .get((idx + 1) % 8)
+            .copied()
+            .unwrap_or([0.0, 0.0]);
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let denom = abx * abx + aby * aby;
+        let t = if denom > 1e-8 {
+            (((rel[0] - a[0]) * abx + (rel[1] - a[1]) * aby) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cx = a[0] + abx * t;
+        let cy = a[1] + aby * t;
+        min_outer_dist = min_outer_dist.min((rel[0] - cx).hypot(rel[1] - cy));
+    }
+    let outside_outer = chamfered_square_half_planes_local(half_extent, chamfer)
+        .iter()
+        .any(|&(n_out, dist)| rel[0] * n_out[0] + rel[1] * n_out[1] > dist);
+    if outside_outer && min_outer_dist >= other.bounding_radius - GEOM_EPS {
+        return Ok(());
+    }
+
+    let overlap_out = if outside_outer {
+        (other.bounding_radius - min_outer_dist).max(0.0)
+    } else {
+        other.bounding_radius
+    };
+    Err(SimError::PrefabOverlap {
+        first_id: sq.id.clone(),
+        second_id: other.id.clone(),
+        overlap_meters: max_in_excess.min(overlap_out).max(0.0),
+    })
+}
+
+pub(crate) fn rotate_2d(v: [f32; 2], angle_rad: f32) -> [f32; 2] {
     let (sin, cos) = angle_rad.sin_cos();
     [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos]
 }

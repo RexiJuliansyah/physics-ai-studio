@@ -1,12 +1,12 @@
 //! TDD integration tests for `PhysicsProfile` (`Bouncy` default vs `Classic` regression).
 
-use std::f32::consts::TAU;
 use std::thread;
 
 use sim_core::{
-    GrandFinalFormat, MatchConfig, PhysicsProfile, PrefabKind, SeedHuntParams, SimEvent,
-    SimulationWorld, TournamentConfig, build_duel_match, default_colosseum_match,
-    match_config_schema, tournament_config_schema,
+    ArenaPreset, GrandFinalFormat, MatchConfig, PhysicsProfile, PrefabKind, SeedHuntParams,
+    SimEvent, SimulationWorld, TournamentConfig, boundary_inner_vertices, build_duel_match,
+    build_duel_match_with_arena, default_colosseum_match, match_config_schema,
+    tournament_config_schema,
 };
 
 /// Golden `final_state_hash` from `configs/season1_m10_m28_seeds.json` Match 17
@@ -18,10 +18,12 @@ struct TelemetrySummary {
     ticks: u64,
     avg_speed: f64,
     wall_bounces: u32,
+    energetic_bounces: u32,
     max_speed: f32,
     all_valid: bool,
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_telemetry(
     mut config: MatchConfig,
     physics: PhysicsProfile,
@@ -31,19 +33,31 @@ fn run_telemetry(
     config.physics = physics;
     config.rules.ultimates_enabled = ultimates;
 
-    let ring = config.arena.nodes.iter().find_map(|n| match n.prefab {
-        PrefabKind::ColosseumRing {
-            outer_radius,
-            wall_thickness,
-            segments,
-        } => Some((
-            n.anchor_position.unwrap_or([0.0, 0.0]),
-            outer_radius - wall_thickness,
-            n.rotation_deg.to_radians(),
-            segments,
-        )),
-        _ => None,
-    });
+    let boundary_planes: Vec<([f32; 2], f32)> = config
+        .arena
+        .nodes
+        .iter()
+        .find_map(|n| {
+            let verts = boundary_inner_vertices(
+                &n.prefab,
+                n.anchor_position.unwrap_or([0.0, 0.0]),
+                n.rotation_deg.to_radians(),
+            )?;
+            let len = verts.len();
+            let mut planes = Vec::with_capacity(len);
+            for i in 0..len {
+                let a = verts.get(i).copied().unwrap_or([0.0, 0.0]);
+                let b = verts.get((i + 1) % len).copied().unwrap_or([0.0, 0.0]);
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let edge_len = dx.hypot(dy);
+                let n_out = [dy / edge_len, -dx / edge_len];
+                let dist = a[0] * n_out[0] + a[1] * n_out[1];
+                planes.push((n_out, dist));
+            }
+            Some(planes)
+        })
+        .unwrap_or_default();
     let cog_hub_radius = config.arena.nodes.iter().find_map(|n| match n.prefab {
         PrefabKind::RotatingIronCog { radius, .. } => Some(radius * 0.72),
         _ => None,
@@ -59,14 +73,18 @@ fn run_telemetry(
     let mut speed_samples = 0_u64;
     let mut max_speed_seen = 0.0_f32;
     let mut wall_bounces = 0_u32;
+    let mut energetic_bounces = 0_u32;
     let mut all_valid = true;
     let mut last_snap = world.snapshot();
 
     for _ in 0..max_ticks {
         last_snap = world.step_tick();
         for ev in &last_snap.events {
-            if matches!(ev, SimEvent::WallBounce { .. }) {
+            if let SimEvent::WallBounce { speed, .. } = ev {
                 wall_bounces = wall_bounces.saturating_add(1);
+                if *speed >= 4.0 {
+                    energetic_bounces = energetic_bounces.saturating_add(1);
+                }
             }
         }
         let cog_pos = last_snap
@@ -92,16 +110,10 @@ fn run_telemetry(
             max_speed_seen = max_speed_seen.max(spd);
 
             let radius = body_radii.get(&body.id).copied().unwrap_or(0.5);
-            if let Some((center, inner_apothem, rot, segments)) = ring {
-                let step = TAU / f32::from(segments);
-                for idx in 0..segments {
-                    let theta = rot + f32::from(idx) * step;
-                    let (sin_t, cos_t) = theta.sin_cos();
-                    let proj = (body.position[0] - center[0]) * cos_t
-                        + (body.position[1] - center[1]) * sin_t;
-                    if proj + radius > inner_apothem + 0.08 {
-                        all_valid = false;
-                    }
+            for &(n_out, dist) in &boundary_planes {
+                let proj = body.position[0] * n_out[0] + body.position[1] * n_out[1];
+                if proj + radius > dist + 0.08 {
+                    all_valid = false;
                 }
             }
             if let Some(hub_r) = cog_hub_radius {
@@ -126,6 +138,7 @@ fn run_telemetry(
         ticks: last_snap.tick,
         avg_speed,
         wall_bounces,
+        energetic_bounces,
         max_speed: max_speed_seen,
         all_valid,
     })
@@ -168,6 +181,7 @@ fn bouncy_default_serde_roundtrip_and_schema() -> Result<(), Box<dyn std::error:
         ultimates: true,
         grand_final_format: GrandFinalFormat::Bo1,
         physics: PhysicsProfile::Bouncy,
+        arena: ArenaPreset::default(),
         entrants: vec![
             "demon_katana".to_owned(),
             "dragon_slayer".to_owned(),
@@ -192,7 +206,12 @@ fn bouncy_default_serde_roundtrip_and_schema() -> Result<(), Box<dyn std::error:
 
 #[test]
 fn classic_matches_season1_m17_golden_hash() -> Result<(), Box<dyn std::error::Error>> {
-    let mut cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    let mut cfg = build_duel_match_with_arena(
+        48_351,
+        "demon_katana",
+        "dragon_slayer",
+        ArenaPreset::Decagon,
+    )?;
     cfg.physics = PhysicsProfile::Classic;
     cfg.rules.ultimates_enabled = true;
 
@@ -218,8 +237,24 @@ fn classic_matches_season1_m17_golden_hash() -> Result<(), Box<dyn std::error::E
 
 #[test]
 fn print_m17_classic_vs_bouncy_comparison() -> Result<(), Box<dyn std::error::Error>> {
-    for profile in [PhysicsProfile::Classic, PhysicsProfile::Bouncy] {
-        let mut cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    for (label, arena, profile) in [
+        (
+            "decagon+cog_classic",
+            ArenaPreset::Decagon,
+            PhysicsProfile::Classic,
+        ),
+        (
+            "decagon+cog_bouncy",
+            ArenaPreset::Decagon,
+            PhysicsProfile::Bouncy,
+        ),
+        (
+            "chamfered_bouncy",
+            ArenaPreset::ChamferedSquare,
+            PhysicsProfile::Bouncy,
+        ),
+    ] {
+        let mut cfg = build_duel_match_with_arena(48_351, "demon_katana", "dragon_slayer", arena)?;
         cfg.physics = profile;
         cfg.rules.ultimates_enabled = true;
         let mut world = SimulationWorld::try_new(&cfg)?;
@@ -278,7 +313,7 @@ fn print_m17_classic_vs_bouncy_comparison() -> Result<(), Box<dyn std::error::Er
             0.0
         };
         println!(
-            "M17_STAT profile={profile} tick={} dur={:.2}s first_contact_tick={first_contact_tick:?} wall_bounces={wall_bounces} parries={} hits={} ults={} winner={winner_id} hp_pct={winner_hp_pct:.1}% avg_speed={avg_speed:.2} max_speed={max_speed:.2} hash={}",
+            "M17_STAT variant={label} profile={profile} tick={} dur={:.2}s first_contact_tick={first_contact_tick:?} wall_bounces={wall_bounces} parries={} hits={} ults={} winner={winner_id} hp_pct={winner_hp_pct:.1}% avg_speed={avg_speed:.2} max_speed={max_speed:.2} hash={}",
             snap.tick,
             snap.elapsed_secs,
             snap.stats.total_parries,
@@ -366,10 +401,23 @@ fn bouncy_is_faster_bouncier_and_stays_in_bounds() -> Result<(), Box<dyn std::er
 
         #[allow(clippy::cast_precision_loss)]
         {
+            let c_secs = c.ticks.max(1) as f64 / 60.0;
+            let b_secs = b.ticks.max(1) as f64 / 60.0;
+            println!(
+                "CASE {left} vs {right} seed={seed}: classic(spd={:.2}, raw={:.2}/s, hi={:.2}/s) bouncy(spd={:.2}, raw={:.2}/s, hi={:.2}/s)",
+                c.avg_speed,
+                f64::from(c.wall_bounces) / c_secs,
+                f64::from(c.energetic_bounces) / c_secs,
+                b.avg_speed,
+                f64::from(b.wall_bounces) / b_secs,
+                f64::from(b.energetic_bounces) / b_secs,
+            );
             classic_speed_sum += c.avg_speed;
             bouncy_speed_sum += b.avg_speed;
-            classic_bounce_rate_sum += f64::from(c.wall_bounces) / (c.ticks.max(1) as f64 / 60.0);
-            bouncy_bounce_rate_sum += f64::from(b.wall_bounces) / (b.ticks.max(1) as f64 / 60.0);
+            // Count energetic rebounds (`speed >= 4.0 m/s`) so flat-floor resting contact chatter
+            // in damped `Classic` does not masquerade as high-energy wall rebounds.
+            classic_bounce_rate_sum += f64::from(c.energetic_bounces) / c_secs;
+            bouncy_bounce_rate_sum += f64::from(b.energetic_bounces) / b_secs;
         }
     }
 

@@ -345,6 +345,7 @@ fn arcane_orb_bounces_off_walls_and_projectile_can_be_parried_and_ignores_owner(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn decagon_arena_applies_matchup_obstacle_rules_scaled_hp_and_determinism()
 -> Result<(), Box<dyn std::error::Error>> {
     use sim_core::{
@@ -365,29 +366,25 @@ fn decagon_arena_applies_matchup_obstacle_rules_scaled_hp_and_determinism()
         assert!(!melee.is_ranged(), "{melee:?} must be classified as melee");
     }
 
-    // 1. Automatic obstacle rules on the 10-sided decagon arena:
-    //    - Melee vs Melee (default_colosseum_match & executioner_axe vs aegis_shield): 1 RotatingIronCog.
-    //    - Melee vs Ranged (demon_katana vs titan_bow) & Ranged vs Ranged (titan_bow vs arcane_wand): 0 obstacles.
+    // 1. Default arena is open ChamferedSquare (0 obstacles across all matchups);
+    //    legacy Decagon retains RotatingIronCog for melee vs melee only.
     let default_cfg = default_colosseum_match(48_209);
     let melee_vs_melee = build_duel_match(48_243, "executioner_axe", "aegis_shield")?;
     let melee_vs_ranged = build_duel_match(48_243, "demon_katana", "titan_bow")?;
     let ranged_vs_ranged = build_duel_match(48_243, "titan_bow", "arcane_wand")?;
 
-    for (label, cfg, expected_obstacles) in [
-        ("default_colosseum_match", &default_cfg, 1_usize),
-        ("melee_vs_melee", &melee_vs_melee, 1_usize),
-        ("melee_vs_ranged", &melee_vs_ranged, 0_usize),
-        ("ranged_vs_ranged", &ranged_vs_ranged, 0_usize),
+    for (label, cfg) in [
+        ("default_colosseum_match", &default_cfg),
+        ("melee_vs_melee", &melee_vs_melee),
+        ("melee_vs_ranged", &melee_vs_ranged),
+        ("ranged_vs_ranged", &ranged_vs_ranged),
     ] {
-        let has_decagon = cfg
+        let has_chamfered = cfg
             .arena
             .nodes
             .iter()
-            .any(|n| matches!(n.prefab, PrefabKind::ColosseumRing { segments: 10, .. }));
-        assert!(
-            has_decagon,
-            "{label} must use a 10-sided decagon ColosseumRing"
-        );
+            .any(|n| matches!(n.prefab, PrefabKind::ChamferedSquare { .. }));
+        assert!(has_chamfered, "{label} must use an open ChamferedSquare");
         let obstacle_count = cfg
             .arena
             .nodes
@@ -395,14 +392,30 @@ fn decagon_arena_applies_matchup_obstacle_rules_scaled_hp_and_determinism()
             .filter(|n| matches!(n.prefab, PrefabKind::RotatingIronCog { .. }))
             .count();
         assert_eq!(
-            obstacle_count, expected_obstacles,
-            "{label}: expected {expected_obstacles} RotatingIronCog obstacle(s), got {obstacle_count}"
+            obstacle_count, 0,
+            "{label}: default ChamferedSquare must have 0 RotatingIronCog obstacles, got {obstacle_count}"
         );
         assert!(
             cfg.max_duration_secs >= 65.0,
             "{label}: max_duration_secs must allow 45s+ duels without premature timeout"
         );
     }
+
+    let legacy_melee = sim_core::build_duel_match_with_arena(
+        48_243,
+        "executioner_axe",
+        "aegis_shield",
+        sim_core::ArenaPreset::Decagon,
+    )?;
+    assert_eq!(
+        legacy_melee
+            .arena
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.prefab, PrefabKind::RotatingIronCog { .. }))
+            .count(),
+        1
+    );
 
     // 2. All 8 starter weapons have scaled HP in the expected 35-45s Shorts bands.
     for weapon in starter_weapon_catalog() {

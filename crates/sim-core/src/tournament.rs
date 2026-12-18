@@ -11,9 +11,10 @@ use sha2::{Digest, Sha256};
 
 use crate::error::SimError;
 use crate::hunter::{CompiledMatch, EvaluatedSeed, SeedEvalTarget, evaluate_seed_detailed};
-use crate::schema::PhysicsProfile;
+use crate::prefab::boundary_inner_vertices;
+use crate::schema::{ArenaPreset, PhysicsProfile, PrefabKind, arena_for_preset};
 use crate::units::FIXED_DT;
-use crate::weapons::{build_duel_match, starter_weapon_catalog};
+use crate::weapons::{build_duel_match_with_arena, starter_weapon_catalog};
 
 /// Exact number of unique weapon entrants required for a tournament bracket.
 pub const TOURNAMENT_ENTRANT_COUNT: usize = 8;
@@ -132,6 +133,9 @@ pub struct TournamentConfig {
     /// Deterministic physics tuning profile (defaults to [`PhysicsProfile::Bouncy`]).
     #[serde(default)]
     pub physics: PhysicsProfile,
+    /// Canonical arena geometry preset (defaults to [`ArenaPreset::ChamferedSquare`]).
+    #[serde(default)]
+    pub arena: ArenaPreset,
     /// Exactly 8 unique starter weapon IDs in manual seeding order:
     /// `[QF1_Left, QF1_Right, QF2_Left, QF2_Right, QF3_Left, QF3_Right, QF4_Left, QF4_Right]`.
     pub entrants: Vec<String>,
@@ -199,6 +203,7 @@ impl TournamentConfig {
         hasher.update([u8::from(self.ultimates)]);
         hash_str(&mut hasher, self.grand_final_format.as_str());
         hash_str(&mut hasher, self.physics.as_str());
+        hash_arena_preset(&mut hasher, self.arena);
         hasher.update(
             u32::try_from(self.entrants.len())
                 .unwrap_or(u32::MAX)
@@ -257,6 +262,26 @@ fn validate_seed_hunt(params: &SeedHuntParams) -> Result<(), SimError> {
         });
     }
     Ok(())
+}
+
+fn hash_arena_preset(hasher: &mut Sha256, preset: ArenaPreset) {
+    hash_str(hasher, preset.as_str());
+    let arena_cfg = arena_for_preset(preset, true);
+    hash_str(hasher, &arena_cfg.id);
+    for node in &arena_cfg.nodes {
+        let pos = node.anchor_position.unwrap_or([0.0, 0.0]);
+        let rot = node.rotation_deg.to_radians();
+        if let Some(verts) = boundary_inner_vertices(&node.prefab, pos, rot) {
+            hasher.update(u32::try_from(verts.len()).unwrap_or(u32::MAX).to_le_bytes());
+            for v in verts {
+                hasher.update(canonical_f32_bits(v[0]).to_le_bytes());
+                hasher.update(canonical_f32_bits(v[1]).to_le_bytes());
+            }
+        }
+        if matches!(node.prefab, PrefabKind::RotatingIronCog { .. }) {
+            hasher.update(b"cog");
+        }
+    }
 }
 
 fn hash_str(hasher: &mut Sha256, value: &str) {
@@ -401,6 +426,9 @@ pub struct TournamentBracket {
     /// Physics tuning profile used for all matches in this bracket.
     #[serde(default)]
     pub physics: PhysicsProfile,
+    /// Arena preset used for all matches in this bracket.
+    #[serde(default)]
+    pub arena: ArenaPreset,
     /// Exact 8 seeded entrant weapon IDs (`[QF1_L, QF1_R, ..., QF4_L, QF4_R]`).
     pub entrants: [String; TOURNAMENT_ENTRANT_COUNT],
     /// Canonical SHA-256 fingerprint of the originating [`TournamentConfig`].
@@ -621,6 +649,7 @@ pub fn run_tournament_with_max_ticks(
         ultimates: config.ultimates,
         grand_final_format: config.grand_final_format,
         physics: config.physics,
+        arena: config.arena,
         entrants: entrants_array,
         config_hash: config.canonical_hash_sha256(),
         matches,
@@ -642,7 +671,7 @@ fn hunt_and_play_match(
     right_id: &str,
     max_ticks_override: Option<u64>,
 ) -> Result<MatchRecord, SimError> {
-    let mut match_cfg = build_duel_match(0, left_id, right_id)?;
+    let mut match_cfg = build_duel_match_with_arena(0, left_id, right_id, config.arena)?;
     match_cfg.rules.ultimates_enabled = config.ultimates;
     match_cfg.physics = config.physics;
     let compiled = CompiledMatch::try_new(&match_cfg)?;

@@ -13,8 +13,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use sim_core::{
-    GrandFinalFormat, MatchRecord, PhysicsProfile, TournamentBracket, TournamentConfig,
-    TournamentRound, build_duel_match, run_tournament_with_max_ticks, starter_weapon_catalog,
+    ArenaPreset, GrandFinalFormat, MatchRecord, PhysicsProfile, TournamentBracket,
+    TournamentConfig, TournamentRound, build_duel_match_with_arena, run_tournament_with_max_ticks,
+    starter_weapon_catalog,
 };
 use sim_render::{
     AspectRatio, BracketSceneMode, BracketSceneSpec, ChampionSceneSpec, DEFAULT_POST_KO_TICKS,
@@ -86,6 +87,8 @@ pub struct TournamentCliArgs {
     pub max_ticks: Option<u64>,
     /// Optional physics profile override (`bouncy` or `classic`; defaults to config `bouncy`).
     pub physics: Option<PhysicsProfile>,
+    /// Optional arena preset override (`chamfered` or `decagon`; defaults to config `chamfered`).
+    pub arena: Option<ArenaPreset>,
     /// Optional fixed frame count override for non-match scenes (useful for fast debug CI tests).
     pub scene_frames: Option<u64>,
 }
@@ -424,6 +427,9 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     if let Some(physics) = args.physics {
         config.physics = physics;
     }
+    if let Some(arena) = args.arena {
+        config.arena = arena;
+    }
     config
         .validate()
         .with_context(|| format!("invalid tournament config `{}`", args.config.display()))?;
@@ -440,11 +446,12 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     let bracket = run_tournament_with_max_ticks(&config, args.max_ticks)
         .context("failed to run deterministic tournament bracket simulation")?;
     println!(
-        "TOURNAMENT title=`{}` format={} ultimates={} physics={} matches={} champion={} hunt_elapsed={:.2}s",
+        "TOURNAMENT title=`{}` format={} ultimates={} physics={} arena={} matches={} champion={} hunt_elapsed={:.2}s",
         bracket.title,
         bracket.grand_final_format,
         if bracket.ultimates { "on" } else { "off" },
         bracket.physics,
+        bracket.arena,
         bracket.matches.len(),
         bracket.champion_id,
         hunt_started.elapsed().as_secs_f64()
@@ -621,13 +628,18 @@ fn render_single_segment(
                 .matches
                 .get(match_index)
                 .with_context(|| format!("missing match record index {match_index}"))?;
-            let mut match_cfg = build_duel_match(record.seed, &record.left_id, &record.right_id)
-                .with_context(|| {
-                    format!(
-                        "failed building duel `{}` vs `{}`",
-                        record.left_id, record.right_id
-                    )
-                })?;
+            let mut match_cfg = build_duel_match_with_arena(
+                record.seed,
+                &record.left_id,
+                &record.right_id,
+                bracket.arena,
+            )
+            .with_context(|| {
+                format!(
+                    "failed building duel `{}` vs `{}`",
+                    record.left_id, record.right_id
+                )
+            })?;
             match_cfg.rules.ultimates_enabled = bracket.ultimates;
             match_cfg.physics = bracket.physics;
             let prior_score = prior_gf_score_before(bracket, match_index);
@@ -930,6 +942,7 @@ mod tests {
             ultimates: true,
             grand_final_format: gf_format,
             physics: sim_core::PhysicsProfile::default(),
+            arena: sim_core::ArenaPreset::default(),
             entrants: [
                 "demon_katana".to_owned(),
                 "dragon_slayer".to_owned(),

@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use sim_core::{
-    DEFAULT_TOURNAMENT_MAX_DURATION_SECS, DEFAULT_TOURNAMENT_MIN_DURATION_SECS, GrandFinalFormat,
-    PhysicsProfile, ScoreInput, SeedHuntParams, SimError, TournamentConfig, TournamentRound,
-    derive_candidate_seed, run_tournament, run_tournament_with_max_ticks, score_and_classify,
-    tournament_config_schema,
+    ArenaPreset, DEFAULT_TOURNAMENT_MAX_DURATION_SECS, DEFAULT_TOURNAMENT_MIN_DURATION_SECS,
+    GrandFinalFormat, PhysicsProfile, ScoreInput, SeedHuntParams, SimError, TournamentConfig,
+    TournamentRound, derive_candidate_seed, run_tournament, run_tournament_with_max_ticks,
+    score_and_classify, tournament_config_schema,
 };
 
 fn valid_entrants() -> Vec<String> {
@@ -74,6 +74,7 @@ fn tournament_config_rejects_invalid_inputs() {
         ultimates: true,
         grand_final_format: GrandFinalFormat::Bo3,
         physics: PhysicsProfile::default(),
+        arena: ArenaPreset::default(),
         entrants: valid_entrants(),
         seed_hunt: SeedHuntParams::default(),
     };
@@ -216,6 +217,7 @@ fn tournament_runner_bo3_is_deterministic_and_stops_at_two_wins()
         ultimates: true,
         grand_final_format: GrandFinalFormat::Bo3,
         physics: PhysicsProfile::default(),
+        arena: ArenaPreset::default(),
         entrants: valid_entrants(),
         seed_hunt: SeedHuntParams {
             min_duration_secs: 35.0,
@@ -308,6 +310,7 @@ fn tournament_runner_bo1_plays_exactly_seven_matches() -> Result<(), Box<dyn std
         ultimates: false,
         grand_final_format: GrandFinalFormat::Bo1,
         physics: PhysicsProfile::default(),
+        arena: ArenaPreset::default(),
         entrants: valid_entrants(),
         seed_hunt: SeedHuntParams {
             min_duration_secs: 35.0,
@@ -337,6 +340,7 @@ fn tournament_runner_handles_all_draws_with_deterministic_tiebreak()
         ultimates: true,
         grand_final_format: GrandFinalFormat::Bo3,
         physics: PhysicsProfile::default(),
+        arena: ArenaPreset::default(),
         entrants: valid_entrants(),
         seed_hunt: SeedHuntParams {
             min_duration_secs: 35.0,

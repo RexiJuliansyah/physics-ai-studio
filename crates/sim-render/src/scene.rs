@@ -1,11 +1,11 @@
 //! Cel-shaded *Ancient Stone Colosseum* scene builder (`sim-core` snapshot -> 2D triangle mesh).
 
 use std::collections::BTreeMap;
-use std::f32::consts::{FRAC_PI_4, PI, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI, TAU};
 
 use sim_core::{
     ArenaConfig, BodySnapshot, ContestantConfig, PrefabKind, ProjectileKind, RenderSnapshot,
-    WeaponArchetype,
+    WeaponArchetype, chamfered_square_inner_params, chamfered_square_world_vertices,
 };
 
 use crate::RenderTheme;
@@ -373,8 +373,8 @@ pub fn build_scene_mesh_with_overlays(
     // 1. Colosseum stone floor & architectural rings.
     draw_arena_floor(mesh, cam, arena, &prefab_poses);
 
-    // 2. Persistent floor crack decals from heavy impacts.
-    draw_floor_cracks(mesh, cam, fx);
+    // 2. Persistent floor crack decals from heavy impacts (clipped to ChamferedSquare interior if active).
+    draw_floor_cracks(mesh, cam, arena, &prefab_poses, fx);
 
     // 3. Stone spawn pits.
     draw_spawn_pits(mesh, cam, arena, &prefab_poses);
@@ -1046,6 +1046,7 @@ fn draw_corner_brackets(
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw_arena_floor(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -1053,20 +1054,40 @@ fn draw_arena_floor(
     prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
 ) {
     let mut ring_info: Option<([f32; 2], f32, f32, u16)> = None;
+    let mut chamfered_info: Option<([f32; 2], f32, f32, f32, f32)> = None;
     for node in &arena.nodes {
-        if let PrefabKind::ColosseumRing {
-            outer_radius,
-            segments,
-            ..
-        } = node.prefab
-        {
-            let (pos, rot) = prefab_poses
-                .get(node.id.as_str())
-                .copied()
-                .unwrap_or(([0.0, 0.0], 0.0));
-            ring_info = Some((pos, rot, outer_radius, segments));
-            break;
+        match node.prefab {
+            PrefabKind::ColosseumRing {
+                outer_radius,
+                segments,
+                ..
+            } => {
+                let (pos, rot) = prefab_poses
+                    .get(node.id.as_str())
+                    .copied()
+                    .unwrap_or(([0.0, 0.0], 0.0));
+                ring_info = Some((pos, rot, outer_radius, segments));
+                break;
+            }
+            PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                wall_thickness,
+            } => {
+                let (pos, rot) = prefab_poses
+                    .get(node.id.as_str())
+                    .copied()
+                    .unwrap_or(([0.0, 0.0], 0.0));
+                chamfered_info = Some((pos, rot, half_extent, chamfer, wall_thickness));
+                break;
+            }
+            PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. } => {}
         }
+    }
+
+    if let Some((center, rot, half_extent, chamfer, wall_thickness)) = chamfered_info {
+        draw_chamfered_square_floor(mesh, cam, center, rot, half_extent, chamfer, wall_thickness);
+        return;
     }
 
     if let Some((center, rot, outer_apothem, segments)) = ring_info {
@@ -1142,7 +1163,321 @@ fn draw_arena_floor(
     }
 }
 
-fn draw_floor_cracks(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
+fn rotate_2d_local(v: [f32; 2], angle_rad: f32) -> [f32; 2] {
+    let (s, c) = angle_rad.sin_cos();
+    [v[0] * c - v[1] * s, v[0] * s + v[1] * c]
+}
+
+fn chamfered_verts_at_inset(
+    center: [f32; 2],
+    rot: f32,
+    half_extent: f32,
+    chamfer: f32,
+    inset: f32,
+) -> [[f32; 2]; 8] {
+    let (h, c) = chamfered_square_inner_params(half_extent, chamfer, inset);
+    chamfered_square_world_vertices(center, rot, h.max(0.1), c.clamp(0.02, h.max(0.12) - 0.02))
+}
+
+fn clip_local_segment_to_chamfered(
+    a: [f32; 2],
+    b: [f32; 2],
+    half_extent: f32,
+    chamfer: f32,
+) -> Option<([f32; 2], [f32; 2])> {
+    let s = FRAC_1_SQRT_2;
+    let diag = (2.0 * half_extent - chamfer) * s;
+    let planes: [([f32; 2], f32); 8] = [
+        ([0.0, -1.0], half_extent),
+        ([s, -s], diag),
+        ([1.0, 0.0], half_extent),
+        ([s, s], diag),
+        ([0.0, 1.0], half_extent),
+        ([-s, s], diag),
+        ([-1.0, 0.0], half_extent),
+        ([-s, -s], diag),
+    ];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    for (n, dist) in planes {
+        let num = dist - (a[0] * n[0] + a[1] * n[1]);
+        let den = dx * n[0] + dy * n[1];
+        if den.abs() <= 1e-6 {
+            if num < 0.0 {
+                return None;
+            }
+        } else {
+            let t = num / den;
+            if den > 0.0 {
+                t1 = t1.min(t);
+            } else {
+                t0 = t0.max(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((
+        [a[0] + dx * t0, a[1] + dy * t0],
+        [a[0] + dx * t1, a[1] + dy * t1],
+    ))
+}
+
+fn active_chamfered_inner(
+    arena: &ArenaConfig,
+    prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
+) -> Option<([f32; 2], f32, f32, f32)> {
+    arena.nodes.iter().find_map(|node| {
+        if let PrefabKind::ChamferedSquare {
+            half_extent,
+            chamfer,
+            wall_thickness,
+        } = node.prefab
+        {
+            let (pos, rot) = prefab_poses
+                .get(node.id.as_str())
+                .copied()
+                .unwrap_or(([0.0, 0.0], 0.0));
+            let (ih, ic) = chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
+            Some((pos, rot, ih, ic))
+        } else {
+            None
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn draw_chamfered_square_floor(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    rot: f32,
+    half_extent: f32,
+    chamfer: f32,
+    wall_thickness: f32,
+) {
+    // 1. Offset outer drop shadow matching the 8-vertex chamfered silhouette.
+    let shadow_center = [
+        center[0] + DROP_SHADOW_OFFSET_M[0],
+        center[1] + DROP_SHADOW_OFFSET_M[1],
+    ];
+    let shadow_verts = chamfered_verts_at_inset(shadow_center, rot, half_extent, chamfer, -0.14);
+    mesh.push_world_convex_polygon(
+        cam,
+        shadow_center,
+        &shadow_verts,
+        with_alpha(PARCHMENT_SHADOW, 0.48),
+    );
+
+    // 2. Outer dark ink halo + sunlit warm sandstone floor fill.
+    let halo_verts = chamfered_verts_at_inset(center, rot, half_extent, chamfer, -0.18);
+    let outer_verts = chamfered_verts_at_inset(center, rot, half_extent, chamfer, 0.0);
+    mesh.push_world_convex_polygon(cam, center, &halo_verts, ARENA_INK_OUTLINE);
+    mesh.push_world_convex_polygon(cam, center, &outer_verts, ARENA_STONE_LIGHT);
+
+    let (inner_h, inner_c) = chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
+    let clip_h = (inner_h - 0.04).max(0.5);
+    let clip_c = (inner_c - 0.03).clamp(0.05, clip_h - 0.05);
+    let to_world = |local: [f32; 2]| -> [f32; 2] {
+        let r = rotate_2d_local(local, rot);
+        [center[0] + r[0], center[1] + r[1]]
+    };
+
+    // 3. Subtle square sandstone tile grid strictly clipped to the 8 inner half-planes.
+    let tile_step = 1.8_f32;
+    let grout_color = with_alpha(ARENA_STONE_SHADOW, 0.19);
+    for idx in -4_i8..=4_i8 {
+        let coord = f32::from(idx) * tile_step;
+        if coord.abs() >= clip_h {
+            continue;
+        }
+        if let Some((a, b)) =
+            clip_local_segment_to_chamfered([-clip_h, coord], [clip_h, coord], clip_h, clip_c)
+        {
+            mesh.push_world_segment(cam, to_world(a), to_world(b), 0.038, grout_color);
+        }
+        if let Some((a, b)) =
+            clip_local_segment_to_chamfered([coord, -clip_h], [coord, clip_h], clip_h, clip_c)
+        {
+            mesh.push_world_segment(cam, to_world(a), to_world(b), 0.038, grout_color);
+        }
+    }
+
+    // 4. Concentric inset chamfered-square architectural relief bands (clean open center, no cog artifact).
+    for (scale_in, scale_out, alpha) in [(0.68_f32, 0.72_f32, 0.52_f32), (0.34, 0.37, 0.44)] {
+        let band_in =
+            chamfered_square_world_vertices(center, rot, inner_h * scale_in, inner_c * scale_in);
+        let band_out =
+            chamfered_square_world_vertices(center, rot, inner_h * scale_out, inner_c * scale_out);
+        mesh.push_world_polygon_strip(
+            cam,
+            &band_in,
+            &band_out,
+            with_alpha(ARENA_STONE_BASE, alpha),
+        );
+    }
+
+    // 5. Radial grout lines radiating from the inner relief band toward the 8 chamfer corners.
+    let inner_ring = chamfered_square_world_vertices(center, rot, inner_h * 0.37, inner_c * 0.37);
+    let near_wall = chamfered_square_world_vertices(center, rot, inner_h * 0.96, inner_c * 0.96);
+    for (&a, &b) in inner_ring.iter().zip(near_wall.iter()) {
+        mesh.push_world_segment(cam, a, b, 0.042, with_alpha(ARENA_STONE_SHADOW, 0.25));
+    }
+
+    // 6. Lightweight deterministic weathering fracture lines clipped cleanly inside the floor.
+    let hairline = with_alpha(ARENA_STONE_SHADOW, 0.22);
+    let fractures: [([f32; 2], [f32; 2]); 6] = [
+        ([-3.2, 2.7], [-2.5, 2.2]),
+        ([-2.5, 2.2], [-2.1, 2.4]),
+        ([2.8, -2.6], [3.5, -2.1]),
+        ([2.8, -2.6], [2.4, -3.1]),
+        ([-1.9, -3.6], [-1.3, -3.2]),
+        ([1.6, 3.4], [2.3, 3.1]),
+    ];
+    for (fa, fb) in fractures {
+        if let Some((a, b)) = clip_local_segment_to_chamfered(fa, fb, clip_h, clip_c) {
+            mesh.push_world_segment(cam, to_world(a), to_world(b), 0.032, hairline);
+        }
+    }
+
+    // 7. Soft interior wall-cast shadow along upper/left edges (top-left light matching drop shadow).
+    let inner_verts = chamfered_square_world_vertices(center, rot, inner_h, inner_c);
+    let ao_verts =
+        chamfered_verts_at_inset(center, rot, half_extent, chamfer, wall_thickness + 0.26);
+    let ao_col = with_alpha(ARENA_STONE_SHADOW, 0.22);
+    let ao_clear = with_alpha(ARENA_STONE_SHADOW, 0.0);
+    for idx in 0..8 {
+        let a = inner_verts.get(idx).copied().unwrap_or([0.0, 0.0]);
+        let b = inner_verts
+            .get((idx + 1) % 8)
+            .copied()
+            .unwrap_or([0.0, 0.0]);
+        let ai = ao_verts.get(idx).copied().unwrap_or([0.0, 0.0]);
+        let bi = ao_verts.get((idx + 1) % 8).copied().unwrap_or([0.0, 0.0]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy).max(1e-5);
+        // Inward normal for CCW loop is `[-dy/len, dx/len]`; shadow falls along `[+0.7, -0.7]`.
+        let shadow_dot = (-dy / len) * FRAC_1_SQRT_2 + (dx / len) * (-FRAC_1_SQRT_2);
+        if shadow_dot > 0.25 {
+            mesh.push_world_quad_gradient(
+                cam,
+                [a, b, bi, ai],
+                [ao_col, ao_col, ao_clear, ao_clear],
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn draw_chamfered_square_walls(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    rot: f32,
+    half_extent: f32,
+    chamfer: f32,
+    wall_thickness: f32,
+) {
+    let t = wall_thickness.max(0.1);
+    let ink_in = chamfered_verts_at_inset(center, rot, half_extent, chamfer, t + 0.10);
+    let ink_out = chamfered_verts_at_inset(center, rot, half_extent, chamfer, -0.14);
+    let inner = chamfered_verts_at_inset(center, rot, half_extent, chamfer, t);
+    let outer = chamfered_verts_at_inset(center, rot, half_extent, chamfer, 0.0);
+    let bevel_in = chamfered_verts_at_inset(center, rot, half_extent, chamfer, t * 0.80);
+    let bevel_out = chamfered_verts_at_inset(center, rot, half_extent, chamfer, t * 0.18);
+    let mid = chamfered_verts_at_inset(center, rot, half_extent, chamfer, t * 0.5);
+
+    // 1. Thick dark ink outline, weathered stone wall body, and lit top stone bevel.
+    mesh.push_world_polygon_strip(cam, &ink_in, &ink_out, ARENA_INK_OUTLINE);
+    mesh.push_world_polygon_strip(cam, &inner, &outer, ARENA_STONE_SHADOW);
+    mesh.push_world_polygon_strip(cam, &bevel_in, &bevel_out, ARENA_STONE_BASE);
+
+    // 2. Directional inner bevel shading (sunlit lower/right faces vs shadowed upper/left faces)
+    //    plus carved sandstone masonry seam ticks across each wall segment.
+    let seam_col = with_alpha(SANDSTONE_MORTAR, 0.45);
+    for idx in 0..8 {
+        let a_in = inner.get(idx).copied().unwrap_or([0.0, 0.0]);
+        let b_in = inner.get((idx + 1) % 8).copied().unwrap_or([0.0, 0.0]);
+        let a_inner_bevel = bevel_in.get(idx).copied().unwrap_or([0.0, 0.0]);
+        let b_inner_bevel = bevel_in.get((idx + 1) % 8).copied().unwrap_or([0.0, 0.0]);
+        let a_outer_bevel = bevel_out.get(idx).copied().unwrap_or([0.0, 0.0]);
+        let b_outer_bevel = bevel_out.get((idx + 1) % 8).copied().unwrap_or([0.0, 0.0]);
+
+        let dx = b_in[0] - a_in[0];
+        let dy = b_in[1] - a_in[1];
+        let len = dx.hypot(dy).max(1e-5);
+        // Light originates from top-left `[-1, +1]`.
+        let light_dot = (-dy / len) * (-FRAC_1_SQRT_2) + (dx / len) * FRAC_1_SQRT_2;
+        let bevel_col = if light_dot >= 0.0 {
+            with_alpha(ARENA_STONE_LIGHT, 0.36 + light_dot * 0.20)
+        } else {
+            with_alpha(SANDSTONE_MORTAR, 0.34 + (-light_dot) * 0.18)
+        };
+        mesh.push_world_quad_gradient(
+            cam,
+            [a_in, b_in, b_inner_bevel, a_inner_bevel],
+            [bevel_col; 4],
+        );
+
+        let seams: u8 = if idx % 2 == 0 { 2 } else { 1 };
+        for s in 1..=seams {
+            let frac = f32::from(s) / f32::from(seams + 1);
+            let p0 = [
+                a_inner_bevel[0] + (b_inner_bevel[0] - a_inner_bevel[0]) * frac,
+                a_inner_bevel[1] + (b_inner_bevel[1] - a_inner_bevel[1]) * frac,
+            ];
+            let p1 = [
+                a_outer_bevel[0] + (b_outer_bevel[0] - a_outer_bevel[0]) * frac,
+                a_outer_bevel[1] + (b_outer_bevel[1] - a_outer_bevel[1]) * frac,
+            ];
+            mesh.push_world_segment(cam, p0, p1, 0.045, seam_col);
+        }
+    }
+
+    // 3. Carved sandstone & bronze pillar caps anchored on all 8 chamfer vertices.
+    let cap_half = t * 0.50;
+    for (&v_mid, (&v_in, &v_out)) in mid.iter().zip(inner.iter().zip(outer.iter())) {
+        let angle = (v_out[1] - v_in[1]).atan2(v_out[0] - v_in[0]);
+        mesh.push_world_oriented_rect(
+            cam,
+            v_mid,
+            cap_half + 0.08,
+            cap_half + 0.08,
+            angle,
+            ARENA_INK_OUTLINE,
+        );
+        mesh.push_world_oriented_rect(cam, v_mid, cap_half, cap_half, angle, ARENA_STONE_BASE);
+        mesh.push_world_oriented_rect(
+            cam,
+            v_mid,
+            cap_half * 0.72,
+            cap_half * 0.72,
+            angle,
+            BRONZE_BORDER,
+        );
+        mesh.push_world_oriented_rect(
+            cam,
+            v_mid,
+            cap_half * 0.44,
+            cap_half * 0.44,
+            angle,
+            ARENA_STONE_LIGHT,
+        );
+    }
+}
+
+fn draw_floor_cracks(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    arena: &ArenaConfig,
+    prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
+    fx: &FxState,
+) {
+    let chamfer_clip = active_chamfered_inner(arena, prefab_poses);
     for crack in &fx.cracks {
         let branches = 4_u8;
         for b in 0..branches {
@@ -1151,10 +1486,27 @@ fn draw_floor_cracks(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
                 crack.pos[0] + a.cos() * crack.scale,
                 crack.pos[1] + a.sin() * crack.scale,
             ];
+            let (seg_a, seg_b) = if let Some((center, rot, ih, ic)) = chamfer_clip {
+                let la =
+                    rotate_2d_local([crack.pos[0] - center[0], crack.pos[1] - center[1]], -rot);
+                let lb = rotate_2d_local([end[0] - center[0], end[1] - center[1]], -rot);
+                let Some((ca, cb)) = clip_local_segment_to_chamfered(la, lb, ih - 0.04, ic - 0.03)
+                else {
+                    continue;
+                };
+                let wa = rotate_2d_local(ca, rot);
+                let wb = rotate_2d_local(cb, rot);
+                (
+                    [center[0] + wa[0], center[1] + wa[1]],
+                    [center[0] + wb[0], center[1] + wb[1]],
+                )
+            } else {
+                (crack.pos, end)
+            };
             mesh.push_world_segment(
                 cam,
-                crack.pos,
-                end,
+                seg_a,
+                seg_b,
                 0.07,
                 with_alpha(ARENA_STONE_SHADOW, 0.72),
             );
@@ -1291,6 +1643,21 @@ fn draw_arena_walls_and_hazards(
                     segs,
                     start_angle,
                     ARENA_STONE_BASE,
+                );
+            }
+            PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                wall_thickness,
+            } => {
+                draw_chamfered_square_walls(
+                    mesh,
+                    cam,
+                    pos,
+                    rot,
+                    half_extent,
+                    chamfer,
+                    wall_thickness,
                 );
             }
             PrefabKind::RotatingIronCog { radius, teeth, .. } => {

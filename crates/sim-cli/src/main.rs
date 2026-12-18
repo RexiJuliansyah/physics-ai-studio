@@ -9,10 +9,10 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sim_core::{
-    DEFAULT_HUNT_MAX_DURATION_SECS, DEFAULT_HUNT_MIN_DURATION_SECS, FIXED_DT, HuntConfig,
-    HuntReport, MatchConfig, PhysicsProfile, WeaponArchetype, arena_config_schema,
-    build_duel_match, hunt_seeds, match_config_schema, starter_weapon_catalog,
-    validate_match_config, weapon_config_schema,
+    ArenaConfig, ArenaPreset, DEFAULT_HUNT_MAX_DURATION_SECS, DEFAULT_HUNT_MIN_DURATION_SECS,
+    FIXED_DT, HuntConfig, HuntReport, MatchConfig, PhysicsProfile, PrefabKind, WeaponArchetype,
+    arena_config_schema, arena_for_preset, build_duel_match_with_arena, hunt_seeds,
+    match_config_schema, starter_weapon_catalog, validate_match_config, weapon_config_schema,
 };
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
@@ -71,6 +71,24 @@ impl PhysicsArg {
     }
 }
 
+/// Arena geometry preset CLI value (`chamfered` or `decagon`; default `chamfered`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ArenaArg {
+    /// Open 8-vertex convex chamfered square with zero center obstacles (default).
+    Chamfered,
+    /// Legacy 10-sided decagon Colosseum ring (retains `RotatingIronCog` for melee-vs-melee).
+    Decagon,
+}
+
+impl ArenaArg {
+    const fn into_arena_preset(self) -> ArenaPreset {
+        match self {
+            Self::Chamfered => ArenaPreset::ChamferedSquare,
+            Self::Decagon => ArenaPreset::Decagon,
+        }
+    }
+}
+
 /// Rust 2D Physics AI Studio — Phase 1 CLI.
 #[derive(Debug, Parser)]
 #[command(
@@ -125,6 +143,9 @@ struct HuntCliArgs {
     /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
     #[arg(long = "physics", value_enum)]
     physics: Option<PhysicsArg>,
+    /// Arena geometry preset (`chamfered` or `decagon`; defaults to `chamfered`, or file arena with `--match`).
+    #[arg(long = "arena", value_enum)]
+    arena: Option<ArenaArg>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -201,6 +222,9 @@ enum Commands {
         /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
         #[arg(long = "physics", value_enum)]
         physics: Option<PhysicsArg>,
+        /// Arena geometry preset (`chamfered` or `decagon`; defaults to `chamfered`, or file arena with `--match`).
+        #[arg(long = "arena", value_enum)]
+        arena: Option<ArenaArg>,
         /// Visual presentation theme (`colosseum` or `dark`; defaults to `colosseum` for 9:16 and `dark` for 16:9).
         #[arg(long = "theme", value_enum)]
         theme: Option<ThemeArg>,
@@ -258,6 +282,9 @@ enum Commands {
         /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
         #[arg(long = "physics", value_enum)]
         physics: Option<PhysicsArg>,
+        /// Arena geometry preset (`chamfered` or `decagon`; defaults to config `chamfered`).
+        #[arg(long = "arena", value_enum)]
+        arena: Option<ArenaArg>,
         /// Optional fixed frame count override for non-match scenes (fast debug test harness).
         #[arg(long = "scene-frames", hide = true)]
         scene_frames: Option<u64>,
@@ -300,6 +327,7 @@ fn main() -> Result<()> {
             no_loudnorm,
             ultimates,
             physics,
+            arena,
             theme,
             pre_contact_lead,
             hook_callout,
@@ -323,6 +351,7 @@ fn main() -> Result<()> {
             loudnorm: !no_loudnorm,
             ultimates,
             physics,
+            arena,
             theme,
             pre_contact_lead,
             hook_callout,
@@ -341,6 +370,7 @@ fn main() -> Result<()> {
             resume,
             max_ticks,
             physics,
+            arena,
             scene_frames,
         } => tournament::run_tournament_cli(&tournament::TournamentCliArgs {
             config,
@@ -354,6 +384,7 @@ fn main() -> Result<()> {
             resume,
             max_ticks,
             physics: physics.map(PhysicsArg::into_physics_profile),
+            arena: arena.map(ArenaArg::into_arena_preset),
             scene_frames,
         }),
     }
@@ -417,15 +448,25 @@ fn resolve_match_config(
     left: Option<&str>,
     right: Option<&str>,
     seed: u64,
+    arena_override: Option<ArenaArg>,
 ) -> Result<(MatchConfig, String)> {
     match (match_path, left, right) {
         (None, Some(l), Some(r)) => {
-            let cfg = build_duel_match(seed, l, r)
+            let preset =
+                arena_override.map_or_else(ArenaPreset::default, ArenaArg::into_arena_preset);
+            let cfg = build_duel_match_with_arena(seed, l, r, preset)
                 .with_context(|| format!("failed to build duel `{l}` vs `{r}`"))?;
             Ok((cfg, format!("{l}_vs_{r}")))
         }
         (Some(path), None, None) => {
-            let cfg = load_match_config(path)?;
+            let mut cfg = load_match_config(path)?;
+            if let Some(arg) = arena_override {
+                let both_melee = cfg
+                    .contestants
+                    .iter()
+                    .all(|c| !c.weapon.archetype.is_ranged());
+                cfg.arena = arena_for_preset(arg.into_arena_preset(), both_melee);
+            }
             Ok((cfg, path.display().to_string()))
         }
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
@@ -438,6 +479,17 @@ fn resolve_match_config(
             bail!("specify either `--match <path>` or both `--left <id> --right <id>`")
         }
     }
+}
+
+fn arena_summary_label(arena: &ArenaConfig) -> &str {
+    for node in &arena.nodes {
+        match node.prefab {
+            PrefabKind::ChamferedSquare { .. } => return ArenaPreset::ChamferedSquare.as_str(),
+            PrefabKind::ColosseumRing { .. } => return ArenaPreset::Decagon.as_str(),
+            PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. } => {}
+        }
+    }
+    arena.id.as_str()
 }
 
 fn run_schema_export(out_dir: &Path) -> Result<()> {
@@ -502,6 +554,7 @@ fn run_hunt(args: &HuntCliArgs) -> Result<()> {
         args.left.as_deref(),
         args.right.as_deref(),
         args.start_seed.unwrap_or(48_209),
+        args.arena,
     )?;
     if let Some(toggle) = args.ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
@@ -530,8 +583,9 @@ fn run_hunt(args: &HuntCliArgs) -> Result<()> {
 
     let end_seed = resolved_start.saturating_add(u64::from(args.seed_count.saturating_sub(1)));
     println!(
-        "HUNT arena=`{}` seeds={} range={}..={} max_ticks={} target={:.1}..={:.1}s ultimates={} physics={} elapsed={:.2}s",
+        "HUNT arena=`{}` arena_preset={} seeds={} range={}..={} max_ticks={} target={:.1}..={:.1}s ultimates={} physics={} elapsed={:.2}s",
         report.arena_id,
+        arena_summary_label(&config.arena),
         report.seed_count,
         report.start_seed,
         end_seed,
@@ -630,6 +684,7 @@ struct RenderArgs {
     loudnorm: bool,
     ultimates: Option<ToggleArg>,
     physics: Option<PhysicsArg>,
+    arena: Option<ArenaArg>,
     theme: Option<ThemeArg>,
     pre_contact_lead: Option<f32>,
     hook_callout: Option<String>,
@@ -648,6 +703,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
         args.left.as_deref(),
         args.right.as_deref(),
         args.seed,
+        args.arena,
     )?;
     if let Some(toggle) = args.ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
@@ -683,7 +739,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
 
     let winner = summary.winner_id.as_deref().unwrap_or("-");
     println!(
-        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} start_tick={} duration={:.2}s winner={} audio={} ultimates={} physics={} hash={} elapsed={:.2}s",
+        "RENDERED out={} seed={} resolution={}x{}@60fps frames={} start_tick={} duration={:.2}s winner={} audio={} ultimates={} physics={} arena={} hash={} elapsed={:.2}s",
         summary.out_path.display(),
         summary.seed,
         summary.width,
@@ -699,6 +755,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
             "off"
         },
         config.physics,
+        arena_summary_label(&config.arena),
         summary.final_state_hash,
         elapsed.as_secs_f64()
     );

@@ -538,11 +538,22 @@ fn cli_physics_flag_defaults_to_bouncy_and_supports_classic() {
 
     let out_default = run_hunt(&[], &default_json);
     let out_bouncy = run_hunt(&["--physics", "bouncy"], &bouncy_json);
-    let out_classic = run_hunt(&["--physics", "classic"], &classic_json);
+    let out_classic = run_hunt(
+        &["--arena", "decagon", "--physics", "classic"],
+        &classic_json,
+    );
 
     assert!(out_default.contains("physics=bouncy"), "{out_default}");
+    assert!(
+        out_default.contains("arena_preset=chamfered"),
+        "{out_default}"
+    );
     assert!(out_bouncy.contains("physics=bouncy"), "{out_bouncy}");
     assert!(out_classic.contains("physics=classic"), "{out_classic}");
+    assert!(
+        out_classic.contains("arena_preset=decagon"),
+        "{out_classic}"
+    );
 
     let load_hash = |p: &std::path::Path| -> String {
         let raw = fs::read_to_string(p).expect("read hunt report");
@@ -593,6 +604,111 @@ fn cli_physics_flag_defaults_to_bouncy_and_supports_classic() {
         assert!(
             text.contains("--physics"),
             "`sim-cli {sub} --help` must advertise --physics:\n{text}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn cli_arena_flag_defaults_to_chamfered_and_supports_decagon() {
+    let work_dir = unique_temp_dir("arena_flag").expect("create temp dir");
+    let default_json = work_dir.join("default.json");
+    let chamfered_json = work_dir.join("chamfered.json");
+    let decagon_json = work_dir.join("decagon.json");
+
+    let run_hunt = |extra: &[&str], out: &std::path::Path| {
+        let mut args = vec![
+            "hunt",
+            "--left",
+            "demon_katana",
+            "--right",
+            "dragon_slayer",
+            "--start-seed",
+            "48351",
+            "--seeds",
+            "1",
+            "--ultimates",
+            "on",
+            "--max-ticks",
+            "300",
+            "--out",
+        ];
+        args.push(out.to_str().expect("utf-8 path"));
+        args.extend_from_slice(extra);
+        let output = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+            .args(args)
+            .output()
+            .expect("run sim-cli hunt");
+        assert!(
+            output.status.success(),
+            "sim-cli hunt ({extra:?}) failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let out_default = run_hunt(&[], &default_json);
+    let out_chamfered = run_hunt(&["--arena", "chamfered"], &chamfered_json);
+    let out_decagon = run_hunt(&["--arena", "decagon"], &decagon_json);
+
+    assert!(
+        out_default.contains("arena=`colosseum_chamfered`"),
+        "{out_default}"
+    );
+    assert!(
+        out_default.contains("arena_preset=chamfered"),
+        "{out_default}"
+    );
+    assert!(
+        out_chamfered.contains("arena_preset=chamfered"),
+        "{out_chamfered}"
+    );
+    assert!(
+        out_decagon.contains("arena=`colosseum_basic`"),
+        "{out_decagon}"
+    );
+    assert!(
+        out_decagon.contains("arena_preset=decagon"),
+        "{out_decagon}"
+    );
+
+    let load_hash = |p: &std::path::Path| -> String {
+        let raw = fs::read_to_string(p).expect("read hunt report");
+        let report: HuntReport = serde_json::from_str(&raw).expect("parse HuntReport");
+        report.reports[0].final_state_hash.clone()
+    };
+    assert_eq!(load_hash(&default_json), load_hash(&chamfered_json));
+    assert_ne!(load_hash(&chamfered_json), load_hash(&decagon_json));
+
+    // Invalid arena preset must exit non-zero cleanly.
+    let bad = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .args([
+            "hunt",
+            "--left",
+            "demon_katana",
+            "--right",
+            "dragon_slayer",
+            "--seeds",
+            "1",
+            "--arena",
+            "triangle",
+        ])
+        .output()
+        .expect("run invalid arena");
+    assert!(!bad.status.success(), "invalid --arena must fail");
+
+    // Verify `render` and `tournament` subcommands advertise `--arena`.
+    for sub in ["render", "tournament"] {
+        let help = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+            .args([sub, "--help"])
+            .output()
+            .expect("run help");
+        assert!(help.status.success());
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            text.contains("--arena"),
+            "`sim-cli {sub} --help` must advertise --arena:\n{text}"
         );
     }
 

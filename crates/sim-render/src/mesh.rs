@@ -978,6 +978,62 @@ impl MeshBuilder {
         }
     }
 
+    /// Draws a filled convex polygon in world meters (`+Y` up) as a triangle fan from `center_m`.
+    pub fn push_world_convex_polygon(
+        &mut self,
+        cam: Camera2D,
+        center_m: [f32; 2],
+        verts_m: &[[f32; 2]],
+        color: LinearColor,
+    ) {
+        if verts_m.len() < 3 {
+            return;
+        }
+        let Ok(count) = u32::try_from(verts_m.len()) else {
+            return;
+        };
+        let center = self.push_ndc_vertex(cam.world_to_ndc(center_m), color);
+        let first = self.vertex_count;
+        for &pt in verts_m {
+            self.push_ndc_vertex(cam.world_to_ndc(pt), color);
+        }
+        for i in 0..count {
+            let next = (i + 1) % count;
+            self.push_triangle(center, first + i, first + next);
+        }
+    }
+
+    /// Draws a closed world-space polygon ring/strip connecting matching `inner_m` and `outer_m` loops.
+    pub fn push_world_polygon_strip(
+        &mut self,
+        cam: Camera2D,
+        inner_m: &[[f32; 2]],
+        outer_m: &[[f32; 2]],
+        color: LinearColor,
+    ) {
+        let len = inner_m.len().min(outer_m.len());
+        if len < 3 {
+            return;
+        }
+        let Ok(count) = u32::try_from(len) else {
+            return;
+        };
+        let first = self.vertex_count;
+        for (&inner, &outer) in inner_m.iter().zip(outer_m.iter()).take(len) {
+            self.push_ndc_vertex(cam.world_to_ndc(inner), color);
+            self.push_ndc_vertex(cam.world_to_ndc(outer), color);
+        }
+        for i in 0..count {
+            let next = (i + 1) % count;
+            let i0 = first + i * 2;
+            let o0 = i0 + 1;
+            let i1 = first + next * 2;
+            let o1 = i1 + 1;
+            self.push_triangle(i0, o0, o1);
+            self.push_triangle(i0, o1, i1);
+        }
+    }
+
     /// Draws a thick regular N-gon ring/annulus in world meters with vertices starting at `start_angle_rad`.
     #[allow(clippy::too_many_arguments)]
     pub fn push_world_polygon_ring(

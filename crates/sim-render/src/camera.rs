@@ -3,7 +3,7 @@
 //! All Y-axis inversion (`+Y` up in Rapier2D meters -> `+Y` down in screen pixels) is isolated
 //! inside this module, keeping `sim-core` 100% pixel-agnostic.
 
-use sim_core::{ArenaConfig, PIXELS_PER_METER, PrefabKind};
+use sim_core::{ArenaConfig, PIXELS_PER_METER, PrefabKind, chamfered_square_world_vertices};
 
 use crate::{AspectRatio, RenderConfig};
 
@@ -65,24 +65,33 @@ impl Camera2D {
         let width_px = w as f32;
         let height_px = h as f32;
 
-        // Compute tight bounding span of the arena (preferring ColosseumRing outer diameter if present).
+        // Compute tight bounding span of the arena boundary prefab (or fallback rect).
         let (arena_width_m, arena_height_m) = arena_world_span_meters(arena);
+        let chamfered = has_chamfered_square(arena);
 
-        // Reserve clean top/bottom HUD margins so bars and banners never cover the colosseum ring.
-        // For 9:16 Shorts (`1080x1920`), center the circular arena at y=916 so it sits cleanly
-        // between the top HUD cards (`y<=436`) and the stats pill (`y=1404..1476`), preserving
-        // an unobstructed 22% bottom YouTube Shorts UI safe zone (`y>=1498`).
+        // Reserve clean top/bottom HUD margins so bars and banners never cover the arena boundary.
+        // For 9:16 Shorts (`1080x1920`):
+        // - Legacy circular/decagon rings stay centered at y=916.
+        // - ChamferedSquare (flat horizontal top/bottom edges) centers at y=958.0 (exact midpoint
+        //   between Ultimate banners `y<=512` and stats plaque `y>=1404`) with `viewport_h=832.0`,
+        //   yielding uniform 30 px top/bottom margins (clear even at max screen shake).
         let (viewport_width_px, viewport_height_px, screen_center_px) = match config.aspect {
             AspectRatio::Widescreen16x9 if has_top_banner => (
                 width_px * 0.86,
                 height_px * 0.72,
                 [width_px * 0.5, height_px * 0.525],
             ),
+            AspectRatio::Widescreen16x9 if chamfered => {
+                (width_px * 0.86, height_px * 0.76, [width_px * 0.5, 560.0])
+            }
             AspectRatio::Widescreen16x9 => (
                 width_px * 0.88,
                 height_px * 0.78,
                 [width_px * 0.5, height_px * 0.5],
             ),
+            AspectRatio::Vertical9x16 if chamfered => {
+                (width_px * 0.86, 832.0, [width_px * 0.5, 958.0])
+            }
             AspectRatio::Vertical9x16 => {
                 (width_px * 0.86, height_px * 0.46, [width_px * 0.5, 916.0])
             }
@@ -155,24 +164,59 @@ impl Camera2D {
     }
 }
 
+fn has_chamfered_square(arena: &ArenaConfig) -> bool {
+    arena
+        .nodes
+        .iter()
+        .any(|node| matches!(node.prefab, PrefabKind::ChamferedSquare { .. }))
+}
+
 fn arena_world_span_meters(arena: &ArenaConfig) -> (f32, f32) {
-    let mut max_ring_diameter = 0.0_f32;
+    let mut max_span_x = 0.0_f32;
+    let mut max_span_y = 0.0_f32;
     for node in &arena.nodes {
-        if let PrefabKind::ColosseumRing {
-            outer_radius,
-            wall_thickness,
-            segments,
-        } = node.prefab
-        {
-            let segs = f32::from(segments.max(8));
-            let corner_r = outer_radius / (std::f32::consts::PI / segs).cos();
-            let diameter = (corner_r + wall_thickness * 0.45) * 2.0;
-            max_ring_diameter = max_ring_diameter.max(diameter);
+        match node.prefab {
+            PrefabKind::ColosseumRing {
+                outer_radius,
+                wall_thickness,
+                segments,
+            } => {
+                let segs = f32::from(segments.max(8));
+                let corner_r = outer_radius / (std::f32::consts::PI / segs).cos();
+                let diameter = (corner_r + wall_thickness * 0.45) * 2.0;
+                max_span_x = max_span_x.max(diameter);
+                max_span_y = max_span_y.max(diameter);
+            }
+            PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                wall_thickness,
+            } => {
+                let center = node.anchor_position.unwrap_or([0.0, 0.0]);
+                let verts = chamfered_square_world_vertices(
+                    center,
+                    node.rotation_deg.to_radians(),
+                    half_extent,
+                    chamfer,
+                );
+                let pad = wall_thickness * 0.45 + 0.16;
+                let hx = verts
+                    .iter()
+                    .map(|v| (v[0] - center[0]).abs())
+                    .fold(0.0_f32, f32::max);
+                let hy = verts
+                    .iter()
+                    .map(|v| (v[1] - center[1]).abs())
+                    .fold(0.0_f32, f32::max);
+                max_span_x = max_span_x.max((hx + pad) * 2.0);
+                max_span_y = max_span_y.max((hy + pad) * 2.0);
+            }
+            PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. } => {}
         }
     }
 
-    if max_ring_diameter > 0.0 {
-        (max_ring_diameter, max_ring_diameter)
+    if max_span_x > 0.0 && max_span_y > 0.0 {
+        (max_span_x, max_span_y)
     } else {
         (arena.width_meters.max(4.0), arena.height_meters.max(4.0))
     }

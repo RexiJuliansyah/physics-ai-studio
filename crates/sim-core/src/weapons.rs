@@ -2,11 +2,10 @@
 
 use crate::error::SimError;
 use crate::schema::{
-    ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN, DEFAULT_GAUGE_PER_IMPACT,
+    ArenaPreset, ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN, DEFAULT_GAUGE_PER_IMPACT,
     DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS, DEMON_KATANA_SCRIPT,
     DRAGON_GREATSWORD_SCRIPT, MatchConfig, MatchRules, PassiveSkillSpec, PhysicsProfile,
-    SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, default_colosseum_arena_open,
-    default_colosseum_arena_with_cog,
+    SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_for_preset,
 };
 
 /// Starter Rhai script for the Colosseum Gladius (`ChargeParry` archetype).
@@ -476,6 +475,25 @@ pub fn build_duel_match(
     left_weapon_id: &str,
     right_weapon_id: &str,
 ) -> Result<MatchConfig, SimError> {
+    build_duel_match_with_arena(
+        seed,
+        left_weapon_id,
+        right_weapon_id,
+        ArenaPreset::default(),
+    )
+}
+
+/// Builds a 1v1 deterministic [`MatchConfig`] for two starter weapons on an explicit [`ArenaPreset`].
+///
+/// # Errors
+/// Returns [`SimError::UnknownWeaponId`] if either weapon ID is not present in
+/// [`starter_weapon_catalog`].
+pub fn build_duel_match_with_arena(
+    seed: u64,
+    left_weapon_id: &str,
+    right_weapon_id: &str,
+    arena_preset: ArenaPreset,
+) -> Result<MatchConfig, SimError> {
     let catalog = starter_weapon_catalog();
     let available = catalog
         .iter()
@@ -514,11 +532,8 @@ pub fn build_duel_match(
         (left_weapon.id.clone(), right_weapon.id.clone())
     };
 
-    let arena = if !left_weapon.archetype.is_ranged() && !right_weapon.archetype.is_ranged() {
-        default_colosseum_arena_with_cog()
-    } else {
-        default_colosseum_arena_open()
-    };
+    let both_melee = !left_weapon.archetype.is_ranged() && !right_weapon.archetype.is_ranged();
+    let arena = arena_for_preset(arena_preset, both_melee);
 
     Ok(MatchConfig {
         schema_version: SCHEMA_VERSION,

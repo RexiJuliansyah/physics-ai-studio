@@ -1,8 +1,8 @@
 //! Modular prefab port-snapping and overlap validation tests for `sim-core`.
 
 use sim_core::{
-    PortConnection, PrefabKind, PrefabNode, SimError, default_colosseum_match,
-    validate_and_compile_arena, validate_match_config,
+    ArenaPreset, PortConnection, PrefabKind, PrefabNode, SimError, default_colosseum_match,
+    default_colosseum_match_with_arena, validate_and_compile_arena, validate_match_config,
 };
 
 #[test]
@@ -11,21 +11,40 @@ fn prefab_port_snapping_resolves_deterministic_coordinates() {
     let compiled = validate_and_compile_arena(&config.arena).expect("default arena must be valid");
 
     let keys: Vec<&str> = compiled.prefabs.keys().map(String::as_str).collect();
-    assert_eq!(
-        keys,
-        vec!["center_cog", "ring_main", "spawn_east", "spawn_west"]
-    );
+    assert_eq!(keys, vec!["ring_main", "spawn_east", "spawn_west"]);
 
     let ring = compiled
         .prefabs
         .get("ring_main")
         .expect("ring_main resolved");
     assert!(
-        matches!(ring.prefab, PrefabKind::ColosseumRing { segments: 10, .. }),
-        "default colosseum must be a 10-sided decagon, got {:?}",
+        matches!(ring.prefab, PrefabKind::ChamferedSquare { .. }),
+        "default colosseum must be an open ChamferedSquare, got {:?}",
         ring.prefab
     );
-    let cog = compiled
+
+    // Legacy Decagon preset still snaps center_cog + 10-sided ring + spawns.
+    let legacy = default_colosseum_match_with_arena(48_209, ArenaPreset::Decagon);
+    let legacy_compiled =
+        validate_and_compile_arena(&legacy.arena).expect("decagon arena must be valid");
+    let legacy_keys: Vec<&str> = legacy_compiled.prefabs.keys().map(String::as_str).collect();
+    assert_eq!(
+        legacy_keys,
+        vec!["center_cog", "ring_main", "spawn_east", "spawn_west"]
+    );
+    let legacy_ring = legacy_compiled
+        .prefabs
+        .get("ring_main")
+        .expect("legacy ring_main");
+    assert!(
+        matches!(
+            legacy_ring.prefab,
+            PrefabKind::ColosseumRing { segments: 10, .. }
+        ),
+        "decagon preset must be a 10-sided decagon, got {:?}",
+        legacy_ring.prefab
+    );
+    let cog = legacy_compiled
         .prefabs
         .get("center_cog")
         .expect("center_cog resolved");

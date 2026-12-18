@@ -26,8 +26,9 @@ pub use hunter::{
     SeedReport, hunt_seeds, hunt_seeds_with_progress, score_and_classify,
 };
 pub use prefab::{
-    CompiledArena, PortSpec, ResolvedPrefab, prefab_ports, validate_and_compile_arena,
-    validate_match_config,
+    CompiledArena, PortSpec, ResolvedPrefab, boundary_inner_vertices, boundary_outer_vertices,
+    chamfered_square_inner_params, chamfered_square_vertices, chamfered_square_world_vertices,
+    prefab_ports, validate_and_compile_arena, validate_match_config,
 };
 pub use projectile::{
     MAX_ACTIVE_PROJECTILES, MAX_PROJECTILE_BOUNCES, MAX_PROJECTILE_DAMAGE, MAX_PROJECTILE_RADIUS,
@@ -36,12 +37,14 @@ pub use projectile::{
     ProjectileKind, ProjectileSpawnRequest, ProjectileState,
 };
 pub use schema::{
-    ArenaConfig, ArenaTheme, ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN,
-    DEFAULT_GAUGE_PER_IMPACT, DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS,
-    DEMON_KATANA_SCRIPT, DRAGON_GREATSWORD_SCRIPT, MAX_ULTIMATE_DURATION_TICKS, MatchConfig,
-    MatchRules, PassiveSkillSpec, PhysicsProfile, PortConnection, PortKind, PrefabKind, PrefabNode,
-    SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_config_schema,
-    default_colosseum_match, match_config_schema, weapon_config_schema,
+    ArenaConfig, ArenaPreset, ArenaTheme, ContestantConfig, DEFAULT_CHAMFERED_CHAMFER,
+    DEFAULT_CHAMFERED_HALF_EXTENT, DEFAULT_CHAMFERED_WALL_THICKNESS,
+    DEFAULT_GAUGE_PER_DAMAGE_TAKEN, DEFAULT_GAUGE_PER_IMPACT, DEFAULT_GAUGE_PER_PARRY,
+    DEFAULT_ULTIMATE_DURATION_TICKS, DEMON_KATANA_SCRIPT, DRAGON_GREATSWORD_SCRIPT,
+    MAX_ULTIMATE_DURATION_TICKS, MatchConfig, MatchRules, PassiveSkillSpec, PhysicsProfile,
+    PortConnection, PortKind, PrefabKind, PrefabNode, SCHEMA_VERSION, UltimateSkillSpec,
+    WeaponArchetype, WeaponConfig, arena_config_schema, arena_for_preset, default_colosseum_match,
+    default_colosseum_match_with_arena, match_config_schema, weapon_config_schema,
 };
 pub use script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_BONUS_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS,
@@ -67,7 +70,8 @@ pub use units::{
 };
 pub use weapons::{
     AEGIS_SHIELD_SCRIPT, ARCANE_WAND_SCRIPT, COLOSSEUM_GLADIUS_SCRIPT, EXECUTIONER_AXE_SCRIPT,
-    PRIMAL_SPEAR_SCRIPT, TITAN_BOW_SCRIPT, build_duel_match, starter_weapon_catalog,
+    PRIMAL_SPEAR_SCRIPT, TITAN_BOW_SCRIPT, build_duel_match, build_duel_match_with_arena,
+    starter_weapon_catalog,
 };
 pub use world::{
     GROUP_ARENA_HAZARD, GROUP_ARENA_WALL, GROUP_RUNNER_BODY, GROUP_WEAPON_BLADE, SimulationWorld,
