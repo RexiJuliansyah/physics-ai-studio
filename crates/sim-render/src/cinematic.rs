@@ -114,6 +114,7 @@ pub fn interpolate_snapshot(
             proj.y = lerp_f32(proj.y, target.y, t);
             proj.vx = lerp_f32(proj.vx, target.vx, t);
             proj.vy = lerp_f32(proj.vy, target.vy, t);
+            proj.radius = lerp_f32(proj.radius, target.radius, t);
         } else {
             let dx = sanitize_finite(proj.vx) * FIXED_DT * t;
             let dy = sanitize_finite(proj.vy) * FIXED_DT * t;

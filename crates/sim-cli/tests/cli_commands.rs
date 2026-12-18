@@ -573,7 +573,7 @@ fn cli_physics_flag_defaults_to_bouncy_and_supports_classic() {
     assert_ne!(h_bouncy, h_classic);
     assert_eq!(
         h_classic,
-        "1650a2ed0bb72664d48727563e92ff841990c36c7b9bd4864a0815ed3fd5b8ae"
+        "936d642cffd2682dc684dcba374dd677572dfe21da742330249846e1963c8ce6"
     );
 
     // Invalid physics value must exit non-zero cleanly.

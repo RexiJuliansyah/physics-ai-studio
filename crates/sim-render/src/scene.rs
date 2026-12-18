@@ -16,16 +16,16 @@ use crate::palette::{
     ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
     ARENA_IRON_HIGHLIGHT, ARENA_STONE_BASE, ARENA_STONE_LIGHT, ARENA_STONE_SHADOW, BADGE_ELIM_RED,
     BADGE_WIN_GREEN, BG_SANDSTONE_DARK, BG_SANDSTONE_LIGHT, BG_SANDSTONE_MED, BORDER_SUBTLE,
-    BRONZE_BORDER, ERROR, GOLD_ACCENT, HP_PILL_BG, HP_PILL_BORDER, HP_TEXT_HEALTHY, HP_TEXT_LOW,
-    HP_TEXT_MID, HUD_BRONZE_DARK, HUD_BRONZE_LIGHT, HUD_BRONZE_MID, HUD_DIVIDER,
-    HUD_HP_AMBER_HIGHLIGHT, HUD_HP_HIGHLIGHT, HUD_HP_RED_HIGHLIGHT, HUD_PARCHMENT_INNER_RULE,
-    HUD_PARCHMENT_LIGHT, HUD_PARCHMENT_SHADE, HUD_PASSIVE_BG, HUD_PASSIVE_BG_SHADE,
-    HUD_TEAM_LEFT_BLUE, HUD_TEAM_RIGHT_CRIMSON, HUD_TRACK_STONE, HUD_TRACK_STONE_SHADE,
-    HUD_ULT_FILL_BASE, HUD_ULT_HIGHLIGHT, HUD_ULT_TIP_GLOW, IMPACT_FLASH_IVORY, LinearColor,
-    NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, ORB_CORE_BLACK, OrbPalette, PARCHMENT_SHADOW, PRIMARY,
-    PRIMARY_HOVER, SAFE_ZONE_WARM_DARK, SANDSTONE_MORTAR, SANDSTONE_WARM_MID, SUCCESS,
-    SURFACE_ELEVATED, SURFACE_PANEL, TERTIARY, TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL,
-    orb_palette_for_weapon, resolve_contestant_orb_palettes, with_alpha,
+    BRONZE_BORDER, ERROR, GOLD_ACCENT, HEAL_POPUP_GREEN, HP_PILL_BG, HP_PILL_BORDER,
+    HP_TEXT_HEALTHY, HP_TEXT_LOW, HP_TEXT_MID, HUD_BRONZE_DARK, HUD_BRONZE_LIGHT, HUD_BRONZE_MID,
+    HUD_DIVIDER, HUD_HP_AMBER_HIGHLIGHT, HUD_HP_HIGHLIGHT, HUD_HP_RED_HIGHLIGHT,
+    HUD_PARCHMENT_INNER_RULE, HUD_PARCHMENT_LIGHT, HUD_PARCHMENT_SHADE, HUD_PASSIVE_BG,
+    HUD_PASSIVE_BG_SHADE, HUD_TEAM_LEFT_BLUE, HUD_TEAM_RIGHT_CRIMSON, HUD_TRACK_STONE,
+    HUD_TRACK_STONE_SHADE, HUD_ULT_FILL_BASE, HUD_ULT_HIGHLIGHT, HUD_ULT_TIP_GLOW,
+    IMPACT_FLASH_IVORY, LinearColor, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, ORB_CORE_BLACK,
+    OrbPalette, PARCHMENT_SHADOW, PRIMARY, PRIMARY_HOVER, SAFE_ZONE_WARM_DARK, SANDSTONE_MORTAR,
+    SANDSTONE_WARM_MID, SUCCESS, SURFACE_ELEVATED, SURFACE_PANEL, TERTIARY, TEXT_CREAM_LIGHT,
+    TEXT_DARK_CHARCOAL, orb_palette_for_weapon, resolve_contestant_orb_palettes, with_alpha,
 };
 
 const DROP_SHADOW_OFFSET_M: [f32; 2] = [0.22, -0.22];
@@ -46,6 +46,25 @@ pub fn weapon_visual_length(
         WeaponArchetype::RapidSlash => base * KATANA_VISUAL_LENGTH_SCALE,
         _ => base,
     }
+}
+
+/// Returns the rendered weapon half-thickness in world meters, scaling proportionally with
+/// `weapon_scale` for giant-scale archetypes (`HeavyCrush` & `Shield`) to match `sim-core`.
+#[must_use]
+pub fn weapon_visual_half_thickness(
+    archetype: WeaponArchetype,
+    weapon_thickness: f32,
+    weapon_scale: f32,
+) -> f32 {
+    let scale = if matches!(
+        archetype,
+        WeaponArchetype::HeavyCrush | WeaponArchetype::Shield
+    ) {
+        weapon_scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    };
+    weapon_thickness * 0.5 * scale
 }
 
 /// Two-line Ultimate banner `[width, height]` in the 9:16 Shorts layout.
@@ -1658,7 +1677,11 @@ fn draw_drop_shadows(
         let shadow_half_t = if cfg.weapon.archetype == WeaponArchetype::RapidSlash {
             cfg.weapon.weapon_thickness * 0.40
         } else {
-            cfg.weapon.weapon_thickness * 0.55
+            weapon_visual_half_thickness(
+                cfg.weapon.archetype,
+                cfg.weapon.weapon_thickness,
+                body.weapon_scale,
+            ) * 1.10
         };
         mesh.push_world_blade(
             cam,
@@ -1914,12 +1937,23 @@ fn draw_weapon_slash_trails(
         let accent = pal.ring;
         let rim_highlight = pal.highlight;
         let total_segs = (samples.len() - 1) as f32;
+        let is_giant_weapon = matches!(
+            cfg.weapon.archetype,
+            WeaponArchetype::HeavyCrush | WeaponArchetype::Shield
+        );
         let inner_r = cfg.weapon.body_radius
             + if cfg.weapon.archetype == WeaponArchetype::RapidSlash {
                 0.28
+            } else if is_giant_weapon && body.weapon_scale > 1.25 {
+                0.22
             } else {
                 0.34
             };
+        let trail_boost = if is_giant_weapon && body.weapon_scale > 1.25 {
+            1.18
+        } else {
+            1.0
+        };
 
         for seg_idx in 0..(samples.len() - 1) {
             let Some(s0) = samples.get(seg_idx) else {
@@ -1978,8 +2012,8 @@ fn draw_weapon_slash_trails(
                 let inner1 = [p1[0] + cos1 * inner_r, p1[1] + sin1 * inner_r];
 
                 // Quadratic fade along tail so leading edge behind blade reads crisp & vivid.
-                let alpha0 = (t0 * t0) * 0.36;
-                let alpha1 = (t1 * t1) * 0.44;
+                let alpha0 = ((t0 * t0) * 0.36 * trail_boost).min(0.60);
+                let alpha1 = ((t1 * t1) * 0.44 * trail_boost).min(0.68);
 
                 mesh.push_world_quad_gradient(
                     cam,
@@ -1993,8 +2027,13 @@ fn draw_weapon_slash_trails(
                 );
 
                 // Crisp fighter-tinted bright outer slash arc rim near the blade tip.
-                let rim_r0 = inner_r + (r0 - inner_r) * 0.78;
-                let rim_r1 = inner_r + (r1 - inner_r) * 0.78;
+                let rim_frac = if is_giant_weapon && body.weapon_scale > 1.25 {
+                    0.70
+                } else {
+                    0.78
+                };
+                let rim_r0 = inner_r + (r0 - inner_r) * rim_frac;
+                let rim_r1 = inner_r + (r1 - inner_r) * rim_frac;
                 let rim_in0 = [p0[0] + cos0 * rim_r0, p0[1] + sin0 * rim_r0];
                 let rim_in1 = [p1[0] + cos1 * rim_r1, p1[1] + sin1 * rim_r1];
                 mesh.push_world_quad_gradient(
@@ -2045,7 +2084,11 @@ fn draw_runner_and_weapon(
         cfg.weapon.weapon_length,
         body.weapon_scale,
     );
-    let blade_half_t = cfg.weapon.weapon_thickness * 0.5;
+    let blade_half_t = weapon_visual_half_thickness(
+        cfg.weapon.archetype,
+        cfg.weapon.weapon_thickness,
+        body.weapon_scale,
+    );
     let outline_m = 0.09;
 
     // 0. Flat 2D concentric aura when Ultimate Skill is active:
@@ -2098,6 +2141,7 @@ fn draw_runner_and_weapon(
                 body_r,
                 blade_len,
                 blade_half_t,
+                body.weapon_scale,
                 body.weapon_angle,
                 accent,
             );
@@ -2142,6 +2186,7 @@ fn draw_runner_and_weapon(
                 body_r,
                 blade_len,
                 blade_half_t,
+                body.weapon_scale,
                 body.weapon_angle,
                 accent,
             );
@@ -2391,15 +2436,16 @@ fn draw_projectiles(
     fx: &FxState,
 ) {
     for proj in &snapshot.projectiles {
-        let accent = orb_palettes
+        let (accent, highlight) = orb_palettes
             .get(proj.owner_id.as_str())
-            .map(|p| p.ring)
+            .map(|p| (p.ring, p.highlight))
             .or_else(|| {
-                contestant_map
-                    .get(proj.owner_id.as_str())
-                    .map(|cfg| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex).ring)
+                contestant_map.get(proj.owner_id.as_str()).map(|cfg| {
+                    let pal = orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex);
+                    (pal.ring, pal.highlight)
+                })
             })
-            .unwrap_or(PRIMARY);
+            .unwrap_or((PRIMARY, IMPACT_FLASH_IVORY));
         let pos = [proj.x, proj.y];
         match proj.kind {
             ProjectileKind::Arrow => {
@@ -2425,7 +2471,14 @@ fn draw_projectiles(
                         }
                     }
                 }
-                mesh.push_world_arcane_orb_projectile(cam, pos, proj.radius, accent);
+                mesh.push_world_arcane_orb_projectile(
+                    cam,
+                    pos,
+                    proj.radius,
+                    proj.bounce_count,
+                    accent,
+                    highlight,
+                );
             }
         }
     }
@@ -2550,6 +2603,10 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
             CalloutKind::Damage => (
                 (cam.width_px.min(cam.height_px) * 0.0048).clamp(3.8, 6.5),
                 ON_SURFACE,
+            ),
+            CalloutKind::Heal => (
+                (cam.width_px.min(cam.height_px) * 0.0048).clamp(3.8, 6.5),
+                HEAL_POPUP_GREEN,
             ),
             CalloutKind::Ko => (
                 (cam.width_px.min(cam.height_px) * 0.0070).clamp(5.5, 9.0),
@@ -5053,13 +5110,13 @@ pub fn format_passive_hud_readout(
             let bonus_dmg = (body.current_damage - initial_damage).max(0.0).round();
             format!("+{bonus_dmg:.0} DMG")
         }
-        WeaponArchetype::ChargeParry => format!("PARRY {}", body.parry_count),
+        WeaponArchetype::ChargeParry => format!("RIPOSTE {}", body.stacks),
         WeaponArchetype::BattleAxe => format!("EXEC {}", body.stacks),
         WeaponArchetype::Spear => {
             let scale_ratio = (body.weapon_scale / initial_scale).clamp(1.0, 9.9);
             format!("REACH {scale_ratio:.1}X")
         }
-        WeaponArchetype::Shield => format!("THORNS {}", body.stacks),
+        WeaponArchetype::Shield => format!("SLAM {}", body.stacks),
         WeaponArchetype::Bow => format!("ARROWS {}", body.stacks),
         WeaponArchetype::Wand => format!("ORBS {}", body.stacks),
     };

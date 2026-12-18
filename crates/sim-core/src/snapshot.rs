@@ -186,6 +186,30 @@ pub enum SimEvent {
         /// World contact position `[x, y]` in meters.
         position: [f32; 2],
     },
+    /// Contestant recovered HP from a passive or ultimate sustain effect.
+    Healed {
+        /// Tick index when the heal occurred.
+        tick: u64,
+        /// Contestant identifier that recovered HP.
+        runner_id: String,
+        /// Actual HP recovered (clamped to `max_hp`).
+        amount: f32,
+        /// World position `[x, y]` in meters of the healed fighter.
+        position: [f32; 2],
+    },
+    /// Slam-primed defender slammed into an arena wall (`Aegis Shield` Titan Bulwark).
+    WallSlam {
+        /// Tick index when the wall-slam occurred.
+        tick: u64,
+        /// Contestant identifier whose melee strike primed the wall-slam.
+        attacker_id: String,
+        /// Defending contestant identifier slammed into the arena wall.
+        defender_id: String,
+        /// Effective wall-slam damage dealt after damage reduction.
+        damage: f32,
+        /// World wall-contact position `[x, y]` in meters.
+        position: [f32; 2],
+    },
 }
 
 /// Structured non-fatal warning or runtime fault emitted by the sandboxed Rhai engine.
@@ -343,6 +367,7 @@ fn encode_projectiles(out: &mut Vec<u8>, projectiles: &[ProjectileState]) {
         push_f32(out, p.damage);
         out.extend_from_slice(&p.ttl_ticks.to_le_bytes());
         out.push(p.remaining_bounces);
+        out.push(p.bounce_count);
     }
 }
 
@@ -487,6 +512,34 @@ fn encode_events(out: &mut Vec<u8>, events: &[SimEvent]) {
                 push_str(out, owner_id);
                 push_str(out, target_id);
                 out.push(projectile_kind.canonical_tag());
+                push_f32(out, *damage);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
+            SimEvent::Healed {
+                tick,
+                runner_id,
+                amount,
+                position,
+            } => {
+                out.push(10);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, runner_id);
+                push_f32(out, *amount);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
+            SimEvent::WallSlam {
+                tick,
+                attacker_id,
+                defender_id,
+                damage,
+                position,
+            } => {
+                out.push(11);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, attacker_id);
+                push_str(out, defender_id);
                 push_f32(out, *damage);
                 push_f32(out, position[0]);
                 push_f32(out, position[1]);

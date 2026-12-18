@@ -70,6 +70,21 @@ pub const MAX_SCRIPT_BONUS_DAMAGE: f32 = 25.0;
 /// Maximum hit-stop ticks a script may request per hook.
 pub const MAX_SCRIPT_HITSTOP_TICKS: u32 = 10;
 
+/// Maximum self-heal HP a script may request per hook.
+pub const MAX_SCRIPT_HEAL: f32 = 50.0;
+
+/// Maximum fractional incoming damage reduction (`0.75` = 75% max DR) a script may set.
+pub const MAX_SCRIPT_DAMAGE_REDUCTION: f32 = 0.75;
+
+/// Maximum wall-slam priming window in fixed 60 Hz ticks (`2.0 s`).
+pub const MAX_WALL_SLAM_PRIME_TICKS: u32 = 120;
+
+/// Maximum body-thorns reflection damage a script may set.
+pub const MAX_SCRIPT_BODY_THORNS: f32 = 20.0;
+
+/// Maximum permanent projectile damage scaling bonus a script may accumulate.
+pub const MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS: f32 = 20.0;
+
 /// Maximum number of buffered mutations accepted from a single hook invocation.
 const MAX_BUFFERED_ACTIONS: usize = 64;
 
@@ -88,6 +103,8 @@ pub enum ScriptHook {
     OnUltimate,
     /// Called once when this runner's Ultimate Skill expires (or on elimination while active).
     OnUltimateEnd,
+    /// Called when a projectile owned by this runner strikes an opponent's body.
+    OnProjectileHit,
 }
 
 impl ScriptHook {
@@ -101,6 +118,7 @@ impl ScriptHook {
             Self::OnTick => "on_tick",
             Self::OnUltimate => "on_ultimate",
             Self::OnUltimateEnd => "on_ultimate_end",
+            Self::OnProjectileHit => "on_projectile_hit",
         }
     }
 }
@@ -132,6 +150,8 @@ pub struct ScriptStateSnapshot {
     pub hit_x: f32,
     /// World Y coordinate of the triggering contact (or runner position for `on_tick`).
     pub hit_y: f32,
+    /// Normalized contact position along the effective weapon blade (`0.0` = base, `1.0` = tip).
+    pub hit_blade_fraction: f32,
     /// Fixed timestep duration in seconds (`FIXED_DT`).
     pub dt: f32,
     /// Current simulation tick index.
@@ -141,11 +161,25 @@ pub struct ScriptStateSnapshot {
 #[derive(Debug, Clone)]
 enum BufferedAction {
     AddDamage(f64),
-    AddSpinSpeed(f64),
-    AddWeaponScale(f64),
+    AddSpinSpeed {
+        delta: f64,
+        cap: Option<f64>,
+    },
+    AddWeaponScale {
+        delta: f64,
+        cap: Option<f64>,
+    },
     SetWeaponScale(f64),
     AddStacks(i64),
     SelfDamage(f64),
+    Heal(f64),
+    SetDamageReduction(f64),
+    PrimeWallSlam(i64),
+    SetBodyThorns(f64),
+    AddProjectileDamage {
+        delta: f64,
+        cap: Option<f64>,
+    },
     DealBonusDamage(f64),
     ApplyKnockback(f64),
     AddMoveImpulse(f64),
@@ -183,19 +217,35 @@ pub struct SanitizedScriptActions {
     pub damage_delta: f32,
     /// Additive change to weapon spin speed (preserving sign direction if non-zero).
     pub spin_speed_delta: f32,
+    /// Optional upper cap on spin speed magnitude (`passive_spin_cap` or `total_spin_cap`).
+    pub spin_speed_cap: Option<f32>,
     /// Additive change to dynamic weapon scale.
     pub weapon_scale_delta: f32,
+    /// Optional upper cap on dynamic weapon scale (`passive_scale_cap` or `total_scale_cap`).
+    pub weapon_scale_cap: Option<f32>,
     /// Explicit override for dynamic weapon scale (if set).
     pub weapon_scale_override: Option<f32>,
     /// Additive change to stack counter.
     pub stacks_delta: i32,
-    /// Non-negative self-damage to apply to the script owner.
+    /// Non-negative self-damage to apply to the script owner (clamped to leave `>= 1.0` HP).
     pub self_damage: f32,
-    /// Non-negative bonus target damage (Execute / Thorns) clamped to `[0.0, MAX_SCRIPT_BONUS_DAMAGE]`.
+    /// Non-negative self-heal HP to apply to the script owner (clamped to `<= max_hp`).
+    pub heal_amount: f32,
+    /// Optional incoming damage reduction fraction (`0.0..=MAX_SCRIPT_DAMAGE_REDUCTION`).
+    pub damage_reduction_override: Option<f32>,
+    /// Optional Wall-Slam priming duration in 60 Hz ticks to apply to the struck defender.
+    pub wall_slam_prime_ticks: Option<u32>,
+    /// Optional Body Thorns reflection damage override (`0.0..=MAX_SCRIPT_BODY_THORNS`).
+    pub body_thorns_override: Option<f32>,
+    /// Additive permanent bonus damage for spawned projectiles.
+    pub projectile_damage_delta: f32,
+    /// Optional upper cap on permanent projectile damage bonus.
+    pub projectile_damage_cap: Option<f32>,
+    /// Non-negative bonus target damage (Execute / Thorns / Riposte / Tipper / Bloodlust).
     pub bonus_target_damage: f32,
     /// Non-negative bonus knockback impulse magnitude.
     pub bonus_knockback: f32,
-    /// Non-negative self-movement dash impulse magnitude directed toward nearest living opponent.
+    /// Signed self-movement impulse magnitude (`+` toward nearest opponent, `-` away / backstep).
     pub self_impulse: f32,
     /// Additional hit-stop ticks requested.
     pub hitstop_ticks: u32,
@@ -262,6 +312,7 @@ impl ScriptContext {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_buffered_action(out: &mut SanitizedScriptActions, action: BufferedAction) {
     match action {
         BufferedAction::AddDamage(val) => {
@@ -275,22 +326,41 @@ fn apply_buffered_action(out: &mut SanitizedScriptActions, action: BufferedActio
                     .push(format!("rejected non-finite add_damage({val})"));
             }
         }
-        BufferedAction::AddSpinSpeed(val) => {
-            if let Some(clean) = sanitize_f64_to_f32(val, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED) {
+        BufferedAction::AddSpinSpeed { delta, cap } => {
+            if let Some(clean) = sanitize_f64_to_f32(delta, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED) {
                 out.spin_speed_delta =
                     (out.spin_speed_delta + clean).clamp(-MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED);
             } else {
                 out.warnings
-                    .push(format!("rejected non-finite add_spin_speed({val})"));
+                    .push(format!("rejected non-finite add_spin_speed({delta})"));
+            }
+            if let Some(raw_cap) = cap {
+                if let Some(clean_cap) = sanitize_f64_to_f32(raw_cap, 1.0, MAX_ANGULAR_SPEED) {
+                    out.spin_speed_cap = Some(clean_cap);
+                } else {
+                    out.warnings
+                        .push(format!("rejected non-finite add_spin_speed cap({raw_cap})"));
+                }
             }
         }
-        BufferedAction::AddWeaponScale(val) => {
-            if let Some(clean) = sanitize_f64_to_f32(val, -MAX_WEAPON_SCALE, MAX_WEAPON_SCALE) {
+        BufferedAction::AddWeaponScale { delta, cap } => {
+            if let Some(clean) = sanitize_f64_to_f32(delta, -MAX_WEAPON_SCALE, MAX_WEAPON_SCALE) {
                 out.weapon_scale_delta =
                     (out.weapon_scale_delta + clean).clamp(-MAX_WEAPON_SCALE, MAX_WEAPON_SCALE);
             } else {
                 out.warnings
-                    .push(format!("rejected non-finite add_weapon_scale({val})"));
+                    .push(format!("rejected non-finite add_weapon_scale({delta})"));
+            }
+            if let Some(raw_cap) = cap {
+                if let Some(clean_cap) =
+                    sanitize_f64_to_f32(raw_cap, MIN_WEAPON_SCALE, MAX_WEAPON_SCALE)
+                {
+                    out.weapon_scale_cap = Some(clean_cap);
+                } else {
+                    out.warnings.push(format!(
+                        "rejected non-finite add_weapon_scale cap({raw_cap})"
+                    ));
+                }
             }
         }
         BufferedAction::SetWeaponScale(val) => {
@@ -311,6 +381,65 @@ fn apply_buffered_action(out: &mut SanitizedScriptActions, action: BufferedActio
             } else {
                 out.warnings
                     .push(format!("rejected non-finite self_damage({val})"));
+            }
+        }
+        BufferedAction::Heal(val) => {
+            if let Some(clean) = sanitize_f64_to_f32(val, 0.0, MAX_SCRIPT_HEAL) {
+                out.heal_amount = (out.heal_amount + clean).clamp(0.0, MAX_SCRIPT_HEAL);
+            } else {
+                out.warnings
+                    .push(format!("rejected non-finite heal({val})"));
+            }
+        }
+        BufferedAction::SetDamageReduction(val) => {
+            if let Some(clean) = sanitize_f64_to_f32(val, 0.0, MAX_SCRIPT_DAMAGE_REDUCTION) {
+                out.damage_reduction_override = Some(clean);
+            } else {
+                out.warnings
+                    .push(format!("rejected non-finite set_damage_reduction({val})"));
+            }
+        }
+        BufferedAction::PrimeWallSlam(ticks) => {
+            let clamped =
+                u32::try_from(ticks.clamp(1, i64::from(MAX_WALL_SLAM_PRIME_TICKS))).unwrap_or(1);
+            out.wall_slam_prime_ticks = Some(
+                out.wall_slam_prime_ticks
+                    .map_or(clamped, |prev| prev.max(clamped)),
+            );
+        }
+        BufferedAction::SetBodyThorns(val) => {
+            if let Some(clean) = sanitize_f64_to_f32(val, 0.0, MAX_SCRIPT_BODY_THORNS) {
+                out.body_thorns_override = Some(clean);
+            } else {
+                out.warnings
+                    .push(format!("rejected non-finite set_body_thorns({val})"));
+            }
+        }
+        BufferedAction::AddProjectileDamage { delta, cap } => {
+            if let Some(clean) = sanitize_f64_to_f32(
+                delta,
+                -MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS,
+                MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS,
+            ) {
+                out.projectile_damage_delta = (out.projectile_damage_delta + clean).clamp(
+                    -MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS,
+                    MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS,
+                );
+            } else {
+                out.warnings.push(format!(
+                    "rejected non-finite add_projectile_damage({delta})"
+                ));
+            }
+            if let Some(raw_cap) = cap {
+                if let Some(clean_cap) =
+                    sanitize_f64_to_f32(raw_cap, 0.0, MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS)
+                {
+                    out.projectile_damage_cap = Some(clean_cap);
+                } else {
+                    out.warnings.push(format!(
+                        "rejected non-finite add_projectile_damage cap({raw_cap})"
+                    ));
+                }
             }
         }
         BufferedAction::DealBonusDamage(val) => {
@@ -335,8 +464,11 @@ fn apply_buffered_action(out: &mut SanitizedScriptActions, action: BufferedActio
             }
         }
         BufferedAction::AddMoveImpulse(val) => {
-            if let Some(clean) = sanitize_f64_to_f32(val, 0.0, MAX_SCRIPT_SELF_IMPULSE) {
-                out.self_impulse = (out.self_impulse + clean).clamp(0.0, MAX_SCRIPT_SELF_IMPULSE);
+            if let Some(clean) =
+                sanitize_f64_to_f32(val, -MAX_SCRIPT_SELF_IMPULSE, MAX_SCRIPT_SELF_IMPULSE)
+            {
+                out.self_impulse = (out.self_impulse + clean)
+                    .clamp(-MAX_SCRIPT_SELF_IMPULSE, MAX_SCRIPT_SELF_IMPULSE);
             } else {
                 out.warnings
                     .push(format!("rejected non-finite add_move_impulse({val})"));
@@ -447,6 +579,7 @@ const HOOK_BIT_WALL: u8 = 0b0000_0100;
 const HOOK_BIT_TICK: u8 = 0b0000_1000;
 const HOOK_BIT_ULTIMATE: u8 = 0b0001_0000;
 const HOOK_BIT_ULTIMATE_END: u8 = 0b0010_0000;
+const HOOK_BIT_PROJECTILE_HIT: u8 = 0b0100_0000;
 
 /// Precompiled Rhai weapon script `AST` with fast hook presence flags.
 #[derive(Debug, Clone)]
@@ -466,6 +599,7 @@ impl CompiledWeaponScript {
             ScriptHook::OnTick => HOOK_BIT_TICK,
             ScriptHook::OnUltimate => HOOK_BIT_ULTIMATE,
             ScriptHook::OnUltimateEnd => HOOK_BIT_ULTIMATE_END,
+            ScriptHook::OnProjectileHit => HOOK_BIT_PROJECTILE_HIT,
         };
         (self.hook_mask & bit) != 0
     }
@@ -534,6 +668,7 @@ impl WeaponScriptEngine {
                 ("on_tick", 1) => hook_mask |= HOOK_BIT_TICK,
                 ("on_ultimate", 1) => hook_mask |= HOOK_BIT_ULTIMATE,
                 ("on_ultimate_end", 1) => hook_mask |= HOOK_BIT_ULTIMATE_END,
+                ("on_projectile_hit", 1) => hook_mask |= HOOK_BIT_PROJECTILE_HIT,
                 _ => {}
             }
         }
@@ -592,6 +727,12 @@ fn register_script_context(engine: &mut Engine) {
     engine.register_fn("stacks", |ctx: &mut ScriptContext| {
         i64::from(ctx.state.stacks)
     });
+    engine.register_fn("stacks_f", |ctx: &mut ScriptContext| {
+        f64::from(ctx.state.stacks)
+    });
+    engine.register_fn("hit_blade_fraction", |ctx: &mut ScriptContext| {
+        f64::from(ctx.state.hit_blade_fraction)
+    });
     engine.register_fn("ultimate_gauge", |ctx: &mut ScriptContext| {
         f64::from(ctx.state.ultimate_gauge)
     });
@@ -618,6 +759,7 @@ fn register_script_context(engine: &mut Engine) {
     register_script_mutators(engine);
 }
 
+#[allow(clippy::too_many_lines)]
 fn register_script_mutators(engine: &mut Engine) {
     // Bounded mutation recorders (float + integer overloads for ergonomic scripting).
     engine.register_fn("add_damage", |ctx: &mut ScriptContext, delta: f64| {
@@ -629,16 +771,37 @@ fn register_script_mutators(engine: &mut Engine) {
     });
 
     engine.register_fn("add_spin_speed", |ctx: &mut ScriptContext, delta: f64| {
-        ctx.record(BufferedAction::AddSpinSpeed(delta));
+        ctx.record(BufferedAction::AddSpinSpeed { delta, cap: None });
     });
     engine.register_fn("add_spin_speed", |ctx: &mut ScriptContext, delta: i64| {
         #[allow(clippy::cast_precision_loss)]
-        ctx.record(BufferedAction::AddSpinSpeed(delta as f64));
+        ctx.record(BufferedAction::AddSpinSpeed {
+            delta: delta as f64,
+            cap: None,
+        });
     });
+    engine.register_fn(
+        "add_spin_speed",
+        |ctx: &mut ScriptContext, delta: f64, cap: f64| {
+            ctx.record(BufferedAction::AddSpinSpeed {
+                delta,
+                cap: Some(cap),
+            });
+        },
+    );
 
     engine.register_fn("add_weapon_scale", |ctx: &mut ScriptContext, delta: f64| {
-        ctx.record(BufferedAction::AddWeaponScale(delta));
+        ctx.record(BufferedAction::AddWeaponScale { delta, cap: None });
     });
+    engine.register_fn(
+        "add_weapon_scale",
+        |ctx: &mut ScriptContext, delta: f64, cap: f64| {
+            ctx.record(BufferedAction::AddWeaponScale {
+                delta,
+                cap: Some(cap),
+            });
+        },
+    );
     engine.register_fn("set_weapon_scale", |ctx: &mut ScriptContext, scale: f64| {
         ctx.record(BufferedAction::SetWeaponScale(scale));
     });
@@ -654,6 +817,39 @@ fn register_script_mutators(engine: &mut Engine) {
         #[allow(clippy::cast_precision_loss)]
         ctx.record(BufferedAction::SelfDamage(amount as f64));
     });
+
+    engine.register_fn("heal", |ctx: &mut ScriptContext, amount: f64| {
+        ctx.record(BufferedAction::Heal(amount));
+    });
+    engine.register_fn("heal", |ctx: &mut ScriptContext, amount: i64| {
+        #[allow(clippy::cast_precision_loss)]
+        ctx.record(BufferedAction::Heal(amount as f64));
+    });
+
+    engine.register_fn(
+        "set_damage_reduction",
+        |ctx: &mut ScriptContext, frac: f64| {
+            ctx.record(BufferedAction::SetDamageReduction(frac));
+        },
+    );
+
+    engine.register_fn("prime_wall_slam", |ctx: &mut ScriptContext, ticks: i64| {
+        ctx.record(BufferedAction::PrimeWallSlam(ticks));
+    });
+
+    engine.register_fn("set_body_thorns", |ctx: &mut ScriptContext, amount: f64| {
+        ctx.record(BufferedAction::SetBodyThorns(amount));
+    });
+
+    engine.register_fn(
+        "add_projectile_damage",
+        |ctx: &mut ScriptContext, delta: f64, cap: f64| {
+            ctx.record(BufferedAction::AddProjectileDamage {
+                delta,
+                cap: Some(cap),
+            });
+        },
+    );
 
     engine.register_fn("apply_knockback", |ctx: &mut ScriptContext, force: f64| {
         ctx.record(BufferedAction::ApplyKnockback(force));

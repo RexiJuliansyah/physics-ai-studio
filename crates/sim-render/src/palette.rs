@@ -155,6 +155,8 @@ pub const HP_PILL_BORDER: LinearColor = srgb_hex(0x1B, 0x19, 0x17, 0.78);
 pub const ORB_CORE_BLACK: LinearColor = srgb_hex(0x12, 0x11, 0x10, 1.0);
 /// Crisp bright ivory solid impact flash fill (2–3 frames on hit, `#FFFBF0`).
 pub const IMPACT_FLASH_IVORY: LinearColor = srgb_hex(0xFF, 0xFB, 0xF0, 1.0);
+/// Bright vibrant green fill for floating HP recovery popups (`+3`, `+12`, `#66E06E`, framed with `ARENA_INK_OUTLINE`).
+pub const HEAL_POPUP_GREEN: LinearColor = srgb_hex(0x66, 0xE0, 0x6E, 1.0);
 
 /// Coordinated cel-shaded enamel color triplet for one fighter orb, its trail, and HUD/banner trim.
 #[derive(Debug, Clone, Copy, PartialEq)]

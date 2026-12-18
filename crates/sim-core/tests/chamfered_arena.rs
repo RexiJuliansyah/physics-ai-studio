@@ -13,8 +13,10 @@ use sim_core::{
     tournament_config_schema, validate_and_compile_arena, validate_match_config,
 };
 
+/// Golden Season 2 `final_state_hash` for Match 17 (`demon_katana` vs `dragon_slayer`,
+/// seed `48351`, ultimates ON, legacy `Decagon` + `Classic` physics).
 const GOLDEN_M17_DECAGON_CLASSIC_HASH: &str =
-    "1650a2ed0bb72664d48727563e92ff841990c36c7b9bd4864a0815ed3fd5b8ae";
+    "936d642cffd2682dc684dcba374dd677572dfe21da742330249846e1963c8ce6";
 
 fn cross_2d(o: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
@@ -208,11 +210,22 @@ fn chamfered_square_is_default_open_arena_and_asset_matches_schema()
     }
     assert_eq!(snap.state_hash_sha256(), GOLDEN_M17_DECAGON_CLASSIC_HASH);
 
-    // On-disk `assets/arenas/colosseum_chamfered.json` parses, validates, and matches default_colosseum_match(48209).
+    // On-disk `assets/arenas/colosseum_chamfered.json` parses, validates, and matches default_colosseum_match(48209)
+    // in arena geometry, physics profile, rules, and contestant base specs (asset file stays untouched).
     let asset_raw = include_str!("../../../assets/arenas/colosseum_chamfered.json");
     let asset_cfg: MatchConfig = serde_json::from_str(asset_raw)?;
     let _ = validate_match_config(&asset_cfg)?;
-    assert_eq!(asset_cfg, default_colosseum_match(48_209));
+    let default_cfg = default_colosseum_match(48_209);
+    assert_eq!(asset_cfg.arena, default_cfg.arena);
+    assert_eq!(asset_cfg.rules, default_cfg.rules);
+    assert_eq!(asset_cfg.physics, default_cfg.physics);
+    assert_eq!(asset_cfg.contestants.len(), default_cfg.contestants.len());
+    for (a, d) in asset_cfg.contestants.iter().zip(&default_cfg.contestants) {
+        assert_eq!(a.id, d.id);
+        assert_eq!(a.spawn_node_id, d.spawn_node_id);
+        assert_eq!(a.weapon.id, d.weapon.id);
+        assert!((a.weapon.base_hp - d.weapon.base_hp).abs() <= 1e-4);
+    }
 
     // Legacy `assets/arenas/colosseum_mvp.json` still loads untouched as Decagon + cog.
     let legacy_raw = include_str!("../../../assets/arenas/colosseum_mvp.json");

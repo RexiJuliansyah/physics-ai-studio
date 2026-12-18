@@ -1113,6 +1113,7 @@ fn prepare_timeline_and_audio(
                     SimEvent::Parry { .. }
                         | SimEvent::Impact { .. }
                         | SimEvent::ProjectileHit { .. }
+                        | SimEvent::WallSlam { .. }
                 )
             })
         {

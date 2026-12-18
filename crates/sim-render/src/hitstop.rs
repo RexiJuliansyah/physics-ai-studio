@@ -247,9 +247,14 @@ pub fn classify_tick_hitstop(
         return best;
     }
 
-    // Track the strongest same-tick Impact attacker & damage in case `Eliminated` also fires.
+    // Track the strongest same-tick Impact or WallSlam attacker & damage in case `Eliminated` also fires.
     let same_tick_impact = snap.events.iter().find_map(|ev| match ev {
         SimEvent::Impact {
+            attacker_id,
+            damage,
+            ..
+        }
+        | SimEvent::WallSlam {
             attacker_id,
             damage,
             ..
@@ -363,10 +368,34 @@ pub fn classify_tick_hitstop(
                 contact_pos: *position,
                 damage: 0.0,
             },
+            SimEvent::WallSlam {
+                attacker_id,
+                defender_id,
+                damage,
+                position,
+                ..
+            } => {
+                let dmg = sanitize_nonneg(*damage);
+                let att_ult = is_ultimate_active(prev, snap, attacker_id);
+                let tier = if dmg >= 12.0 || att_ult {
+                    HitstopTier::Heavy
+                } else {
+                    HitstopTier::Normal
+                };
+                HitstopTrigger {
+                    tier,
+                    victim_id: Some(defender_id.clone()),
+                    attacker_id: Some(attacker_id.clone()),
+                    impact_dir: direction_between(prev, snap, attacker_id, defender_id),
+                    contact_pos: *position,
+                    damage: dmg,
+                }
+            }
             SimEvent::WallBounce { .. }
             | SimEvent::UltimateActivated { .. }
             | SimEvent::UltimateEnded { .. }
-            | SimEvent::ProjectileSpawned { .. } => continue,
+            | SimEvent::ProjectileSpawned { .. }
+            | SimEvent::Healed { .. } => continue,
         };
 
         if candidate.tier > best.tier
@@ -565,6 +594,7 @@ pub fn plan_match_hitstop(
                     SimEvent::Parry { .. }
                         | SimEvent::Impact { .. }
                         | SimEvent::ProjectileHit { .. }
+                        | SimEvent::WallSlam { .. }
                 )
             })
         {

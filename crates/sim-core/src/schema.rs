@@ -670,7 +670,7 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
 pub const DRAGON_GREATSWORD_SCRIPT: &str = "\
 fn on_weapon_impact(ctx) {
     ctx.add_damage(2.5);
-    ctx.add_weapon_scale(0.04);
+    ctx.add_weapon_scale(0.04, 2.25);
     ctx.add_stacks(1);
     ctx.add_hitstop(2);
 }
@@ -680,13 +680,13 @@ fn on_parry(ctx) {
 }
 
 fn on_ultimate(ctx) {
-    ctx.add_weapon_scale(0.35);
+    ctx.add_weapon_scale(0.70, 2.25);
     ctx.add_damage(8.0);
     ctx.add_hitstop(3);
 }
 
 fn on_ultimate_end(ctx) {
-    ctx.add_weapon_scale(-0.35);
+    ctx.add_weapon_scale(-0.70);
     ctx.add_damage(-8.0);
 }
 ";
@@ -695,17 +695,29 @@ fn on_ultimate_end(ctx) {
 pub const DEMON_KATANA_SCRIPT: &str = "\
 fn on_weapon_impact(ctx) {
     ctx.add_damage(1.0);
-    ctx.add_spin_speed(1.2);
-    ctx.self_damage(1.5);
+    ctx.add_spin_speed(1.2, 24.0);
+    let ult = ctx.is_ultimate_active();
+    let sd = 2.5;
+    if ult {
+        sd = 0.0;
+    }
+    ctx.self_damage(sd);
     ctx.add_stacks(1);
+    let hp = ctx.hp();
+    let max_hp = ctx.max_hp();
+    let threshold = max_hp * 0.40;
+    if hp > threshold {
+        return;
+    }
+    ctx.deal_bonus_damage(3.0);
 }
 
 fn on_parry(ctx) {
-    ctx.add_spin_speed(0.5);
+    ctx.add_spin_speed(0.5, 24.0);
 }
 
 fn on_ultimate(ctx) {
-    ctx.add_spin_speed(7.5);
+    ctx.add_spin_speed(7.5, 31.5);
     ctx.add_move_impulse(16.0);
     ctx.add_hitstop(2);
 }

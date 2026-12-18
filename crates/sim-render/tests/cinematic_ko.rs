@@ -248,6 +248,7 @@ fn snapshot_interpolation_moves_monotonically_across_pi_wrap_and_never_duplicate
         damage: 12.0,
         ttl_ticks: 30,
         remaining_bounces: 0,
+        bounce_count: 0,
     });
 
     let mut next = prev.clone();
@@ -447,6 +448,7 @@ fn winner_follow_through_completes_weapon_arc_eases_to_stop_and_clamps_inside_ar
             damage: 10.0,
             ttl_ticks: 20,
             remaining_bounces: 2,
+            bounce_count: 1,
         });
 
         let omega = sign * 11.5_f32;
@@ -647,13 +649,13 @@ fn slowmo_peak_zoom_and_ko_respect_9x16_and_16x9_hud_clearance()
 #[test]
 fn match17_cinematic_ko_preserves_golden_hash_exact_audio_samples_and_export_summary()
 -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Match 17 Chamfered + Bouncy golden hash must remain 100% bit-identical.
+    // 1. Match 17 Chamfered + Bouncy Season 2 golden hash must remain 100% bit-identical.
     let mut cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
     cfg.rules.ultimates_enabled = true;
     let (hash, timeline) = plan_match_hitstop(&cfg, 48_351, None, Some(0.25), Some(1.4))?;
     assert_eq!(
         hash,
-        "fc56f3add24b77bec65f4ad66ae8621ebc5a8d24a2e0814fac88bae8a6dbdda3"
+        "b26bc776d56f81c75a66af751439cf7043b0ab6464a1f726e82137f930904fa0"
     );
     assert_eq!(timeline.stats.ko_events, 1);
     assert!(
@@ -773,6 +775,166 @@ fn match17_cinematic_ko_preserves_golden_hash_exact_audio_samples_and_export_sum
 
     // Verify shortest_arc_delta wraps symmetrically over full TAU multiples.
     assert!((shortest_arc_delta(0.0, TAU) - 0.0).abs() < 1e-5);
+
+    Ok(())
+}
+
+#[test]
+fn season2_heal_popup_wall_slam_ko_arcane_radius_interp_and_giant_weapon_scaling()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::WeaponArchetype;
+    use sim_render::fx::CalloutKind;
+    use sim_render::scene::weapon_visual_half_thickness;
+
+    // 1. Giant weapon visual half-thickness scales proportionally for HeavyCrush & Shield only.
+    assert!(
+        weapon_visual_half_thickness(WeaponArchetype::HeavyCrush, 0.28, 2.25)
+            > weapon_visual_half_thickness(WeaponArchetype::HeavyCrush, 0.28, 1.0) * 2.2
+    );
+    assert!(
+        weapon_visual_half_thickness(WeaponArchetype::Shield, 0.42, 2.10)
+            > weapon_visual_half_thickness(WeaponArchetype::Shield, 0.42, 1.0) * 2.0
+    );
+    assert!(
+        (weapon_visual_half_thickness(WeaponArchetype::Spear, 0.15, 2.15)
+            - weapon_visual_half_thickness(WeaponArchetype::Spear, 0.15, 1.0))
+        .abs()
+            <= 1e-5
+    );
+
+    // 2. SimEvent::Healed spawns exactly one CalloutKind::Heal (+12) and never duplicates during slow-mo.
+    let cfg_g = build_duel_match(48_243, "colosseum_gladius", "dragon_slayer")?;
+    let mut prev = SimulationWorld::try_new(&cfg_g)?.snapshot();
+    prev.tick = 100;
+    prev.events.push(SimEvent::Healed {
+        tick: 100,
+        runner_id: String::from("colosseum_gladius"),
+        amount: 12.0,
+        position: [-1.0, 0.0],
+    });
+    prev.projectiles.push(ProjectileState {
+        id: 1,
+        owner_id: String::from("arcane_wand"),
+        kind: ProjectileKind::ArcaneOrb,
+        x: 0.0,
+        y: 0.0,
+        vx: 10.0,
+        vy: 0.0,
+        radius: 0.28,
+        damage: 4.2,
+        ttl_ticks: 100,
+        remaining_bounces: 3,
+        bounce_count: 0,
+    });
+    let mut next = prev.clone();
+    next.tick = 101;
+    next.events.clear();
+    next.projectiles[0].x = 0.2;
+    next.projectiles[0].radius = 0.28 * 1.08;
+    next.projectiles[0].bounce_count = 1;
+
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&prev, &cfg_g.contestants);
+    assert_eq!(
+        fx.callouts
+            .iter()
+            .filter(|c| c.kind == CalloutKind::Heal && c.text == "+12")
+            .count(),
+        1,
+        "Healed event must spawn exactly one green +12 heal callout"
+    );
+
+    // Interpolated slow-mo subframes must interpolate ArcaneOrb radius smoothly and emit ZERO extra heal popups.
+    let sub1 = interpolate_snapshot(&prev, &next, 1.0 / 3.0);
+    let sub2 = interpolate_snapshot(&prev, &next, 2.0 / 3.0);
+    assert!(sub1.events.is_empty() && sub2.events.is_empty());
+    assert!(
+        sub1.projectiles[0].radius > prev.projectiles[0].radius
+            && sub2.projectiles[0].radius > sub1.projectiles[0].radius
+            && sub2.projectiles[0].radius < next.projectiles[0].radius,
+        "ArcaneOrb radius must interpolate smoothly across slow-mo subframes"
+    );
+    fx.step_slowmo_subframe(&sub1, 3, 1.01);
+    fx.step_slowmo_subframe(&sub2, 3, 1.02);
+    assert_eq!(
+        fx.callouts
+            .iter()
+            .filter(|c| c.kind == CalloutKind::Heal)
+            .count(),
+        1,
+        "slow-mo subframes must never duplicate floating heal popups"
+    );
+
+    // 3. Wall-Slam KO triggers HitstopTier::Ko + WinnerFollowThrough + exact 0.000 ms audio sync.
+    let cfg_s = build_duel_match(48_243, "aegis_shield", "titan_bow")?;
+    let base_s = SimulationWorld::try_new(&cfg_s)?.snapshot();
+    let mut snaps = Vec::new();
+    for i in 0..16_u64 {
+        let mut s = base_s.clone();
+        s.tick = i;
+        s.elapsed_secs = (i as f32) * FIXED_DT;
+        if i == 15 {
+            s.stats.is_finished = true;
+            s.stats.winner_id = Some(String::from("aegis_shield"));
+            for b in &mut s.bodies {
+                if b.id == "titan_bow" {
+                    b.eliminated = true;
+                    b.hp = 0.0;
+                }
+            }
+            s.events.push(SimEvent::WallSlam {
+                tick: 15,
+                attacker_id: String::from("aegis_shield"),
+                defender_id: String::from("titan_bow"),
+                damage: 13.0,
+                position: [5.0, 0.0],
+            });
+            s.events.push(SimEvent::Eliminated {
+                tick: 15,
+                runner_id: String::from("titan_bow"),
+                killer_id: Some(String::from("aegis_shield")),
+                position: [5.0, 0.0],
+            });
+        }
+        snaps.push(s);
+    }
+    let tl = build_expanded_timeline(&snaps, 0, Some(15));
+    let ko_entry = tl
+        .entry_for_sim_index(15)
+        .ok_or("missing wall-slam ko entry")?;
+    assert_eq!(ko_entry.trigger.tier, HitstopTier::Ko);
+    assert_eq!(
+        ko_entry.trigger.attacker_id.as_deref(),
+        Some("aegis_shield")
+    );
+    assert_eq!(ko_entry.extra_holds, KO_HITSTOP_FRAMES);
+
+    let bounds = ArenaInteriorBounds::from_arena(&cfg_s.arena, &snaps[15]);
+    let ft = WinnerFollowThrough::new(&snaps[15], &cfg_s.contestants, bounds, Some(-7.5), 84)
+        .ok_or("Wall-Slam KO must still initialize WinnerFollowThrough")?;
+    assert!((210.0..=360.0).contains(&ft.total_arc_deg()));
+
+    let mut track = AudioTrack::for_match(tl.output_frames, 48_243, &cfg_s.contestants);
+    track.mix_frame_events_with_tier(
+        ko_entry.start_render_frame,
+        &snaps[15].events[0..1],
+        6.0,
+        HitstopTier::Ko,
+    );
+    track.mix_frame_events_with_tier(
+        tl.ko_shatter_frame.ok_or("ko_shatter_frame")?,
+        &snaps[15].events[1..2],
+        6.0,
+        HitstopTier::None,
+    );
+    assert_eq!(
+        track.total_sample_frames(),
+        usize::try_from(tl.output_frames)? * SAMPLES_PER_TICK
+    );
+    assert!(
+        track.samples().iter().any(|s| s.abs() > 0.05),
+        "Wall-Slam KO audio track must contain non-silent impact & KO finish"
+    );
 
     Ok(())
 }

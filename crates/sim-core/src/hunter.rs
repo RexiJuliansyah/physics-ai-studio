@@ -563,6 +563,7 @@ pub(crate) fn evaluate_seed_detailed(
                     SimEvent::Impact { .. }
                         | SimEvent::Parry { .. }
                         | SimEvent::ProjectileHit { .. }
+                        | SimEvent::WallSlam { .. }
                 )
             {
                 first_contact_secs = sanitize_finite(last_snapshot.elapsed_secs, 0.0, f32::MAX);

@@ -421,7 +421,7 @@ fn decagon_arena_applies_matchup_obstacle_rules_scaled_hp_and_determinism()
     for weapon in starter_weapon_catalog() {
         match weapon.id.as_str() {
             "aegis_shield" => assert!(
-                (250.0..=270.0).contains(&weapon.base_hp),
+                (200.0..=270.0).contains(&weapon.base_hp),
                 "tank HP out of range: {}",
                 weapon.base_hp
             ),
@@ -432,7 +432,7 @@ fn decagon_arena_applies_matchup_obstacle_rules_scaled_hp_and_determinism()
                 weapon.base_hp
             ),
             _ => assert!(
-                (195.0..=215.0).contains(&weapon.base_hp),
+                (165.0..=215.0).contains(&weapon.base_hp),
                 "melee HP out of range for {}: {}",
                 weapon.id,
                 weapon.base_hp

@@ -216,6 +216,7 @@ impl AudioTrack {
                 SimEvent::Impact { position, .. }
                 | SimEvent::ProjectileHit { position, .. }
                 | SimEvent::HazardHit { position, .. }
+                | SimEvent::WallSlam { position, .. }
                 | SimEvent::Eliminated { position, .. } => {
                     sanitize(position[0] * inv_half_w).clamp(-0.6, 0.6)
                 }
@@ -398,7 +399,7 @@ impl AudioTrack {
                     });
                 }
             }
-            SimEvent::UltimateEnded { .. } => {}
+            SimEvent::UltimateEnded { .. } | SimEvent::Healed { .. } => {}
             SimEvent::ProjectileSpawned {
                 owner_id,
                 projectile_kind,
@@ -433,6 +434,41 @@ impl AudioTrack {
                             intensity: 0.0,
                         },
                         ..sfx(kind, gain, pan_of(*position, 0.75))
+                    });
+                }
+            }
+            SimEvent::WallSlam {
+                attacker_id,
+                damage,
+                position,
+                ..
+            } => {
+                let damage = sanitize(*damage).max(0.0);
+                let pan = pan_of(*position, 0.75);
+                let source = format!("{attacker_id}#wall_slam");
+                if self.allow_event(SfxKind::ShieldBlock, &source, start) {
+                    let gain = (damage / 25.0).clamp(0.0, 0.30) + 0.65;
+                    out.push(Voice {
+                        params: SfxParams {
+                            pitch: 0.88,
+                            intensity: (damage / 17.0).clamp(0.4, 1.0),
+                        },
+                        ..sfx(SfxKind::ShieldBlock, gain, pan)
+                    });
+                    let (punch_gain, punch_intensity, punch_pitch) = if tier == HitstopTier::Ko {
+                        (0.66_f32, 1.0_f32, 0.90_f32)
+                    } else if damage >= 12.0 || tier == HitstopTier::Heavy {
+                        (0.52_f32, 0.88_f32, 0.94_f32)
+                    } else {
+                        (0.38_f32, 0.60_f32, 0.98_f32)
+                    };
+                    out.push(Voice {
+                        seed: seed ^ 0x5741_4C4C_u64,
+                        params: SfxParams {
+                            pitch: punch_pitch,
+                            intensity: punch_intensity,
+                        },
+                        ..sfx(SfxKind::ImpactPunch, punch_gain, pan * 0.7)
                     });
                 }
             }
@@ -799,7 +835,9 @@ fn with_tick(mut event: SimEvent, frame: u64) -> SimEvent {
         | SimEvent::UltimateActivated { tick, .. }
         | SimEvent::UltimateEnded { tick, .. }
         | SimEvent::ProjectileSpawned { tick, .. }
-        | SimEvent::ProjectileHit { tick, .. } => *tick = frame,
+        | SimEvent::ProjectileHit { tick, .. }
+        | SimEvent::Healed { tick, .. }
+        | SimEvent::WallSlam { tick, .. } => *tick = frame,
     }
     event
 }

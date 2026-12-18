@@ -685,7 +685,7 @@ fn match_17_hitstop_plan_preserves_golden_hashes_and_reports_stats()
     );
     assert_eq!(
         hash,
-        "fc56f3add24b77bec65f4ad66ae8621ebc5a8d24a2e0814fac88bae8a6dbdda3"
+        "b26bc776d56f81c75a66af751439cf7043b0ab6464a1f726e82137f930904fa0"
     );
     assert_eq!(timeline.stats.ko_events, 1);
     assert!(timeline.stats.parry_events > 0);
@@ -710,7 +710,7 @@ fn match_17_hitstop_plan_preserves_golden_hashes_and_reports_stats()
     let (classic_hash, _) = plan_match_hitstop(&classic, 48_351, None, None, None)?;
     assert_eq!(
         classic_hash,
-        "1650a2ed0bb72664d48727563e92ff841990c36c7b9bd4864a0815ed3fd5b8ae"
+        "936d642cffd2682dc684dcba374dd677572dfe21da742330249846e1963c8ce6"
     );
 
     Ok(())

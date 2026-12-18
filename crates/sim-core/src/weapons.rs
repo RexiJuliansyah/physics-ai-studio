@@ -11,40 +11,68 @@ use crate::schema::{
 /// Starter Rhai script for the Colosseum Gladius (`ChargeParry` archetype).
 pub const COLOSSEUM_GLADIUS_SCRIPT: &str = "\
 fn on_weapon_impact(ctx) {
-    ctx.add_damage(0.8);
+    let s = ctx.stacks();
+    let sf = ctx.stacks_f();
+    let burst = sf * 6.5;
+    if burst > 19.5 {
+        burst = 19.5;
+    }
+    ctx.heal(1.5);
+    ctx.add_damage(1.8);
     ctx.add_hitstop(1);
+    if s <= 0 {
+        return;
+    }
+    ctx.deal_bonus_damage(burst);
+    ctx.add_stacks(-s);
 }
 
 fn on_parry(ctx) {
-    ctx.add_spin_speed(1.4);
-    ctx.add_move_impulse(4.0);
-    ctx.add_stacks(1);
+    let s = ctx.stacks();
+    let inc = 0;
+    if s < 3 {
+        inc = 1;
+    }
+    ctx.add_stacks(inc);
+    ctx.add_move_impulse(3.5);
     ctx.add_hitstop(1);
 }
 
 fn on_ultimate(ctx) {
-    ctx.add_spin_speed(6.0);
-    ctx.add_damage(4.0);
-    ctx.add_move_impulse(18.0);
+    ctx.heal(6.0);
+    ctx.set_damage_reduction(0.15);
+    ctx.add_damage(8.5);
+    ctx.add_move_impulse(10.0);
     ctx.add_hitstop(2);
 }
 
 fn on_ultimate_end(ctx) {
-    ctx.add_spin_speed(-6.0);
-    ctx.add_damage(-4.0);
+    ctx.set_damage_reduction(0.0);
+    ctx.add_damage(-8.5);
 }
 ";
 
 /// Starter Rhai script for the Executioner Axe (`BattleAxe` archetype).
 pub const EXECUTIONER_AXE_SCRIPT: &str = "\
 fn on_weapon_impact(ctx) {
-    ctx.add_damage(1.5);
+    ctx.add_damage(2.0);
     ctx.add_hitstop(1);
     let hp_ratio = ctx.target_hp_ratio();
-    if hp_ratio > 0.5 {
+    let ult = ctx.is_ultimate_active();
+    let red = hp_ratio < 0.30;
+    if ult {
+        red = hp_ratio <= 0.40;
+    }
+    let bonus = 0.0;
+    if red {
+        bonus = 14.0;
+    } else if hp_ratio <= 0.50 {
+        bonus = 6.5;
+    }
+    if bonus <= 0.0 {
         return;
     }
-    ctx.deal_bonus_damage(6.0);
+    ctx.deal_bonus_damage(bonus);
     ctx.add_stacks(1);
     ctx.add_hitstop(2);
 }
@@ -54,32 +82,39 @@ fn on_parry(ctx) {
 }
 
 fn on_ultimate(ctx) {
-    ctx.add_damage(10.0);
-    ctx.add_weapon_scale(0.20);
+    ctx.add_move_impulse(17.0);
+    ctx.add_damage(9.0);
+    ctx.add_spin_speed(2.0);
     ctx.add_hitstop(3);
 }
 
 fn on_ultimate_end(ctx) {
-    ctx.add_damage(-10.0);
-    ctx.add_weapon_scale(-0.20);
+    ctx.add_damage(-9.0);
+    ctx.add_spin_speed(-2.0);
 }
 ";
 
 /// Starter Rhai script for the Primal Spear (`Spear` archetype).
 pub const PRIMAL_SPEAR_SCRIPT: &str = "\
 fn on_weapon_impact(ctx) {
-    ctx.add_weapon_scale(0.10);
+    ctx.add_weapon_scale(0.07, 1.70);
     ctx.add_damage(1.0);
     ctx.add_stacks(1);
+    ctx.add_hitstop(1);
+    let frac = ctx.hit_blade_fraction();
+    if frac < 0.60 {
+        return;
+    }
+    ctx.deal_bonus_damage(2.5);
     ctx.add_hitstop(1);
 }
 
 fn on_parry(ctx) {
-    ctx.add_weapon_scale(0.03);
+    ctx.add_weapon_scale(0.02, 1.70);
 }
 
 fn on_ultimate(ctx) {
-    ctx.add_weapon_scale(0.45);
+    ctx.add_weapon_scale(0.45, 2.15);
     ctx.add_move_impulse(20.0);
     ctx.add_damage(4.0);
     ctx.add_hitstop(2);
@@ -94,31 +129,37 @@ fn on_ultimate_end(ctx) {
 /// Starter Rhai script for the Aegis Shield (`Shield` archetype).
 pub const AEGIS_SHIELD_SCRIPT: &str = "\
 fn on_weapon_impact(ctx) {
-    ctx.apply_knockback(8.0);
+    ctx.apply_knockback(9.0);
+    ctx.prime_wall_slam(24);
     ctx.add_hitstop(1);
 }
 
 fn on_parry(ctx) {
-    let thorns = 4.0;
+    let sf = ctx.stacks_f();
+    let thorns = 3.0 + 0.35 * sf;
+    if thorns > 6.0 {
+        thorns = 6.0;
+    }
     let ult = ctx.is_ultimate_active();
     if ult {
-        thorns = 8.0;
+        thorns *= 1.5;
     }
     ctx.deal_bonus_damage(thorns);
     ctx.add_stacks(1);
-    ctx.apply_knockback(5.0);
     ctx.add_hitstop(1);
 }
 
 fn on_ultimate(ctx) {
-    ctx.add_weapon_scale(0.35);
-    ctx.add_damage(4.0);
+    ctx.add_weapon_scale(0.60, 2.10);
+    ctx.add_damage(5.0);
+    ctx.set_body_thorns(2.5);
     ctx.add_hitstop(2);
 }
 
 fn on_ultimate_end(ctx) {
-    ctx.add_weapon_scale(-0.35);
-    ctx.add_damage(-4.0);
+    ctx.add_weapon_scale(-0.60);
+    ctx.add_damage(-5.0);
+    ctx.set_body_thorns(0.0);
 }
 ";
 
@@ -131,38 +172,43 @@ fn on_tick(ctx) {
     }
     let ult = ctx.is_ultimate_active();
     let r_ult = t % 45;
-    let r_base = t % 50;
+    let r_base = t % 58;
     let fire_ult = ult && r_ult == 0;
-    if !fire_ult && r_base != 0 {
+    let fire_base = !ult && r_base == 0;
+    if !fire_ult && !fire_base {
         return;
     }
-    let spd = 15.0;
+    let spd = 19.5;
     let dmg = 4.0;
     let ttl = 110;
+    let bounces = 0;
     if fire_ult {
-        spd = 17.0;
-        dmg = 5.0;
+        spd = 21.5;
+        dmg = 4.2;
         ttl = 115;
+        bounces = 1;
     }
-    ctx.spawn_projectile(\"arrow\", spd, dmg, 0.22, ttl, 0);
-    ctx.add_stacks(1);
+    ctx.spawn_projectile(\"arrow\", spd, dmg, 0.22, ttl, bounces);
     if !fire_ult {
         return;
     }
-    ctx.spawn_projectile(\"arrow\", spd, dmg, 0.22, ttl, 0);
-    ctx.add_stacks(1);
+    ctx.spawn_projectile(\"arrow\", spd, dmg, 0.22, ttl, bounces);
 }
 
 fn on_parry(ctx) {
-    ctx.spawn_projectile(\"arrow\", 16.5, 3.8, 0.20, 95, 0);
+    ctx.spawn_projectile(\"arrow\", 21.0, 3.8, 0.20, 95, 0);
+    ctx.add_move_impulse(-4.5);
+}
+
+fn on_projectile_hit(ctx) {
+    ctx.add_projectile_damage(0.25, 2.0);
     ctx.add_stacks(1);
 }
 
 fn on_ultimate(ctx) {
-    ctx.spawn_projectile(\"arrow\", 17.5, 5.0, 0.24, 120, 0);
-    ctx.spawn_projectile(\"arrow\", 17.5, 5.0, 0.24, 120, 0);
-    ctx.spawn_projectile(\"arrow\", 17.5, 5.0, 0.24, 120, 0);
-    ctx.add_stacks(3);
+    ctx.spawn_projectile(\"arrow\", 22.0, 4.2, 0.24, 120, 1);
+    ctx.spawn_projectile(\"arrow\", 22.0, 4.2, 0.24, 120, 1);
+    ctx.spawn_projectile(\"arrow\", 22.0, 4.2, 0.24, 120, 1);
     ctx.add_hitstop(2);
 }
 ";
@@ -181,33 +227,33 @@ fn on_tick(ctx) {
     if !fire_ult && r_base != 0 {
         return;
     }
-    let spd = 11.5;
+    let spd = 14.0;
     let ttl = 180;
     let bounces = 3;
     if fire_ult {
-        spd = 12.5;
+        spd = 15.0;
         ttl = 200;
         bounces = 4;
     }
-    ctx.spawn_projectile(\"arcane_orb\", spd, 4.2, 0.28, ttl, bounces);
+    ctx.spawn_projectile(\"arcane_orb\", spd, 4.9, 0.28, ttl, bounces);
     ctx.add_stacks(1);
     if !fire_ult {
         return;
     }
-    ctx.spawn_projectile(\"arcane_orb\", spd, 4.2, 0.28, ttl, bounces);
+    ctx.spawn_projectile(\"arcane_orb\", spd, 4.9, 0.28, ttl, bounces);
     ctx.add_stacks(1);
 }
 
 fn on_parry(ctx) {
-    ctx.spawn_projectile(\"arcane_orb\", 12.0, 3.8, 0.26, 150, 2);
+    ctx.spawn_projectile(\"arcane_orb\", 14.5, 4.6, 0.26, 150, 2);
     ctx.add_stacks(1);
 }
 
 fn on_ultimate(ctx) {
-    ctx.spawn_projectile(\"arcane_orb\", 13.0, 5.0, 0.30, 220, 4);
-    ctx.spawn_projectile(\"arcane_orb\", 13.0, 5.0, 0.30, 220, 4);
-    ctx.spawn_projectile(\"arcane_orb\", 13.0, 5.0, 0.30, 220, 4);
-    ctx.spawn_projectile(\"arcane_orb\", 13.0, 5.0, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 15.5, 5.6, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 15.5, 5.6, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 15.5, 5.6, 0.30, 220, 4);
+    ctx.spawn_projectile(\"arcane_orb\", 15.5, 5.6, 0.30, 220, 4);
     ctx.add_stacks(4);
     ctx.add_hitstop(2);
 }
@@ -283,25 +329,25 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "colosseum_gladius".to_owned(),
             display_name: "Colosseum Gladius".to_owned(),
             archetype: WeaponArchetype::ChargeParry,
-            base_hp: 200.0,
+            base_hp: 168.0,
             body_radius: 0.58,
             body_mass: 2.8,
             restitution: 0.78,
-            weapon_length: 1.45,
+            weapon_length: 1.52,
             weapon_thickness: 0.20,
             weapon_mass: 1.8,
-            base_damage: 10.0,
-            initial_angular_velocity: 10.5,
+            base_damage: 12.5,
+            initial_angular_velocity: 9.6,
             color_hex: "#C48A3E".to_owned(),
             script_path: None,
             script_source: Some(COLOSSEUM_GLADIUS_SCRIPT.to_owned()),
             passive: Some(PassiveSkillSpec {
-                name: "Parry Tempo".to_owned(),
-                hud_tag: Some("PARRY".to_owned()),
+                name: "Parry Riposte".to_owned(),
+                hud_tag: Some("RIPOSTE".to_owned()),
             }),
             ultimate: Some(UltimateSkillSpec {
-                name: "Gladiator Rush".to_owned(),
-                hud_label: Some("BLITZ + RAPID HIT".to_owned()),
+                name: "Roar of the Colosseum".to_owned(),
+                hud_label: Some("HEAL + GRIT".to_owned()),
                 duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
                 gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
                 gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
@@ -317,11 +363,11 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             body_radius: 0.63,
             body_mass: 4.2,
             restitution: 0.68,
-            weapon_length: 1.65,
+            weapon_length: 1.75,
             weapon_thickness: 0.34,
             weapon_mass: 3.0,
-            base_damage: 13.0,
-            initial_angular_velocity: 6.2,
+            base_damage: 15.0,
+            initial_angular_velocity: 7.4,
             color_hex: "#C25B3E".to_owned(),
             script_path: None,
             script_source: Some(EXECUTIONER_AXE_SCRIPT.to_owned()),
@@ -331,7 +377,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             }),
             ultimate: Some(UltimateSkillSpec {
                 name: "Guillotine Swing".to_owned(),
-                hud_label: Some("HEAVY +10 DMG".to_owned()),
+                hud_label: Some("DASH + EXECUTE".to_owned()),
                 duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
                 gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
                 gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
@@ -373,25 +419,25 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "aegis_shield".to_owned(),
             display_name: "Aegis Shield".to_owned(),
             archetype: WeaponArchetype::Shield,
-            base_hp: 260.0,
+            base_hp: 212.0,
             body_radius: 0.66,
             body_mass: 5.2,
             restitution: 0.72,
-            weapon_length: 1.20,
+            weapon_length: 1.30,
             weapon_thickness: 0.42,
             weapon_mass: 3.4,
-            base_damage: 8.0,
-            initial_angular_velocity: -7.0,
+            base_damage: 8.5,
+            initial_angular_velocity: -7.5,
             color_hex: "#7A8491".to_owned(),
             script_path: None,
             script_source: Some(AEGIS_SHIELD_SCRIPT.to_owned()),
             passive: Some(PassiveSkillSpec {
-                name: "Iron Thorns".to_owned(),
-                hud_tag: Some("THORNS".to_owned()),
+                name: "Titan Bulwark".to_owned(),
+                hud_tag: Some("SLAM".to_owned()),
             }),
             ultimate: Some(UltimateSkillSpec {
                 name: "Aegis Bastion".to_owned(),
-                hud_label: Some("IRON WALL + THORNS".to_owned()),
+                hud_label: Some("GIANT WALL + THORNS".to_owned()),
                 duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
                 gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
                 gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
@@ -403,7 +449,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "titan_bow".to_owned(),
             display_name: "Titan Bow".to_owned(),
             archetype: WeaponArchetype::Bow,
-            base_hp: 190.0,
+            base_hp: 182.0,
             body_radius: 0.54,
             body_mass: 2.0,
             restitution: 0.88,
@@ -421,7 +467,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             }),
             ultimate: Some(UltimateSkillSpec {
                 name: "Arrow Volley".to_owned(),
-                hud_label: Some("3X ARROW VOLLEY".to_owned()),
+                hud_label: Some("RICOCHET VOLLEY".to_owned()),
                 duration_ticks: DEFAULT_ULTIMATE_DURATION_TICKS,
                 gauge_per_parry: DEFAULT_GAUGE_PER_PARRY,
                 gauge_per_impact: DEFAULT_GAUGE_PER_IMPACT,
@@ -433,7 +479,7 @@ pub fn starter_weapon_catalog() -> Vec<WeaponConfig> {
             id: "arcane_wand".to_owned(),
             display_name: "Arcane Wand".to_owned(),
             archetype: WeaponArchetype::Wand,
-            base_hp: 185.0,
+            base_hp: 186.0,
             body_radius: 0.53,
             body_mass: 1.9,
             restitution: 0.88,

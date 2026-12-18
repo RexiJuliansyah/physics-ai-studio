@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of active projectiles permitted simultaneously across an arena.
 pub const MAX_ACTIVE_PROJECTILES: usize = 24;
 
+/// Maximum number of simultaneous active `ArcaneOrb` projectiles per contestant (oldest evicted).
+pub const MAX_ACTIVE_ARCANE_ORBS_PER_RUNNER: usize = 10;
+
+/// Maximum number of Ricochet Escalation wall bounces applied to a single `ArcaneOrb`.
+pub const MAX_ARCANE_ESCALATION_BOUNCES: u8 = 3;
+
+/// Damage bonus gained per wall bounce by a `ProjectileKind::ArcaneOrb` (up to 3 bounces = `+3.0`).
+pub const ARCANE_ESCALATION_DAMAGE_STEP: f32 = 1.0;
+
+/// Fractional base-radius growth per wall bounce by a `ProjectileKind::ArcaneOrb` (`+8%` × 3 = `1.24x`).
+pub const ARCANE_ESCALATION_RADIUS_STEP: f32 = 0.08;
+
 /// Maximum number of projectiles a single contestant may spawn in one simulation tick.
 pub const MAX_PROJECTILES_PER_RUNNER_PER_TICK: u32 = 5;
 
@@ -40,7 +52,7 @@ pub const MAX_PROJECTILE_BOUNCES: u8 = 6;
 pub const PROJECTILE_KNOCKBACK_IMPULSE: f32 = 4.5;
 
 /// Deterministic Ultimate Gauge bonus awarded to a runner who parries an incoming projectile.
-pub const PROJECTILE_PARRY_GAUGE_BONUS: f32 = 8.0;
+pub const PROJECTILE_PARRY_GAUGE_BONUS: f32 = 2.5;
 
 /// Fraction of `gauge_per_impact` awarded to a projectile's owner when it strikes an opponent.
 pub const PROJECTILE_HIT_GAUGE_FRACTION: f32 = 0.6;
@@ -121,6 +133,9 @@ pub struct ProjectileState {
     pub ttl_ticks: u32,
     /// Remaining wall/obstacle bounces before despawning.
     pub remaining_bounces: u8,
+    /// Number of ricochet-escalation bounces already accumulated (`0..=3` for `ArcaneOrb`).
+    #[serde(default)]
+    pub bounce_count: u8,
 }
 
 /// Returns the squared minimum distance from point `p` to line segment `[a, b]`.

@@ -1546,8 +1546,13 @@ fn all_eight_weapons_and_projectiles_render_cleanly_in_9x16_and_16x9_with_safe_z
 
     let matchups = [
         ("demon_katana", "dragon_slayer", "SPIN 1.0X", "+0 DMG"),
-        ("colosseum_gladius", "executioner_axe", "PARRY 0", "EXEC 0"),
-        ("primal_spear", "aegis_shield", "REACH 1.0X", "THORNS 0"),
+        (
+            "colosseum_gladius",
+            "executioner_axe",
+            "RIPOSTE 0",
+            "EXEC 0",
+        ),
+        ("primal_spear", "aegis_shield", "REACH 1.0X", "SLAM 0"),
         ("titan_bow", "arcane_wand", "ARROWS 0", "ORBS 0"),
     ];
 
@@ -1603,6 +1608,7 @@ fn all_eight_weapons_and_projectiles_render_cleanly_in_9x16_and_16x9_with_safe_z
                 damage: 9.0,
                 ttl_ticks: 90,
                 remaining_bounces: 0,
+                bounce_count: 0,
             },
             ProjectileState {
                 id: 2,
@@ -1616,6 +1622,7 @@ fn all_eight_weapons_and_projectiles_render_cleanly_in_9x16_and_16x9_with_safe_z
                 damage: 10.0,
                 ttl_ticks: 140,
                 remaining_bounces: 3,
+                bounce_count: 2,
             },
         ];
         fx.update_with_contestants(&snap, &cfg.contestants);

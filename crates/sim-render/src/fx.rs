@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 
-use sim_core::{ContestantConfig, FIXED_DT, ProjectileKind, RenderSnapshot, SimEvent};
+use sim_core::{
+    ContestantConfig, FIXED_DT, ProjectileKind, RenderSnapshot, SimEvent, WeaponArchetype,
+};
 
 use crate::hitstop::{HitstopTier, HitstopTrigger};
 use crate::palette::{
@@ -131,11 +133,13 @@ pub struct ShockRing {
     pub accent_color: Option<LinearColor>,
 }
 
-/// Visual style category for floating manga callouts (`-18`, `KO!`).
+/// Visual style category for floating manga callouts (`-18`, `+12`, `KO!`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalloutKind {
     /// Floating damage number (`-18`).
     Damage,
+    /// Floating bright-green HP recovery number (`+3`, `+12`).
+    Heal,
     /// High-priority knockout callout (`KO!`).
     Ko,
 }
@@ -760,6 +764,11 @@ impl FxState {
                     .or_insert(flash_len);
 
                 let att_pal = resolve_fighter_orb_palette(contestants, attacker_id);
+                let is_spear_tipper = *damage >= 13.5
+                    && contestants
+                        .iter()
+                        .find(|c| c.id == *attacker_id)
+                        .is_some_and(|c| c.weapon.archetype == WeaponArchetype::Spear);
                 let dir = trigger_dir
                     .unwrap_or_else(|| body_dir_or(snapshot, attacker_id, defender_id, [1.0, 0.0]));
 
@@ -776,11 +785,19 @@ impl FxState {
                 self.spawn_directional_sparks(
                     *position,
                     dir,
-                    0.66,
-                    if is_heavy { 12 } else { 7 },
-                    if is_heavy { 18.0 } else { 14.0 },
-                    if is_heavy { 0.075 } else { 0.060 },
-                    if is_heavy { 13 } else { 10 },
+                    if is_spear_tipper { 0.42 } else { 0.66 },
+                    if is_heavy || is_spear_tipper { 12 } else { 7 },
+                    if is_heavy || is_spear_tipper {
+                        18.5
+                    } else {
+                        14.0
+                    },
+                    if is_heavy || is_spear_tipper {
+                        0.075
+                    } else {
+                        0.060
+                    },
+                    if is_heavy || is_spear_tipper { 13 } else { 10 },
                     IMPACT_FLASH_IVORY,
                     seed_phase,
                 );
@@ -1017,6 +1034,103 @@ impl FxState {
                     CalloutKind::Damage,
                 );
             }
+            SimEvent::Healed {
+                amount, position, ..
+            } => {
+                let heal_display = amount.round().max(1.0);
+                self.push_callout_non_overlapping(
+                    format!("+{heal_display:.0}"),
+                    [position[0], position[1] + 0.85],
+                    26,
+                    CalloutKind::Heal,
+                );
+            }
+            SimEvent::WallSlam {
+                attacker_id,
+                defender_id,
+                damage,
+                position,
+                ..
+            } => {
+                let is_heavy = active_tier >= HitstopTier::Heavy || *damage >= 12.0;
+                self.shake_intensity = self.shake_intensity.max(if is_heavy { 0.88 } else { 0.68 });
+                self.hit_flash_by_runner
+                    .insert(defender_id.clone(), if is_heavy { 10 } else { 8 });
+                let flash_len = if is_heavy { 3 } else { 2 };
+                self.solid_flash_by_runner
+                    .entry(defender_id.clone())
+                    .and_modify(|v| *v = (*v).max(flash_len))
+                    .or_insert(flash_len);
+
+                let att_pal = resolve_fighter_orb_palette(contestants, attacker_id);
+                let inward = [
+                    -position[0] / position[0].hypot(position[1]).max(1e-3),
+                    -position[1] / position[0].hypot(position[1]).max(1e-3),
+                ];
+                self.spawn_burst(
+                    *position,
+                    12,
+                    9.0,
+                    0.22,
+                    22,
+                    ParticleKind::DustPuff,
+                    seed_phase,
+                );
+                self.spawn_burst(
+                    *position,
+                    10,
+                    10.0,
+                    0.16,
+                    20,
+                    ParticleKind::ImpactChip,
+                    seed_phase + 0.4,
+                );
+                self.spawn_directional_sparks(
+                    *position,
+                    inward,
+                    0.95,
+                    10,
+                    16.5,
+                    0.070,
+                    12,
+                    IMPACT_FLASH_IVORY,
+                    seed_phase + 0.7,
+                );
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.32,
+                    thickness: 0.085,
+                    expand_speed: 11.5,
+                    ttl: 13,
+                    max_ttl: 13,
+                    is_gold: false,
+                    accent_color: Some(att_pal.ring),
+                });
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.20,
+                    thickness: 0.06,
+                    expand_speed: 9.0,
+                    ttl: 10,
+                    max_ttl: 10,
+                    is_gold: false,
+                    accent_color: Some(IMPACT_FLASH_IVORY),
+                });
+                if self.cracks.len() < MAX_CRACKS {
+                    self.cracks.push(FloorCrack {
+                        pos: *position,
+                        angle: seed_phase,
+                        scale: 0.95,
+                    });
+                }
+                let dmg_display = damage.round().max(1.0);
+                self.push_callout_non_overlapping(
+                    format!("-{dmg_display:.0}"),
+                    [position[0], position[1] + 0.72],
+                    24,
+                    CalloutKind::Damage,
+                );
+            }
         }
     }
 
@@ -1168,7 +1282,7 @@ fn body_dir_or(snap: &RenderSnapshot, from_id: &str, to_id: &str, fallback: [f32
 fn estimate_callout_half_extents(text: &str, kind: CalloutKind) -> [f32; 2] {
     let chars = text.chars().count() as f32;
     match kind {
-        CalloutKind::Damage => [(chars * 0.13 + 0.20).clamp(0.55, 1.3), 0.38],
+        CalloutKind::Damage | CalloutKind::Heal => [(chars * 0.13 + 0.20).clamp(0.55, 1.3), 0.38],
         CalloutKind::Ko => [1.25, 0.58],
     }
 }

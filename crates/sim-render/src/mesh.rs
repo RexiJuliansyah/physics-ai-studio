@@ -6,8 +6,9 @@ use sim_core::WeaponArchetype;
 
 use crate::camera::Camera2D;
 use crate::palette::{
-    ARENA_BRONZE_GUARD, ARENA_IMPACT_DUST, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
+    ARENA_BRONZE_GUARD, ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
     ARENA_IRON_HIGHLIGHT, ARENA_LEATHER_GRIP, IMPACT_FLASH_IVORY, LinearColor, ON_SURFACE, PRIMARY,
+    with_alpha,
 };
 
 /// Byte stride of a single vertex (`position: [f32; 2]` + `color: [f32; 4]`).
@@ -1702,6 +1703,7 @@ impl MeshBuilder {
         start_offset_m: f32,
         length_m: f32,
         half_thick_m: f32,
+        weapon_scale: f32,
         angle_rad: f32,
         accent: LinearColor,
     ) {
@@ -1712,21 +1714,23 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.085_f32;
+        let scale = weapon_scale.clamp(0.5, 2.5);
+        let prop_scale = 1.0 + (scale - 1.0) * 0.72;
+        let outline = 0.085_f32 * (1.0 + (scale - 1.0) * 0.40);
         let broad_ht = (half_thick_m * 1.25).max(0.14);
 
         // Anchor pommel/grip cleanly outside the runner ball's `#1B1917` rim (`body_r + 0.09`).
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
-        let grip_len = (length_m * 0.18).clamp(0.26, 0.38);
-        let x_pommel = x_rim + 0.05;
+        let grip_len = (length_m * 0.17).clamp(0.26, 0.62);
+        let x_pommel = x_rim + 0.05 * prop_scale;
         let x_guard = (x_pommel + grip_len).min(x_tip - 0.35);
         let grip_cx = f32::midpoint(x_pommel, x_guard);
         let grip_half_len = ((x_guard - x_pommel) * 0.5).max(0.09);
-        let grip_ht = 0.076_f32;
-        let pommel_r = 0.105_f32;
-        let guard_half_len = 0.082_f32;
-        let guard_half_span = (broad_ht * 2.25).clamp(0.34, 0.50);
+        let grip_ht = 0.076_f32 * prop_scale;
+        let pommel_r = 0.105_f32 * prop_scale;
+        let guard_half_len = 0.082_f32 * prop_scale;
+        let guard_half_span = (broad_ht * 2.25).clamp(0.34, 1.15);
 
         let x_blade_start = x_guard + 0.04;
         let blade_len = (x_tip - x_blade_start).max(0.24);
@@ -2164,7 +2168,7 @@ impl MeshBuilder {
 
     /// Draws an Aegis Bastion Shield with exposed iron arm-mount outside `body_r` and a thick
     /// iron-and-bronze kite shield face extending to `start_offset_m + length_m`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn push_world_shield(
         &mut self,
         cam: Camera2D,
@@ -2172,6 +2176,7 @@ impl MeshBuilder {
         start_offset_m: f32,
         length_m: f32,
         half_thick_m: f32,
+        weapon_scale: f32,
         angle_rad: f32,
         accent: LinearColor,
     ) {
@@ -2182,19 +2187,22 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.085_f32;
+        let scale = weapon_scale.clamp(0.5, 2.5);
+        let prop_scale = 1.0 + (scale - 1.0) * 0.72;
+        let outline = 0.085_f32 * (1.0 + (scale - 1.0) * 0.40);
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
         let x_shield_back = x_rim + 0.24;
-        let shield_span = (half_thick_m * 2.15).clamp(0.42, 0.72);
+        let shield_span = (half_thick_m * 2.15).clamp(0.42, 1.55);
         let shield_mid = f32::midpoint(x_shield_back, x_tip);
+        let tip_bevel = 0.14 * prop_scale;
 
         // 1. Dark ink silhouette for arm-strap grip and kite bastion slab.
         self.push_world_oriented_rect(
             cam,
             to_world(f32::midpoint(x_rim, x_shield_back), 0.0),
             ((x_shield_back - x_rim) * 0.5).max(0.08) + outline,
-            0.10 + outline,
+            0.10 * prop_scale + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
@@ -2202,9 +2210,9 @@ impl MeshBuilder {
             cam,
             [
                 to_world(x_shield_back - outline, -(shield_span + outline)),
-                to_world(x_tip - 0.12 + outline, -(shield_span * 0.85 + outline)),
+                to_world(x_tip - tip_bevel + outline, -(shield_span * 0.85 + outline)),
                 to_world(x_tip + outline, 0.0),
-                to_world(x_tip - 0.12 + outline, shield_span * 0.85 + outline),
+                to_world(x_tip - tip_bevel + outline, shield_span * 0.85 + outline),
             ],
             [ARENA_INK_OUTLINE; 4],
         );
@@ -2213,7 +2221,7 @@ impl MeshBuilder {
             [
                 to_world(x_shield_back - outline, -(shield_span + outline)),
                 to_world(x_tip + outline, 0.0),
-                to_world(x_tip - 0.12 + outline, shield_span * 0.85 + outline),
+                to_world(x_tip - tip_bevel + outline, shield_span * 0.85 + outline),
                 to_world(x_shield_back - outline, shield_span + outline),
             ],
             [ARENA_INK_OUTLINE; 4],
@@ -2224,7 +2232,7 @@ impl MeshBuilder {
             cam,
             to_world(f32::midpoint(x_rim, x_shield_back), 0.0),
             ((x_shield_back - x_rim) * 0.5).max(0.08),
-            0.09,
+            0.09 * prop_scale,
             angle_rad,
             ARENA_LEATHER_GRIP,
         );
@@ -2232,7 +2240,7 @@ impl MeshBuilder {
             cam,
             [
                 to_world(x_shield_back, -shield_span),
-                to_world(x_tip - 0.14, -(shield_span * 0.82)),
+                to_world(x_tip - tip_bevel, -(shield_span * 0.82)),
                 to_world(x_tip - 0.02, 0.0),
                 to_world(x_shield_back, shield_span),
             ],
@@ -2243,13 +2251,13 @@ impl MeshBuilder {
             [
                 to_world(x_shield_back, shield_span),
                 to_world(x_tip - 0.02, 0.0),
-                to_world(x_tip - 0.14, shield_span * 0.82),
+                to_world(x_tip - tip_bevel, shield_span * 0.82),
                 to_world(x_shield_back, shield_span * 0.75),
             ],
             [ARENA_IRON_BASE; 4],
         );
 
-        // 3. Accent inner bastion trim + forged gold center boss.
+        // 3. Accent inner bastion trim, forged bronze corner rivets, and center boss (all scale cleanly).
         self.push_world_oriented_rect(
             cam,
             to_world(shield_mid - 0.06, 0.0),
@@ -2258,8 +2266,33 @@ impl MeshBuilder {
             angle_rad,
             accent,
         );
-        self.push_world_circle(cam, to_world(shield_mid, 0.0), 0.16, 14, ARENA_INK_OUTLINE);
-        self.push_world_circle(cam, to_world(shield_mid, 0.0), 0.12, 14, PRIMARY);
+        let rivet_r = 0.055 * prop_scale;
+        let rivet_x_back = x_shield_back + (x_tip - x_shield_back) * 0.16;
+        let rivet_x_front = x_shield_back + (x_tip - x_shield_back) * 0.68;
+        let rivet_y = shield_span * 0.62;
+        for &(rx, ry) in &[
+            (rivet_x_back, -rivet_y),
+            (rivet_x_back, rivet_y),
+            (rivet_x_front, -rivet_y * 0.78),
+            (rivet_x_front, rivet_y * 0.78),
+        ] {
+            self.push_world_circle(cam, to_world(rx, ry), rivet_r + 0.022, 8, ARENA_INK_OUTLINE);
+            self.push_world_circle(cam, to_world(rx, ry), rivet_r, 8, ARENA_BRONZE_GUARD);
+        }
+        self.push_world_circle(
+            cam,
+            to_world(shield_mid, 0.0),
+            0.16 * prop_scale,
+            14,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_circle(
+            cam,
+            to_world(shield_mid, 0.0),
+            0.12 * prop_scale,
+            14,
+            PRIMARY,
+        );
     }
 
     /// Draws a Titan Recurved Bow with exposed riser grip outside `body_r`, recurved bronze
@@ -2528,19 +2561,65 @@ impl MeshBuilder {
         );
     }
 
-    /// Draws a flat 2D crystalline `ArcaneOrb` projectile framed in `#1B1917` with a bright cream core.
+    /// Draws a flat 2D crystalline `ArcaneOrb` projectile framed in `#1B1917` with progressive
+    /// Ricochet Escalation rings (`bounce_count` in `0..=3`) so charged orbs read immediately.
     pub fn push_world_arcane_orb_projectile(
         &mut self,
         cam: Camera2D,
         pos_m: [f32; 2],
         radius_m: f32,
+        bounce_count: u8,
         accent: LinearColor,
+        highlight: LinearColor,
     ) {
         let r = radius_m.clamp(0.14, 0.45);
         let outline = 0.065_f32;
-        self.push_world_circle(cam, pos_m, r + outline, 8, ARENA_INK_OUTLINE);
-        self.push_world_circle(cam, pos_m, r, 8, accent);
-        self.push_world_circle(cam, pos_m, r * 0.50, 8, ARENA_IMPACT_DUST);
+        if bounce_count >= 2 {
+            // Outer charged escalation halo ring for 2–3x ricochet orbs.
+            let halo_color = if bounce_count >= 3 {
+                ARENA_IMPACT_SPARK
+            } else {
+                highlight
+            };
+            self.push_world_ring(
+                cam,
+                pos_m,
+                r + outline * 0.9,
+                r + outline * 1.9,
+                16,
+                with_alpha(halo_color, if bounce_count >= 3 { 0.90 } else { 0.68 }),
+            );
+        }
+        self.push_world_circle(cam, pos_m, r + outline, 12, ARENA_INK_OUTLINE);
+        self.push_world_circle(cam, pos_m, r, 12, accent);
+        if bounce_count >= 1 {
+            // Crisp inner gleam ring stepping up with ricochet count.
+            let ring_col = if bounce_count >= 3 {
+                IMPACT_FLASH_IVORY
+            } else {
+                highlight
+            };
+            self.push_world_ring(
+                cam,
+                pos_m,
+                r * 0.60,
+                r * 0.80,
+                12,
+                with_alpha(ring_col, 0.85),
+            );
+        }
+        let core_scale = match bounce_count {
+            0 => 0.48,
+            1 => 0.52,
+            2 => 0.56,
+            _ => 0.62,
+        };
+        let core_col = if bounce_count >= 3 {
+            IMPACT_FLASH_IVORY
+        } else {
+            ARENA_IMPACT_DUST
+        };
+        self.push_world_circle(cam, pos_m, r * core_scale, 10, core_col);
     }
 
     /// Draws `@kurok2d`-style sharp angled white eye silhouettes inside a circular fighter body.
