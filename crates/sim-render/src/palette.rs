@@ -144,6 +144,10 @@ pub const HP_TEXT_HEALTHY: LinearColor = srgb_hex(0x4F, 0xC4, 0x4B, 1.0);
 pub const HP_TEXT_MID: LinearColor = srgb_hex(0xF0, 0xB0, 0x30, 1.0);
 /// Sharp urgent red diegetic HP readout (`< 30%`) beneath fighter balls (`#E8423C`).
 pub const HP_TEXT_LOW: LinearColor = srgb_hex(0xE8, 0x42, 0x3C, 1.0);
+/// Soft semi-transparent dark charcoal capsule backdrop behind diegetic HP numbers (`#181410`, 58% alpha).
+pub const HP_PILL_BG: LinearColor = srgb_hex(0x18, 0x14, 0x10, 0.58);
+/// Thin crisp ink rim framing the diegetic HP capsule backdrop (`#1B1917`, 78% alpha).
+pub const HP_PILL_BORDER: LinearColor = srgb_hex(0x1B, 0x19, 0x17, 0.78);
 
 // --- Phase 3: High-Contrast Cel-Enamel Orb Identity Tokens (No Neon Bloom) ---
 

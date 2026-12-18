@@ -265,13 +265,12 @@ fn callouts_spawn_damage_numbers_and_avoid_overlap() -> Result<(), Box<dyn std::
             damage: 18.0,
             position: [1.0, 1.0],
         },
-        // Duplicate parry at identical spot on same tick should be suppressed by spatial cooldown.
-        SimEvent::Parry {
+        SimEvent::Impact {
             tick: 10,
-            first_id: String::from("demon_katana"),
-            second_id: String::from("dragon_slayer"),
+            attacker_id: String::from("demon_katana"),
+            defender_id: String::from("dragon_slayer"),
+            damage: 9.0,
             position: [1.05, 1.02],
-            impact_speed: 11.0,
         },
     ];
 
@@ -279,15 +278,16 @@ fn callouts_spawn_damage_numbers_and_avoid_overlap() -> Result<(), Box<dyn std::
     fx.update(&snap);
 
     let has_damage = fx.callouts.iter().any(|c| c.text == "-18");
+    let has_second_damage = fx.callouts.iter().any(|c| c.text == "-9");
     assert!(
-        has_damage,
-        "expected floating `-18` damage callout, got {:?}",
+        has_damage && has_second_damage,
+        "expected floating `-18` and `-9` damage callouts, got {:?}",
         fx.callouts
     );
     let parry_count = fx.callouts.iter().filter(|c| c.text == "PARRY!").count();
     assert_eq!(
-        parry_count, 1,
-        "spatial cooldown should suppress duplicate overlapping PARRY! callouts"
+        parry_count, 0,
+        "floating `PARRY!` text callout must be completely suppressed"
     );
 
     // Verify all active callouts maintain minimum separation >= 0.55m.
@@ -746,13 +746,14 @@ fn double_ultimate_emits_accented_shock_rings_without_arena_text_and_keeps_safe_
     fx.update_with_contestants(&snap, &cfg.contestants);
     fx.shake_intensity = 1.0;
 
-    // Only PARRY! and -18 appear as arena text callouts (zero ultimate text callouts in arena).
+    // Only -18 appears as an arena text callout (zero PARRY! and zero ultimate text callouts).
     assert_eq!(
         fx.callouts.len(),
-        2,
-        "expected only PARRY! and -18 callouts in arena"
+        1,
+        "expected only -18 callout in arena (got {:?})",
+        fx.callouts
     );
-    assert!(fx.callouts.iter().any(|c| c.text == "PARRY!"));
+    assert!(!fx.callouts.iter().any(|c| c.text == "PARRY!"));
     assert!(fx.callouts.iter().any(|c| c.text == "-18"));
 
     // Verify 2 distinct contestant-accented outer shock rings (`max_ttl == 22`) were spawned for the
@@ -771,17 +772,6 @@ fn double_ultimate_emits_accented_shock_rings_without_arena_text_and_keeps_safe_
     assert_ne!(
         accent_rings[0], accent_rings[1],
         "distinct contestants must emit distinct shock ring accent colors"
-    );
-
-    // Verify zero AABB overlap between PARRY! and -18 callouts.
-    let a = &fx.callouts[0];
-    let b = &fx.callouts[1];
-    let dx = (a.pos[0] - b.pos[0]).abs();
-    let dy = (a.pos[1] - b.pos[1]).abs();
-    assert!(
-        !(dx < (a.half_extents_m[0] + b.half_extents_m[0])
-            && dy < (a.half_extents_m[1] + b.half_extents_m[1])),
-        "arena callouts overlapped AABB (dx={dx:.2}, dy={dy:.2})"
     );
 
     // Render 9:16 (charging + active announcement strip + shock rings + max shake) and verify safe zone.

@@ -394,9 +394,20 @@ fn bouncy_is_faster_bouncier_and_stays_in_bounds() -> Result<(), Box<dyn std::er
             "Bouncy run ({left} vs {right}, {seed}) had NaN/Inf or out-of-bounds tunneling"
         );
         assert!(
-            b.max_speed <= 18.01,
-            "Bouncy max speed exceeded 18.0 m/s cap ({:.3}) on {left} vs {right} seed {seed}",
+            b.max_speed <= 13.51,
+            "Bouncy max speed exceeded 13.5 m/s cap ({:.3}) on {left} vs {right} seed {seed}",
             b.max_speed
+        );
+        assert!(
+            b.avg_speed <= 13.5,
+            "Bouncy avg speed ({:.3}) must stay <= 13.5 m/s on {left} vs {right} seed {seed}",
+            b.avg_speed
+        );
+        assert!(
+            b.avg_speed > c.avg_speed,
+            "Bouncy avg speed ({:.3}) must exceed Classic ({:.3}) on {left} vs {right} seed {seed}",
+            b.avg_speed,
+            c.avg_speed
         );
 
         #[allow(clippy::cast_precision_loss)]

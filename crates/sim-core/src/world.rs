@@ -62,15 +62,15 @@ pub const GROUP_WEAPON_BLADE: u32 = 0b1000;
 const MIN_WEAPON_SPIN_SPEED: f32 = 1.0;
 
 // `PhysicsProfile::Bouncy` tuning constants (gravity stays at `arena.gravity`, e.g. `[0.0, -4.5]`).
-const BOUNCY_WALL_RESTITUTION: f32 = 1.01;
+const BOUNCY_WALL_RESTITUTION: f32 = 1.00;
 const BOUNCY_WALL_FRICTION: f32 = 0.02;
-const BOUNCY_COG_RESTITUTION: f32 = 1.02;
+const BOUNCY_COG_RESTITUTION: f32 = 1.01;
 const BOUNCY_COG_FRICTION: f32 = 0.02;
 const BOUNCY_BODY_RESTITUTION_FLOOR: f32 = 0.95;
 const BOUNCY_BODY_FRICTION: f32 = 0.02;
 const BOUNCY_LINEAR_DAMPING: f32 = 0.02;
-const BOUNCY_MIN_SPEED: f32 = 9.0;
-const BOUNCY_MAX_SPEED: f32 = 18.0;
+const BOUNCY_MIN_SPEED: f32 = 7.0;
+const BOUNCY_MAX_SPEED: f32 = 13.5;
 const BOUNCY_SPEED_FLOOR_BLEND: f32 = 0.15;
 const BOUNCY_BODY_BOUNCE_COOLDOWN_SUBSTEPS: u32 = 4;
 const BOUNCY_BODY_SEPARATION_DV: f32 = 2.8;
@@ -962,7 +962,7 @@ impl SimulationWorld {
                         .map_or([0.0, 0.0], |b| b.center);
                 }
 
-                // Active speed floor & safe visual/anti-tunneling cap (`9.0..=18.0 m/s`).
+                // Active speed floor & safe visual/anti-tunneling cap (`7.0..=13.5 m/s`).
                 let speed = vel[0].hypot(vel[1]);
                 if !speed.is_finite() || speed < 0.25 {
                     let next_speed = BOUNCY_MIN_SPEED * BOUNCY_SPEED_FLOOR_BLEND;

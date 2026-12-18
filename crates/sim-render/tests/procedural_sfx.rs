@@ -278,6 +278,29 @@ fn bouncy_wall_clack_scales_with_speed_respects_cooldown_and_never_clips() {
     let mastered = same_after.mastered_samples();
     assert!(mastered.iter().all(|s| s.is_finite()));
     assert!(peak(&mastered) <= MASTER_CEILING);
+
+    // Full dynamic pitch & gain range maps across the tuned `7.0..=13.5 m/s` Bouncy band:
+    // `7.0 < 10.25 < 13.5`, and speeds above `13.5` saturate identically to `13.5`.
+    let render_at = |speed: f32| {
+        let mut tr = AudioTrack::with_seed(30, 42).with_physics(PhysicsProfile::Bouncy);
+        tr.mix_frame_events(0, &[bounce(0, "demon_katana", speed)], 6.0);
+        tr.samples().to_vec()
+    };
+    let s_low = render_at(7.0);
+    let s_mid = render_at(10.25);
+    let s_hi = render_at(13.5);
+    let s_over = render_at(18.0);
+    assert!(
+        peak(&s_mid) > peak(&s_low) * 1.15 && peak(&s_hi) > peak(&s_mid) * 1.15,
+        "WallClack gain should expand across 7.0..=13.5 m/s (low={}, mid={}, hi={})",
+        peak(&s_low),
+        peak(&s_mid),
+        peak(&s_hi)
+    );
+    assert_eq!(
+        s_hi, s_over,
+        "WallClack intensity should saturate at the 13.5 m/s Bouncy cap"
+    );
 }
 
 #[test]

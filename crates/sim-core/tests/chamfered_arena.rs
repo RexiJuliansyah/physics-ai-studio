@@ -418,8 +418,8 @@ fn chamfered_bouncy_stress_stays_inside_all_eight_half_planes_and_avoids_floor_p
                 );
                 let spd = body.velocity[0].hypot(body.velocity[1]);
                 assert!(
-                    spd <= 18.02,
-                    "speed {spd} exceeded 18.0 m/s cap for {} on seed {seed}",
+                    spd <= 13.52,
+                    "speed {spd} exceeded 13.5 m/s cap for {} on seed {seed}",
                     body.id
                 );
                 let r = radii.get(&body.id).copied().unwrap_or(0.5);

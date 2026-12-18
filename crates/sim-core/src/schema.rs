@@ -209,7 +209,7 @@ impl std::fmt::Display for ArenaPreset {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PhysicsProfile {
-    /// High-restitution elastic profile (default): crisp rebounds, low damping, `9.0..=18.0 m/s`
+    /// High-restitution elastic profile (default): crisp rebounds, low damping, `7.0..=13.5 m/s`
     /// speed band, elastic body-to-body separation, and anti-gliding shallow-angle deflection.
     #[default]
     Bouncy,

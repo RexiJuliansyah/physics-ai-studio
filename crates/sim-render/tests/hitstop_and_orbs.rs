@@ -24,15 +24,19 @@ use sim_core::{
     WeaponArchetype, build_duel_match, build_duel_match_with_arena, chamfered_square_inner_params,
     chamfered_square_world_vertices, starter_weapon_catalog,
 };
+use sim_render::fx::MAX_ORB_TRAIL_SAMPLES;
 use sim_render::hitstop::{
     HEAVY_HIT_DAMAGE, HEAVY_HIT_REL_SPEED, HitstopTier, build_expanded_timeline,
     classify_tick_hitstop, plan_match_hitstop,
 };
 use sim_render::palette::{
-    LinearColor, ORB_CORE_BLACK, orb_palette_for_weapon, orb_palette_from_hex,
+    HP_PILL_BG, LinearColor, ORB_CORE_BLACK, orb_palette_for_weapon, orb_palette_from_hex,
     resolve_contestant_orb_palettes, starter_orb_palette_table,
 };
-use sim_render::scene::{ULTIMATE_BANNER_Y_16X9, weapon_visual_length};
+use sim_render::scene::{
+    SHORTS_HUD_CARD_GAP, SHORTS_HUD_MARGIN_X, ULTIMATE_BANNER_Y_16X9, WIDESCREEN_HUD_CARD_GAP,
+    WIDESCREEN_HUD_PAD, hud_card_layout, weapon_visual_length,
+};
 use sim_render::{
     AnnouncerSpec, AnnouncerTrack, AspectRatio, AudioTrack, Camera2D, FxState, OffscreenRenderer,
     RenderConfig, RenderTheme, SAMPLES_PER_TICK,
@@ -677,7 +681,7 @@ fn match_17_hitstop_plan_preserves_golden_hashes_and_reports_stats()
     );
     assert_eq!(
         hash,
-        "04c66dcb63af8d3ef0a8358d29f3afe6ad8ce63ca6edd900479ded619ab20738"
+        "fc56f3add24b77bec65f4ad66ae8621ebc5a8d24a2e0814fac88bae8a6dbdda3"
     );
     assert_eq!(timeline.stats.ko_events, 1);
     assert!(timeline.stats.parry_events > 0);
@@ -702,6 +706,561 @@ fn match_17_hitstop_plan_preserves_golden_hashes_and_reports_stats()
         classic_hash,
         "1650a2ed0bb72664d48727563e92ff841990c36c7b9bd4864a0815ed3fd5b8ae"
     );
+
+    Ok(())
+}
+
+#[test]
+fn parry_event_omits_floating_text_while_keeping_sparks_sfx_hitstop_and_stats()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    snap.tick = 15;
+    snap.stats.total_parries = 0;
+    let parry_events = vec![
+        SimEvent::Parry {
+            tick: 15,
+            first_id: String::from("demon_katana"),
+            second_id: String::from("dragon_slayer"),
+            position: [0.0, 0.5],
+            impact_speed: 11.5,
+        },
+        SimEvent::Parry {
+            tick: 15,
+            first_id: String::from("demon_katana"),
+            second_id: String::from("dragon_slayer"),
+            position: [0.2, 0.6],
+            impact_speed: 12.0,
+        },
+    ];
+    snap.events.clone_from(&parry_events);
+
+    let trigger = classify_tick_hitstop(None, &snap);
+    assert_eq!(trigger.tier, HitstopTier::Parry);
+    assert_eq!(trigger.tier.target_frames(), 3);
+
+    let mut fx = FxState::default();
+    fx.update_with_contestants_and_hitstop(&snap, &cfg.contestants, trigger);
+    assert!(
+        fx.callouts.is_empty(),
+        "parry events must not spawn floating `PARRY!` text, got {:?}",
+        fx.callouts
+    );
+    assert!(
+        fx.rings.iter().any(|r| r.is_gold),
+        "parry must retain golden shockwave ring"
+    );
+    assert!(
+        fx.particles.len() >= 10,
+        "parry must retain directional metallic sparks (got {})",
+        fx.particles.len()
+    );
+
+    let mut audio = AudioTrack::with_seed(30, 7);
+    audio.mix_frame_events(0, &parry_events, 6.0);
+    let audio_peak = audio
+        .samples()
+        .iter()
+        .copied()
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        audio_peak > 0.1,
+        "parry SFX must still play cleanly (peak={audio_peak})"
+    );
+
+    // Bottom stats plaque (`TIME | PARRY | HITS`) still updates when `total_parries` changes.
+    let render_cfg =
+        RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Colosseum);
+    let (w, _h) = render_cfg.dimensions();
+    let stride = usize::try_from(w)?;
+    let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+    let f0 = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+        .to_vec();
+    snap.stats.total_parries = 7;
+    let f7 = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+        .to_vec();
+    let mut diff_px = 0_usize;
+    for y in 1418..1464_usize {
+        for x in 380..700_usize {
+            let i = (y * stride + x) * 4;
+            if f0[i..i + 3] != f7[i..i + 3] {
+                diff_px += 1;
+            }
+        }
+    }
+    assert!(
+        diff_px >= 20,
+        "bottom stats plaque PARRY counter must still update (diff_px={diff_px})"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn diegetic_hp_stays_jitter_free_during_hitstop_with_dark_pill_hidden_on_ko()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert!(
+        (0.55..=0.62).contains(&HP_PILL_BG[3]),
+        "HP_PILL_BG alpha must be in 0.55..=0.62, got {}",
+        HP_PILL_BG[3]
+    );
+
+    let cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    snap.tick = 30;
+    let victim_pos = [1.2_f32, 0.5_f32];
+    let victim_r = cfg
+        .contestants
+        .iter()
+        .find(|c| c.id == "dragon_slayer")
+        .ok_or("missing dragon_slayer")?
+        .weapon
+        .body_radius;
+    for body in &mut snap.bodies {
+        if body.id == "dragon_slayer" {
+            body.position = victim_pos;
+            body.velocity = [0.0, 0.0];
+            body.weapon_angle = std::f32::consts::FRAC_PI_2;
+            body.hp = body.max_hp;
+            body.eliminated = false;
+        } else {
+            body.position = [-3.0, 2.0];
+            body.velocity = [0.0, 0.0];
+            body.weapon_angle = std::f32::consts::FRAC_PI_2;
+            body.eliminated = true;
+            body.hp = 0.0;
+        }
+    }
+
+    let render_cfg =
+        RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Colosseum);
+    let (w, h) = render_cfg.dimensions();
+    let stride = usize::try_from(w)?;
+    let h_u = usize::try_from(h)?;
+    let cam = Camera2D::fit_arena(render_cfg, &cfg.arena);
+    let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+
+    let mut fx = FxState::default();
+    let trigger = sim_render::hitstop::HitstopTrigger {
+        tier: HitstopTier::Heavy,
+        victim_id: Some(String::from("dragon_slayer")),
+        impact_dir: [1.0, 0.0],
+        ..Default::default()
+    };
+    fx.update_with_contestants_and_hitstop(&snap, &cfg.contestants, trigger);
+    // Isolate victim jitter from camera motion, sparks, and scale-pop.
+    fx.camera_punch_px = [0.0, 0.0];
+    fx.camera_zoom_mult = 1.0;
+    fx.shake_intensity = 0.0;
+    fx.hit_flash_by_runner.clear();
+    fx.particles.clear();
+    fx.rings.clear();
+
+    let j0 = fx.victim_jitter_px("dragon_slayer");
+    assert!(
+        j0[0].abs() >= 2.0,
+        "expected strong horizontal victim jitter on frame 0, got {j0:?}"
+    );
+    let f0 = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+        .to_vec();
+
+    fx.step_hitstop_hold();
+    let j1 = fx.victim_jitter_px("dragon_slayer");
+    assert!(
+        (j1[0] - j0[0]).abs() >= 4.0,
+        "expected victim jitter to flip across hitstop frames: j0={j0:?}, j1={j1:?}"
+    );
+    let f1 = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?
+        .to_vec();
+
+    // Confirm victim orb itself moved between f0 and f1.
+    let vc = cam.world_to_screen_px(victim_pos);
+    let mut orb_diff = 0_usize;
+    for y in ((vc[1] - 55.0) as usize)..((vc[1] + 55.0) as usize) {
+        for x in ((vc[0] - 60.0) as usize)..((vc[0] + 60.0) as usize) {
+            let i = (y * stride + x) * 4;
+            if f0[i..i + 3] != f1[i..i + 3] {
+                orb_diff += 1;
+            }
+        }
+    }
+    assert!(
+        orb_diff >= 100,
+        "victim orb must visibly jitter during hitstop (orb_diff={orb_diff})"
+    );
+
+    // HP digits beneath victim must remain locked at the exact same pixel positions.
+    let rim_y = cam.world_to_screen_px([victim_pos[0], victim_pos[1] - victim_r - 0.09])[1];
+    let bx0 = (vc[0] - 85.0).max(0.0) as usize;
+    let bx1 = ((vc[0] + 85.0) as usize).min(stride);
+    let by0 = (rim_y + 12.0).max(0.0) as usize;
+    let by1 = ((rim_y + 68.0) as usize).min(h_u);
+    let is_hp_green = |r: u8, g: u8, b: u8| -> bool {
+        g >= 150 && g > r.saturating_add(40) && g > b.saturating_add(40)
+    };
+    let mut green_f0 = Vec::new();
+    let mut green_f1 = Vec::new();
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let i = (y * stride + x) * 4;
+            if is_hp_green(f0[i], f0[i + 1], f0[i + 2]) {
+                green_f0.push((x, y));
+            }
+            if is_hp_green(f1[i], f1[i + 1], f1[i + 2]) {
+                green_f1.push((x, y));
+            }
+        }
+    }
+    assert!(
+        green_f0.len() >= 150,
+        "expected enlarged green diegetic HP digits (found {})",
+        green_f0.len()
+    );
+    assert_eq!(
+        green_f0, green_f1,
+        "diegetic HP digits must stay completely jitter-free during hitstop"
+    );
+
+    // Dark pill backdrop exists when alive and disappears cleanly on KO.
+    let mut snap_ko = snap.clone();
+    for body in &mut snap_ko.bodies {
+        if body.id == "dragon_slayer" {
+            body.eliminated = true;
+            body.hp = 0.0;
+        }
+    }
+    let fx_idle = FxState::default();
+    let f_alive = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx_idle)?
+        .to_vec();
+    let f_ko = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap_ko, &fx_idle)?
+        .to_vec();
+    let mut pill_backdrop_px = 0_usize;
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let i = (y * stride + x) * 4;
+            let [ar, ag, ab] = [f_alive[i], f_alive[i + 1], f_alive[i + 2]];
+            let kr = f_ko[i];
+            if !is_hp_green(ar, ag, ab) && ar >= 55 && kr.saturating_sub(ar) >= 35 {
+                pill_backdrop_px += 1;
+            }
+        }
+    }
+    assert!(
+        pill_backdrop_px >= 1_500,
+        "expected soft dark pill backdrop behind diegetic HP (found {pill_backdrop_px} px)"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn top_hud_cards_render_static_hp_readout_in_9x16_and_16x9()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    cfg.rules.ultimates_enabled = true;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let base_snap = world.snapshot();
+    let fx = FxState::default();
+
+    let is_charcoal = |r: u8, g: u8, b: u8| -> bool { r <= 50 && g <= 45 && b <= 40 };
+    let is_parchment =
+        |r: u8, g: u8, b: u8| -> bool { r >= 195 && g >= 165 && b >= 115 && r > g && g > b };
+
+    for aspect in [AspectRatio::Vertical9x16, AspectRatio::Widescreen16x9] {
+        let render_cfg = RenderConfig::new(aspect).with_theme(RenderTheme::Colosseum);
+        let (w, _h) = render_cfg.dimensions();
+        let stride = usize::try_from(w)?;
+        let cam = Camera2D::fit_arena(render_cfg, &cfg.arena);
+        let (card_x, card_w, card_y, card_h, row_y0, row_y1, suffix_w, full_w) = match aspect {
+            AspectRatio::Vertical9x16 => {
+                let cw = (w as f32 - SHORTS_HUD_MARGIN_X * 2.0 - SHORTS_HUD_CARD_GAP) * 0.5;
+                (
+                    SHORTS_HUD_MARGIN_X,
+                    cw,
+                    274.0_f32,
+                    172.0_f32,
+                    362_usize,
+                    386_usize,
+                    48.0_f32,
+                    92.0_f32,
+                )
+            }
+            AspectRatio::Widescreen16x9 => {
+                let cw = (w as f32 - WIDESCREEN_HUD_PAD * 2.0 - WIDESCREEN_HUD_CARD_GAP) * 0.5;
+                (
+                    WIDESCREEN_HUD_PAD,
+                    cw,
+                    8.0_f32,
+                    98.0_f32,
+                    60_usize,
+                    76_usize,
+                    36.0_f32,
+                    72.0_f32,
+                )
+            }
+        };
+        let layout = hud_card_layout(cam, card_x, card_w, card_y, card_h, 0, 2);
+        let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+
+        let mut render_hp = |hp: f32, elim: bool| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let mut s = base_snap.clone();
+            for b in &mut s.bodies {
+                b.ultimate_enabled = true;
+                if b.id == "demon_katana" {
+                    b.hp = hp;
+                    b.eliminated = elim;
+                }
+            }
+            Ok(renderer
+                .render_frame(&cfg.arena, &cfg.contestants, &s, &fx)?
+                .to_vec())
+        };
+
+        let f_195 = render_hp(195.0, false)?;
+        let f_007 = render_hp(7.0, false)?;
+        let f_ko = render_hp(0.0, true)?;
+
+        let rx0 = (layout.content_right - full_w) as usize;
+        let rx_mid = (layout.content_right - suffix_w) as usize;
+        let rx1 = layout.content_right as usize;
+
+        let mut charcoal = 0_usize;
+        let mut parchment = 0_usize;
+        let mut cur_diff = 0_usize;
+        for y in row_y0..row_y1 {
+            for x in rx0..rx1 {
+                let i = (y * stride + x) * 4;
+                if is_charcoal(f_195[i], f_195[i + 1], f_195[i + 2]) {
+                    charcoal += 1;
+                }
+                if is_parchment(f_195[i], f_195[i + 1], f_195[i + 2]) {
+                    parchment += 1;
+                }
+                if x < rx_mid && f_195[i..i + 3] != f_007[i..i + 3] {
+                    cur_diff += 1;
+                }
+            }
+        }
+        assert!(
+            charcoal >= 25 && parchment >= 100,
+            "{aspect:?} top HUD card must render dark `cur/max` HP digits over parchment (charcoal={charcoal}, parchment={parchment})"
+        );
+        assert!(
+            cur_diff >= 15,
+            "{aspect:?} static HUD HP text must update when HP changes 195 -> 7 (cur_diff={cur_diff})"
+        );
+        // Suffix (`/195`) remains right-aligned and fixed when HP changes 195 -> 7 -> 0.
+        let mut ko_diff = 0_usize;
+        for y in row_y0..row_y1 {
+            for x in rx_mid..rx1 {
+                let i = (y * stride + x) * 4;
+                assert_eq!(
+                    f_195[i..i + 3],
+                    f_007[i..i + 3],
+                    "{aspect:?} `/max` suffix shifted at ({x}, {y})"
+                );
+                assert_eq!(
+                    f_195[i..i + 3],
+                    f_ko[i..i + 3],
+                    "{aspect:?} `/max` suffix shifted on KO at ({x}, {y})"
+                );
+            }
+            for x in rx0..rx_mid {
+                let i = (y * stride + x) * 4;
+                if f_007[i..i + 3] != f_ko[i..i + 3] {
+                    ko_diff += 1;
+                }
+            }
+        }
+        assert!(
+            ko_diff >= 4,
+            "{aspect:?} static HUD HP must update 7 -> 0 on KO (ko_diff={ko_diff})"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn orb_motion_trail_renders_smoothly_and_skips_duplicates_during_hitstop()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert!((4..=5).contains(&MAX_ORB_TRAIL_SAMPLES));
+    let cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    for b in &mut snap.bodies {
+        b.weapon_angle = std::f32::consts::FRAC_PI_2;
+        if b.id == "dragon_slayer" {
+            b.position = [3.5, 3.0];
+            b.eliminated = true;
+            b.hp = 0.0;
+        }
+    }
+
+    let mut fx = FxState::default();
+    for (idx, x) in [-3.0_f32, -2.6, -2.2, -1.8, -1.4, -1.0].iter().enumerate() {
+        snap.tick = (idx as u64) + 1;
+        if let Some(k) = snap.bodies.iter_mut().find(|b| b.id == "demon_katana") {
+            k.position = [*x, 0.0];
+        }
+        fx.update_with_contestants(&snap, &cfg.contestants);
+    }
+    let trail_before = fx
+        .orb_trails
+        .get("demon_katana")
+        .ok_or("missing demon_katana orb trail")?
+        .clone();
+    assert_eq!(trail_before.len(), MAX_ORB_TRAIL_SAMPLES);
+    assert_eq!(trail_before.back().copied(), Some([-1.0, 0.0]));
+
+    // Trigger hitstop & step hold frames + a `sim-core` skipped physics tick: zero duplicates.
+    snap.tick = 7;
+    snap.hit_stop_ticks = 2;
+    fx.update_with_contestants_and_hitstop(
+        &snap,
+        &cfg.contestants,
+        sim_render::hitstop::HitstopTrigger {
+            tier: HitstopTier::Normal,
+            victim_id: None,
+            impact_dir: [1.0, 0.0],
+            ..Default::default()
+        },
+    );
+    let trail_at_hitstop = fx.orb_trails["demon_katana"].clone();
+    fx.step_hitstop_hold();
+    fx.step_hitstop_hold();
+    snap.tick = 8;
+    snap.hit_stop_ticks = 1;
+    fx.update_with_contestants(&snap, &cfg.contestants);
+    assert_eq!(
+        fx.orb_trails["demon_katana"], trail_at_hitstop,
+        "orb trail must not append duplicate samples during hitstop holds or sim-core freeze ticks"
+    );
+
+    // Render moving orb vs stationary orb at `[-1.0, 0.0]` and confirm subtle cyan tint behind orb.
+    let render_cfg =
+        RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Colosseum);
+    let (w, _h) = render_cfg.dimensions();
+    let stride = usize::try_from(w)?;
+    let cam = Camera2D::fit_arena(render_cfg, &cfg.arena);
+    let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+    let mut fx_render = FxState::default();
+    fx_render
+        .orb_trails
+        .insert(String::from("demon_katana"), trail_before);
+    let fx_empty = FxState::default();
+    let f_trail = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx_render)?
+        .to_vec();
+    let f_bare = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx_empty)?
+        .to_vec();
+    let pt = cam.world_to_screen_px([-1.85, 0.0]);
+    let i = ((pt[1].round() as usize) * stride + (pt[0].round() as usize)) * 4;
+    let delta_b = f_trail[i + 2].saturating_sub(f_bare[i + 2]);
+    assert!(
+        (8..=80).contains(&delta_b),
+        "orb motion trail must leave a subtle fighter-colored tint behind the orb (bare={:?}, trail={:?})",
+        &f_bare[i..i + 3],
+        &f_trail[i..i + 3]
+    );
+
+    // At realistic tuned Bouncy cruising speed (`9.6 m/s` = `0.16 m/tick`), the 5-sample trail
+    // must still visibly protrude behind the orb's ink rim (`body_r + 0.09 = 0.64 m`).
+    snap.hit_stop_ticks = 0;
+    let mut fx_cruise = FxState::default();
+    for step in 0..5_u64 {
+        snap.tick = 20 + step;
+        if let Some(k) = snap.bodies.iter_mut().find(|b| b.id == "demon_katana") {
+            k.position = [-1.64 + (step as f32) * 0.16, 0.0];
+        }
+        fx_cruise.update_with_contestants(&snap, &cfg.contestants);
+    }
+    let f_cruise = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx_cruise)?
+        .to_vec();
+    let f_cruise_bare = renderer
+        .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx_empty)?
+        .to_vec();
+    let cp = cam.world_to_screen_px([-1.0 - 0.85, 0.0]);
+    let ci = ((cp[1].round() as usize) * stride + (cp[0].round() as usize)) * 4;
+    let cruise_delta_b = f_cruise[ci + 2].saturating_sub(f_cruise_bare[ci + 2]);
+    assert!(
+        (8..=80).contains(&cruise_delta_b),
+        "orb trail at 9.6 m/s must visibly protrude behind orb rim (bare={:?}, trail={:?})",
+        &f_cruise_bare[ci..ci + 3],
+        &f_cruise[ci..ci + 3]
+    );
+
+    // Eliminated fighter's orb trail is pruned.
+    if let Some(k) = snap.bodies.iter_mut().find(|b| b.id == "demon_katana") {
+        k.eliminated = true;
+        k.hp = 0.0;
+    }
+    snap.tick = 9;
+    fx.update_with_contestants(&snap, &cfg.contestants);
+    assert!(
+        !fx.orb_trails.contains_key("demon_katana"),
+        "eliminated orb trail must be cleared"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn spawn_pit_locations_render_clean_floor_without_dark_circles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    // Hide both fighters so only the bare arena floor is rendered.
+    for body in &mut snap.bodies {
+        body.eliminated = true;
+        body.hp = 0.0;
+    }
+    let spawn_centers: Vec<[f32; 2]> = cfg
+        .arena
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.prefab, sim_core::PrefabKind::StoneSpawnPit { .. }))
+        .filter_map(|n| snap.prefabs.iter().find(|p| p.id == n.id))
+        .map(|p| p.position)
+        .collect();
+    assert_eq!(spawn_centers.len(), 2);
+
+    let render_cfg =
+        RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Colosseum);
+    let (w, _h) = render_cfg.dimensions();
+    let stride = usize::try_from(w)?;
+    let cam = Camera2D::fit_arena(render_cfg, &cfg.arena);
+    let mut renderer = OffscreenRenderer::try_new(render_cfg)?;
+    let rgba = renderer.render_frame(&cfg.arena, &cfg.contestants, &snap, &FxState::default())?;
+
+    let sample = |world_pt: [f32; 2]| -> [u8; 3] {
+        let px = cam.world_to_screen_px(world_pt);
+        let i = ((px[1].round() as usize) * stride + (px[0].round() as usize)) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    };
+
+    for center in spawn_centers {
+        let pit_px = sample(center);
+        let nearby_floor = sample([center[0], center[1] + 2.0]);
+        assert!(
+            pit_px[0].abs_diff(nearby_floor[0]) <= 18
+                && pit_px[1].abs_diff(nearby_floor[1]) <= 18
+                && pit_px[2].abs_diff(nearby_floor[2]) <= 18,
+            "spawn pit at {center:?} must match clean sandstone floor without dark circle (pit={pit_px:?}, floor={nearby_floor:?})"
+        );
+    }
 
     Ok(())
 }

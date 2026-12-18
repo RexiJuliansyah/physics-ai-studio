@@ -12,6 +12,8 @@ use crate::palette::{
 
 /// Maximum historical weapon samples retained per runner for 2D arc slash trails.
 pub const MAX_TRAIL_SAMPLES: usize = 7;
+/// Maximum historical orb body centers retained per runner for subtle low-opacity motion trails.
+pub const MAX_ORB_TRAIL_SAMPLES: usize = 5;
 /// Maximum historical positions retained per active projectile for short non-neon trails.
 pub const MAX_PROJECTILE_TRAIL_SAMPLES: usize = 5;
 
@@ -129,18 +131,16 @@ pub struct ShockRing {
     pub accent_color: Option<LinearColor>,
 }
 
-/// Visual style category for floating manga callouts (`PARRY!`, `-18`, `KO!`).
+/// Visual style category for floating manga callouts (`-18`, `KO!`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalloutKind {
-    /// Golden metallic clash banner (`PARRY!`).
-    Parry,
     /// Floating damage number (`-18`).
     Damage,
     /// High-priority knockout callout (`KO!`).
     Ko,
 }
 
-/// Floating manga-style callout banner (`PARRY!`, `-18`, `KO!`).
+/// Floating manga-style callout banner (`-18`, `KO!`).
 #[derive(Debug, Clone)]
 pub struct Callout {
     /// Primary text to display.
@@ -170,6 +170,8 @@ pub struct FxState {
     pub callouts: Vec<Callout>,
     /// Per-runner historical weapon poses for semi-transparent 2D arc slash trails (`BTreeMap` for determinism).
     pub weapon_trails: BTreeMap<String, VecDeque<WeaponTrailSample>>,
+    /// Per-runner historical orb centers for short, low-opacity body motion trails (`BTreeMap` for determinism).
+    pub orb_trails: BTreeMap<String, VecDeque<[f32; 2]>>,
     /// Per-projectile historical positions for short flat 2D trails (`BTreeMap` for determinism).
     pub projectile_trails: BTreeMap<u64, VecDeque<[f32; 2]>>,
     /// Per-runner initial baselines and live weapon spin speed (`BTreeMap` for determinism).
@@ -190,8 +192,6 @@ pub struct FxState {
     hitstop: Option<ActiveHitstop>,
     /// Previous simulation tick's `hit_stop_ticks` (detects `sim-core`'s built-in skipped physics ticks).
     prev_sim_hit_stop_ticks: u32,
-    /// Last `(tick, world_pos)` where a `PARRY!` callout spawned for spatial/temporal anti-spam.
-    last_parry_callout: Option<(u64, [f32; 2])>,
 }
 
 impl Default for FxState {
@@ -202,6 +202,7 @@ impl Default for FxState {
             rings: Vec::new(),
             callouts: Vec::new(),
             weapon_trails: BTreeMap::new(),
+            orb_trails: BTreeMap::new(),
             projectile_trails: BTreeMap::new(),
             runner_baselines: BTreeMap::new(),
             hit_flash_by_runner: BTreeMap::new(),
@@ -212,7 +213,6 @@ impl Default for FxState {
             ko_banner: None,
             hitstop: None,
             prev_sim_hit_stop_ticks: 0,
-            last_parry_callout: None,
         }
     }
 }
@@ -220,8 +220,6 @@ impl Default for FxState {
 const MAX_CRACKS: usize = 48;
 const MAX_PARTICLES: usize = 360;
 const MAX_CALLOUTS: usize = 8;
-const PARRY_CALLOUT_COOLDOWN_TICKS: u64 = 8;
-const PARRY_CALLOUT_COOLDOWN_RADIUS_M: f32 = 1.4;
 const CALLOUT_BOX_MARGIN_M: f32 = 0.14;
 
 /// Resolves the concise uppercase Ultimate HUD effect label for a contestant,
@@ -441,6 +439,7 @@ impl FxState {
 
             if body.eliminated {
                 self.weapon_trails.remove(&body.id);
+                self.orb_trails.remove(&body.id);
                 continue;
             }
             let trail = self.weapon_trails.entry(body.id.clone()).or_default();
@@ -452,6 +451,13 @@ impl FxState {
                 });
                 while trail.len() > MAX_TRAIL_SAMPLES {
                     trail.pop_front();
+                }
+            }
+            let orb_trail = self.orb_trails.entry(body.id.clone()).or_default();
+            if !freeze_trails || orb_trail.is_empty() {
+                orb_trail.push_back(body.position);
+                while orb_trail.len() > MAX_ORB_TRAIL_SAMPLES {
+                    orb_trail.pop_front();
                 }
             }
         }
@@ -632,20 +638,6 @@ impl FxState {
                     is_gold: true,
                     accent_color: None,
                 });
-                let suppress_parry = self.last_parry_callout.is_some_and(|(tick, last_pos)| {
-                    let dt = snapshot.tick.saturating_sub(tick);
-                    let dist = (position[0] - last_pos[0]).hypot(position[1] - last_pos[1]);
-                    dt < PARRY_CALLOUT_COOLDOWN_TICKS && dist < PARRY_CALLOUT_COOLDOWN_RADIUS_M
-                });
-                if !suppress_parry {
-                    self.last_parry_callout = Some((snapshot.tick, *position));
-                    self.push_callout_non_overlapping(
-                        String::from("PARRY!"),
-                        [position[0], position[1] + 0.85],
-                        26,
-                        CalloutKind::Parry,
-                    );
-                }
             }
             SimEvent::Impact {
                 attacker_id,
@@ -996,7 +988,7 @@ impl FxState {
     }
 
     /// Deterministically separates newly spawned callouts using AABB bounding-box overlap checks
-    /// so concurrent `PARRY!` and `-DMG` labels stack cleanly without overlapping.
+    /// so concurrent `-DMG` and `KO!` labels stack cleanly without overlapping.
     fn push_callout_non_overlapping(
         &mut self,
         text: String,
@@ -1076,7 +1068,6 @@ fn body_dir_or(snap: &RenderSnapshot, from_id: &str, to_id: &str, fallback: [f32
 fn estimate_callout_half_extents(text: &str, kind: CalloutKind) -> [f32; 2] {
     let chars = text.chars().count() as f32;
     match kind {
-        CalloutKind::Parry => [(chars * 0.15 + 0.25).clamp(1.1, 2.0), 0.44],
         CalloutKind::Damage => [(chars * 0.13 + 0.20).clamp(0.55, 1.3), 0.38],
         CalloutKind::Ko => [1.25, 0.58],
     }

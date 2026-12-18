@@ -1,6 +1,6 @@
 //! Zero-`unsafe` 2D vector mesh builder for cel-shaded geometry, particles, and crisp HUD glyphs.
 
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use sim_core::WeaponArchetype;
 
@@ -989,6 +989,185 @@ impl MeshBuilder {
         let center_px = cam.world_to_screen_px(center_m);
         let radius_px = cam.meters_to_px(radius_m);
         self.push_screen_circle(cam, center_px, radius_px, segments, color);
+    }
+
+    /// Draws a seam-free filled horizontal capsule (pill) in screen pixels using a single triangle
+    /// fan so semi-transparent colors blend with uniform alpha across the entire surface.
+    pub fn push_screen_pill(
+        &mut self,
+        cam: Camera2D,
+        center_px: [f32; 2],
+        width_px: f32,
+        height_px: f32,
+        color: LinearColor,
+    ) {
+        if width_px <= 0.0 || height_px <= 0.0 {
+            return;
+        }
+        let radius = (height_px * 0.5).min(width_px * 0.5);
+        let half_flat = (width_px * 0.5 - radius).max(0.0);
+        let arc_segs: u16 = 10;
+        let center_idx = self.push_ndc_vertex(cam.screen_px_to_ndc(center_px), color);
+        let first_idx = self.vertex_count;
+        for side in 0..2_u16 {
+            let (cap_cx, start_angle) = if side == 0 {
+                (center_px[0] + half_flat, -FRAC_PI_2)
+            } else {
+                (center_px[0] - half_flat, FRAC_PI_2)
+            };
+            for step in 0..=arc_segs {
+                let angle = start_angle + (f32::from(step) / f32::from(arc_segs)) * PI;
+                let pt = [
+                    cap_cx + angle.cos() * radius,
+                    center_px[1] + angle.sin() * radius,
+                ];
+                self.push_ndc_vertex(cam.screen_px_to_ndc(pt), color);
+            }
+        }
+        let total = u32::from(arc_segs + 1) * 2;
+        for i in 0..total {
+            let next = (i + 1) % total;
+            self.push_triangle(center_idx, first_idx + i, first_idx + next);
+        }
+    }
+
+    /// Draws a hollow horizontal capsule (pill) outline ring strictly outside `(width_px, height_px)`
+    /// so translucent interiors rendered by [`Self::push_screen_pill`] are never double-darkened.
+    pub fn push_screen_pill_outline(
+        &mut self,
+        cam: Camera2D,
+        center_px: [f32; 2],
+        width_px: f32,
+        height_px: f32,
+        thickness_px: f32,
+        color: LinearColor,
+    ) {
+        if width_px <= 0.0 || height_px <= 0.0 || thickness_px <= 0.0 {
+            return;
+        }
+        let r_in = (height_px * 0.5).min(width_px * 0.5);
+        let r_out = r_in + thickness_px;
+        let half_flat = (width_px * 0.5 - r_in).max(0.0);
+        let arc_segs: u16 = 10;
+        let first_idx = self.vertex_count;
+        for side in 0..2_u16 {
+            let (cap_cx, start_angle) = if side == 0 {
+                (center_px[0] + half_flat, -FRAC_PI_2)
+            } else {
+                (center_px[0] - half_flat, FRAC_PI_2)
+            };
+            for step in 0..=arc_segs {
+                let angle = start_angle + (f32::from(step) / f32::from(arc_segs)) * PI;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let inner = [cap_cx + cos_a * r_in, center_px[1] + sin_a * r_in];
+                let outer = [cap_cx + cos_a * r_out, center_px[1] + sin_a * r_out];
+                self.push_ndc_vertex(cam.screen_px_to_ndc(inner), color);
+                self.push_ndc_vertex(cam.screen_px_to_ndc(outer), color);
+            }
+        }
+        let total = u32::from(arc_segs + 1) * 2;
+        for i in 0..total {
+            let next = (i + 1) % total;
+            let i0 = first_idx + i * 2;
+            let i1 = i0 + 1;
+            let n0 = first_idx + next * 2;
+            let n1 = n0 + 1;
+            self.push_triangle(i0, i1, n0);
+            self.push_triangle(i1, n1, n0);
+        }
+    }
+
+    /// Draws a smooth, non-overlapping tapered ribbon in world meters fading from alpha `0.0` at
+    /// `points[0]` (oldest tail) to `head_color[3]` at the newest sample.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn push_world_tapered_trail(
+        &mut self,
+        cam: Camera2D,
+        points: &[[f32; 2]],
+        tail_radius_m: f32,
+        head_radius_m: f32,
+        head_color: LinearColor,
+    ) {
+        if points.len() < 2 || head_color[3] <= 0.0 || head_radius_m <= 0.0 {
+            return;
+        }
+        let mut clean: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+        let mut cum_lens: Vec<f32> = Vec::with_capacity(points.len());
+        let mut path_len = 0.0_f32;
+        for &pt in points {
+            if let Some(&prev) = clean.last() {
+                let seg = (pt[0] - prev[0]).hypot(pt[1] - prev[1]);
+                if seg < 1e-3 {
+                    continue;
+                }
+                path_len += seg;
+            }
+            clean.push(pt);
+            cum_lens.push(path_len);
+        }
+        if clean.len() < 2 || path_len < 0.04 {
+            return;
+        }
+
+        let unit = |a: [f32; 2], b: [f32; 2]| -> [f32; 2] {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = dx.hypot(dy);
+            if len > 1e-5 {
+                [dx / len, dy / len]
+            } else {
+                [1.0, 0.0]
+            }
+        };
+
+        // Ramp alpha across the exposed portion behind the orb rim (`head_radius_m`) so the fade
+        // reaches full `head_color[3]` right where the trail emerges from behind the opaque orb.
+        let exposed_len = (path_len - head_radius_m).max(path_len * 0.35).max(1e-4);
+        let first_idx = self.vertex_count;
+        let last = clean.len() - 1;
+        for (i, &pt) in clean.iter().enumerate() {
+            let tangent = match (i > 0, i < last) {
+                (false, true) => unit(pt, clean.get(i + 1).copied().unwrap_or(pt)),
+                (true, false) => unit(clean.get(i - 1).copied().unwrap_or(pt), pt),
+                (true, true) => {
+                    let prev_dir = unit(clean.get(i - 1).copied().unwrap_or(pt), pt);
+                    let next_dir = unit(pt, clean.get(i + 1).copied().unwrap_or(pt));
+                    let sum = [prev_dir[0] + next_dir[0], prev_dir[1] + next_dir[1]];
+                    let sum_len = sum[0].hypot(sum[1]);
+                    if sum_len > 1e-3 {
+                        [sum[0] / sum_len, sum[1] / sum_len]
+                    } else {
+                        next_dir
+                    }
+                }
+                (false, false) => [1.0, 0.0],
+            };
+            let normal = [-tangent[1], tangent[0]];
+            let dist = cum_lens.get(i).copied().unwrap_or(0.0);
+            let frac = (dist / path_len).clamp(0.0, 1.0);
+            let alpha_t = (dist / exposed_len).clamp(0.0, 1.0);
+            let radius = (head_radius_m - tail_radius_m).mul_add(frac, tail_radius_m);
+            let col = [
+                head_color[0],
+                head_color[1],
+                head_color[2],
+                head_color[3] * alpha_t,
+            ];
+            let left = [pt[0] + normal[0] * radius, pt[1] + normal[1] * radius];
+            let right = [pt[0] - normal[0] * radius, pt[1] - normal[1] * radius];
+            self.push_ndc_vertex(cam.world_to_ndc(left), col);
+            self.push_ndc_vertex(cam.world_to_ndc(right), col);
+        }
+
+        let seg_count = u32::try_from(last).unwrap_or(0);
+        for i in 0..seg_count {
+            let a = first_idx + i * 2;
+            let b = a + 1;
+            let c = a + 2;
+            let d = a + 3;
+            self.push_triangle(a, b, c);
+            self.push_triangle(b, d, c);
+        }
     }
 
     /// Draws a filled regular N-gon in world meters (`+Y` up) with vertices starting at `start_angle_rad`.

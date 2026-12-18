@@ -16,15 +16,16 @@ use crate::palette::{
     ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
     ARENA_IRON_HIGHLIGHT, ARENA_STONE_BASE, ARENA_STONE_LIGHT, ARENA_STONE_SHADOW, BADGE_ELIM_RED,
     BADGE_WIN_GREEN, BG_SANDSTONE_DARK, BG_SANDSTONE_LIGHT, BG_SANDSTONE_MED, BORDER_SUBTLE,
-    BRONZE_BORDER, ERROR, GOLD_ACCENT, HP_TEXT_HEALTHY, HP_TEXT_LOW, HP_TEXT_MID, HUD_BRONZE_DARK,
-    HUD_BRONZE_LIGHT, HUD_BRONZE_MID, HUD_DIVIDER, HUD_HP_AMBER_HIGHLIGHT, HUD_HP_HIGHLIGHT,
-    HUD_HP_RED_HIGHLIGHT, HUD_PARCHMENT_INNER_RULE, HUD_PARCHMENT_LIGHT, HUD_PARCHMENT_SHADE,
-    HUD_PASSIVE_BG, HUD_PASSIVE_BG_SHADE, HUD_TEAM_LEFT_BLUE, HUD_TEAM_RIGHT_CRIMSON,
-    HUD_TRACK_STONE, HUD_TRACK_STONE_SHADE, HUD_ULT_FILL_BASE, HUD_ULT_HIGHLIGHT, HUD_ULT_TIP_GLOW,
-    IMPACT_FLASH_IVORY, LinearColor, NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, ORB_CORE_BLACK,
-    OrbPalette, PARCHMENT_SHADOW, PRIMARY, PRIMARY_HOVER, SAFE_ZONE_WARM_DARK, SANDSTONE_MORTAR,
-    SANDSTONE_WARM_MID, SUCCESS, SURFACE_ELEVATED, SURFACE_PANEL, TERTIARY, TEXT_CREAM_LIGHT,
-    TEXT_DARK_CHARCOAL, orb_palette_for_weapon, resolve_contestant_orb_palettes, with_alpha,
+    BRONZE_BORDER, ERROR, GOLD_ACCENT, HP_PILL_BG, HP_PILL_BORDER, HP_TEXT_HEALTHY, HP_TEXT_LOW,
+    HP_TEXT_MID, HUD_BRONZE_DARK, HUD_BRONZE_LIGHT, HUD_BRONZE_MID, HUD_DIVIDER,
+    HUD_HP_AMBER_HIGHLIGHT, HUD_HP_HIGHLIGHT, HUD_HP_RED_HIGHLIGHT, HUD_PARCHMENT_INNER_RULE,
+    HUD_PARCHMENT_LIGHT, HUD_PARCHMENT_SHADE, HUD_PASSIVE_BG, HUD_PASSIVE_BG_SHADE,
+    HUD_TEAM_LEFT_BLUE, HUD_TEAM_RIGHT_CRIMSON, HUD_TRACK_STONE, HUD_TRACK_STONE_SHADE,
+    HUD_ULT_FILL_BASE, HUD_ULT_HIGHLIGHT, HUD_ULT_TIP_GLOW, IMPACT_FLASH_IVORY, LinearColor,
+    NEUTRAL, ON_SURFACE, ON_SURFACE_MUTED, ORB_CORE_BLACK, OrbPalette, PARCHMENT_SHADOW, PRIMARY,
+    PRIMARY_HOVER, SAFE_ZONE_WARM_DARK, SANDSTONE_MORTAR, SANDSTONE_WARM_MID, SUCCESS,
+    SURFACE_ELEVATED, SURFACE_PANEL, TERTIARY, TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL,
+    orb_palette_for_weapon, resolve_contestant_orb_palettes, with_alpha,
 };
 
 const DROP_SHADOW_OFFSET_M: [f32; 2] = [0.22, -0.22];
@@ -399,10 +400,9 @@ pub fn build_scene_mesh_with_overlays(
     // 2. Persistent floor crack decals from heavy impacts (clipped to ChamferedSquare interior if active).
     draw_floor_cracks(mesh, cam, arena, &prefab_poses, fx);
 
-    // 3. Stone spawn pits.
-    draw_spawn_pits(mesh, cam, arena, &prefab_poses);
-
-    // 4. Offset 2.5D ground drop shadows (cogs, bodies, weapons — follows victim hitstop jitter).
+    // 3. Offset 2.5D ground drop shadows (cogs, bodies, weapons — follows victim hitstop jitter).
+    // Note: `StoneSpawnPit` prefabs remain active in `sim-core` for spawn coordinates and launch
+    // velocity, while their dark circular floor rings are intentionally omitted for a clean arena.
     draw_drop_shadows(
         mesh,
         cam,
@@ -413,10 +413,14 @@ pub fn build_scene_mesh_with_overlays(
         fx,
     );
 
+    let orb_palettes = resolve_scene_orb_palettes(snapshot, &contestant_map);
+
+    // 4.5. Subtle low-opacity tapered motion trails behind moving fighter orbs (drawn before walls
+    // & cogs so boundary stone naturally clips the oldest trailing rim on tight bounces).
+    draw_orb_motion_trails(mesh, cam, &contestant_map, &orb_palettes, snapshot, fx);
+
     // 5. Colosseum outer stone walls & RotatingIronCog hazards.
     draw_arena_walls_and_hazards(mesh, cam, arena, &prefab_poses);
-
-    let orb_palettes = resolve_scene_orb_palettes(snapshot, &contestant_map);
 
     // 5.5. Semi-transparent 2D weapon arc slash trails (drawn behind balls & blades so ink outlines stay crisp).
     draw_weapon_slash_trails(mesh, cam, &contestant_map, &orb_palettes, snapshot, fx);
@@ -1604,31 +1608,6 @@ fn draw_floor_cracks(
     }
 }
 
-fn draw_spawn_pits(
-    mesh: &mut MeshBuilder,
-    cam: Camera2D,
-    arena: &ArenaConfig,
-    prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
-) {
-    for node in &arena.nodes {
-        if let PrefabKind::StoneSpawnPit { radius, .. } = node.prefab {
-            let pos = prefab_poses
-                .get(node.id.as_str())
-                .map_or([0.0, 0.0], |(p, _)| *p);
-            mesh.push_world_circle(cam, pos, radius, 24, with_alpha(ARENA_STONE_SHADOW, 0.55));
-            mesh.push_world_ring(cam, pos, radius * 0.80, radius, 24, ARENA_STONE_BASE);
-            mesh.push_world_ring(
-                cam,
-                pos,
-                radius * 0.94,
-                radius * 1.04,
-                24,
-                with_alpha(ARENA_INK_OUTLINE, 0.7),
-            );
-        }
-    }
-}
-
 fn draw_drop_shadows(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -1833,6 +1812,73 @@ fn draw_iron_cog(
 ///
 /// Uses shortest-arc `(-π, π]` angular interpolation and subdivides fast swings so high angular
 /// velocities produce smooth curved ribbons without jagged triangles.
+fn draw_orb_motion_trails(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    orb_palettes: &BTreeMap<&str, OrbPalette>,
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+) {
+    let mut scratch: Vec<[f32; 2]> = Vec::with_capacity(crate::fx::MAX_ORB_TRAIL_SAMPLES + 1);
+    for body in &snapshot.bodies {
+        if body.eliminated {
+            continue;
+        }
+        let Some(cfg) = contestant_map.get(body.id.as_str()) else {
+            continue;
+        };
+        let Some(samples) = fx.orb_trails.get(&body.id) else {
+            continue;
+        };
+        if samples.len() < 2 {
+            continue;
+        }
+        // Check actual center-to-center motion first so stationary orbs never emit a phantom tail.
+        let mut center_dist = 0.0_f32;
+        let mut first_dir: Option<([f32; 2], [f32; 2])> = None;
+        let mut prev: Option<[f32; 2]> = None;
+        for &pt in samples {
+            if let Some(p0) = prev {
+                let dx = pt[0] - p0[0];
+                let dy = pt[1] - p0[1];
+                let seg = dx.hypot(dy);
+                center_dist += seg;
+                if first_dir.is_none() && seg >= 1e-3 {
+                    first_dir = Some((p0, [dx / seg, dy / seg]));
+                }
+            }
+            prev = Some(pt);
+        }
+        let Some((oldest, dir)) = first_dir else {
+            continue;
+        };
+        if center_dist < 0.04 {
+            continue;
+        }
+        let pal = orb_palettes
+            .get(body.id.as_str())
+            .copied()
+            .unwrap_or_else(|| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex));
+        let body_r = cfg.weapon.body_radius;
+        // Anchor the tail tip at the oldest orb's trailing rim so the 5-sample swept silhouette
+        // stays visibly legible behind the fighter body at `7.0..=13.5 m/s` cruising speeds.
+        scratch.clear();
+        scratch.push([
+            oldest[0] - dir[0] * (body_r * 1.05),
+            oldest[1] - dir[1] * (body_r * 1.05),
+        ]);
+        scratch.extend(samples.iter().copied());
+        mesh.push_world_tapered_trail(
+            cam,
+            &scratch,
+            body_r * 0.25,
+            body_r * 0.90,
+            with_alpha(pal.ring, 0.23),
+        );
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::cast_precision_loss,
@@ -2181,6 +2227,7 @@ fn draw_runner_and_weapon(
 /// (green), `30%..=60%` (amber), and `< 30%` (red), apply a deterministic micro scale-pop from
 /// `fx.hit_flash_by_runner`, and clamp below the ball rim (never covering the body/eyes) while
 /// staying strictly clear of the bottom HUD stats plaque.
+#[allow(clippy::too_many_lines)]
 fn draw_runner_hp_readouts(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -2191,11 +2238,11 @@ fn draw_runner_hp_readouts(
     fx: &FxState,
 ) {
     let hud_bottom_limit = match cam.aspect {
-        crate::AspectRatio::Vertical9x16 => 1394.0_f32,
+        crate::AspectRatio::Vertical9x16 => 1396.0_f32,
         crate::AspectRatio::Widescreen16x9 => cam.height_px - 58.0_f32,
     };
     let shadow_color = with_alpha(PARCHMENT_SHADOW, 0.72);
-    let shadow_dy = 3.0_f32;
+    let border_px = 1.6_f32;
 
     for body in &snapshot.bodies {
         if body.eliminated || !body.hp.is_finite() || body.hp <= 0.0 {
@@ -2220,28 +2267,62 @@ fn draw_runner_hp_readouts(
         let hp_display = body.hp.ceil().clamp(0.0, 99_999.0);
         let label = format!("{hp_display:.0}");
 
-        let base_px = cam.meters_to_px(0.075).clamp(3.8, 5.2);
-        let flash_ticks = fx.hit_flash_by_runner.get(&body.id).copied().unwrap_or(0);
-        let pop = (f32::from(flash_ticks) / 8.0).clamp(0.0, 1.0);
-        let px = base_px * (1.0 + 0.16 * pop);
-        let outline_reach = (px * 0.70).max(2.7);
-        let text_w = MeshBuilder::screen_text_width(&label, px);
-        let text_h = px * 7.0;
-
-        let draw_pos = jittered_world_pos(cam, body.position, fx, &body.id);
+        // Keep the diegetic readout rock-steady during hitstop (no victim jitter) while retaining
+        // the deterministic hit-flash micro scale-pop so HP drops stay immediately legible.
+        let draw_pos = body.position;
         let center_px = cam.world_to_screen_px(draw_pos);
         let rim_bottom_px = cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - 0.09])[1];
-        let raw_top_y = cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - 0.14])[1];
-        // Keep the readout strictly beneath the fighter rim (never pushed over body/eyes)
-        // while allowing slight overlap onto the lower wall bevel and staying above bottom HUD.
-        let min_top_y = rim_bottom_px + outline_reach + 1.5;
-        let hud_max_top_y = hud_bottom_limit - text_h - outline_reach - shadow_dy;
+        let raw_top_y = cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - 0.16])[1];
+
+        let base_px = cam.meters_to_px(0.088).clamp(4.4, 6.1);
+        let flash_ticks = fx.hit_flash_by_runner.get(&body.id).copied().unwrap_or(0);
+        let pop = (f32::from(flash_ticks) / 8.0).clamp(0.0, 1.0);
+        let mut px = base_px * (1.0 + 0.16 * pop);
+
+        let pill_metrics = |font_px: f32| -> (f32, f32, f32, f32, f32, f32) {
+            let outline = (font_px * 0.70).max(2.7);
+            let tw = MeshBuilder::screen_text_width(&label, font_px);
+            let th = font_px * 7.0;
+            let pad_x = (font_px * 1.45).clamp(5.0, 10.0);
+            let pad_y = (font_px * 0.45).clamp(1.5, 3.8);
+            let outer_h = th + (outline + pad_y + border_px) * 2.0;
+            (outline, tw, th, pad_x, pad_y, outer_h)
+        };
+
+        // When pinned flush against the bottom flat wall under max downward shake, shrink
+        // proportionally so the capsule & digits stay strictly between the ball rim and bottom HUD.
+        let avail_h = (hud_bottom_limit - rim_bottom_px - 2.0).max(20.0);
+        for _ in 0..3 {
+            let (_, _, _, _, _, outer_h) = pill_metrics(px);
+            if outer_h <= avail_h || px <= 2.4 {
+                break;
+            }
+            px = (px * (avail_h / outer_h)).clamp(2.4, px);
+        }
+
+        let (outline_reach, text_w, text_h, pill_pad_x, pill_pad_y, _) = pill_metrics(px);
+        let pill_w = text_w + (outline_reach + pill_pad_x) * 2.0;
+        let pill_h = text_h + (outline_reach + pill_pad_y) * 2.0;
+        let v_margin = outline_reach + pill_pad_y + border_px;
+
+        let min_top_y = rim_bottom_px + v_margin + 1.0;
+        let hud_max_top_y = (hud_bottom_limit - text_h - v_margin).max(rim_bottom_px + 1.0);
         let top_y = raw_top_y.max(min_top_y).min(hud_max_top_y);
 
-        let half_span = text_w * 0.5 + outline_reach + 2.0;
+        let half_span = pill_w * 0.5 + border_px + 1.0;
         let (min_x, max_x) = arena_hp_horizontal_bounds(cam, arena, prefab_poses, half_span);
         let cx = center_px[0].clamp(min_x, max_x);
+        let pill_cy = top_y + text_h * 0.5;
 
+        mesh.push_screen_pill(cam, [cx, pill_cy], pill_w, pill_h, HP_PILL_BG);
+        mesh.push_screen_pill_outline(
+            cam,
+            [cx, pill_cy],
+            pill_w,
+            pill_h,
+            border_px,
+            HP_PILL_BORDER,
+        );
         mesh.push_screen_text_centered_bold_outlined(
             cam,
             &label,
@@ -2452,7 +2533,7 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
         }
     }
 
-    // Floating manga callouts (`PARRY!`, `-18`, `KO!`), clamped cleanly inside the arena band
+    // Floating manga callouts (`-18`, `KO!`), clamped cleanly inside the arena band
     // so they never overlap HUD cards or enter the 9:16 bottom safe zone (`y >= 1498`).
     for callout in &fx.callouts {
         let raw_px = cam.world_to_screen_px(callout.pos);
@@ -2466,10 +2547,6 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
         let cy = raw_px[1].clamp(min_y, max_y);
 
         let (size, color) = match callout.kind {
-            CalloutKind::Parry => (
-                (cam.width_px.min(cam.height_px) * 0.0058).clamp(4.5, 8.0),
-                ARENA_IMPACT_SPARK,
-            ),
             CalloutKind::Damage => (
                 (cam.width_px.min(cam.height_px) * 0.0048).clamp(3.8, 6.5),
                 ON_SURFACE,
@@ -3337,6 +3414,27 @@ fn draw_hud_shorts_9x16(
         );
         let bar_x = content_x + label_col_w;
         let bar_w = (content_w - label_col_w).max(40.0);
+        let hp_num_px = if any_ultimate_enabled {
+            2.1_f32
+        } else {
+            2.3_f32
+        };
+        let hp_num_color = if is_colosseum {
+            TEXT_DARK_CHARCOAL
+        } else {
+            ON_SURFACE
+        };
+        let hp_bar_w = draw_hud_hp_row_readout(
+            mesh,
+            cam,
+            body,
+            content_right,
+            bar_x,
+            bar_y,
+            bar_h,
+            hp_num_px,
+            hp_num_color,
+        );
         let hp_ratio = if body.max_hp > 0.0 {
             (body.hp / body.max_hp).clamp(0.0, 1.0)
         } else {
@@ -3350,7 +3448,7 @@ fn draw_hud_shorts_9x16(
                 GaugeBarStyle {
                     x: bar_x,
                     y: bar_y,
-                    w: bar_w,
+                    w: hp_bar_w,
                     h: bar_h,
                     ratio: hp_ratio,
                     fill_color,
@@ -3364,11 +3462,11 @@ fn draw_hud_shorts_9x16(
                 cam,
                 bar_x - 2.0,
                 bar_y - 2.0,
-                bar_w + 4.0,
+                hp_bar_w + 4.0,
                 bar_h + 4.0,
                 ARENA_INK_OUTLINE,
             );
-            mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
+            mesh.push_screen_rect(cam, bar_x, bar_y, hp_bar_w, bar_h, NEUTRAL);
             let fill_color = if body.eliminated {
                 ERROR
             } else if hp_ratio > 0.60 {
@@ -3378,7 +3476,7 @@ fn draw_hud_shorts_9x16(
             } else {
                 ERROR
             };
-            mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
+            mesh.push_screen_rect(cam, bar_x, bar_y, hp_bar_w * hp_ratio, bar_h, fill_color);
         }
 
         // Row 4: Conditional `ULT` gauge / active countdown drain bar (hidden completely when OFF),
@@ -3883,6 +3981,17 @@ fn draw_hud_widescreen_16x9(
         );
         let bar_x = content_x + label_col_w;
         let bar_w = (content_right - bar_x).max(20.0);
+        let hp_bar_w = draw_hud_hp_row_readout(
+            mesh,
+            cam,
+            body,
+            content_right,
+            bar_x,
+            bar_y,
+            bar_h,
+            hp_px,
+            name_col,
+        );
 
         if is_tournament {
             let (fill_color, highlight_color) = colosseum_hp_bar_colors(body.eliminated, hp_ratio);
@@ -3892,7 +4001,7 @@ fn draw_hud_widescreen_16x9(
                 GaugeBarStyle {
                     x: bar_x,
                     y: bar_y,
-                    w: bar_w,
+                    w: hp_bar_w,
                     h: bar_h,
                     ratio: hp_ratio,
                     fill_color,
@@ -3902,7 +4011,7 @@ fn draw_hud_widescreen_16x9(
                 },
             );
         } else {
-            mesh.push_screen_rect(cam, bar_x, bar_y, bar_w, bar_h, NEUTRAL);
+            mesh.push_screen_rect(cam, bar_x, bar_y, hp_bar_w, bar_h, NEUTRAL);
             let fill_color = if body.eliminated {
                 ERROR
             } else if hp_ratio > 0.60 {
@@ -3912,7 +4021,7 @@ fn draw_hud_widescreen_16x9(
             } else {
                 ERROR
             };
-            mesh.push_screen_rect(cam, bar_x, bar_y, bar_w * hp_ratio, bar_h, fill_color);
+            mesh.push_screen_rect(cam, bar_x, bar_y, hp_bar_w * hp_ratio, bar_h, fill_color);
         }
 
         // Row 4: Conditional `ULT` gauge / active countdown drain bar (hidden completely when OFF),
@@ -4680,6 +4789,46 @@ fn draw_ultimate_banner(
         effect_color,
         None,
     );
+}
+
+/// Renders a right-aligned static `cur/max` integer HP readout flush with `content_right`,
+/// reserving a fixed column derived from `max/max` so the HP bar width never shifts as HP drops.
+/// Returns the remaining horizontal width available for the HP gauge bar.
+#[allow(clippy::too_many_arguments)]
+fn draw_hud_hp_row_readout(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    body: &BodySnapshot,
+    content_right: f32,
+    bar_x: f32,
+    bar_y: f32,
+    bar_h: f32,
+    desired_px: f32,
+    text_color: LinearColor,
+) -> f32 {
+    let cur_hp = if body.eliminated || !body.hp.is_finite() {
+        0.0
+    } else {
+        body.hp.ceil().clamp(0.0, 99_999.0)
+    };
+    let max_hp = if body.max_hp.is_finite() {
+        body.max_hp.ceil().clamp(0.0, 99_999.0)
+    } else {
+        0.0
+    };
+    let template = format!("{max_hp:.0}/{max_hp:.0}");
+    let label = format!("{cur_hp:.0}/{max_hp:.0}");
+    let gap = 10.0_f32;
+    let total_w = (content_right - bar_x).max(20.0);
+    let max_text_w = (total_w - 60.0 - gap).max(24.0);
+    let px = MeshBuilder::fit_screen_text_size(&template, max_text_w, desired_px).max(1.2);
+    let reserved_w = MeshBuilder::screen_text_width(&template, px);
+    let hp_bar_w = (total_w - reserved_w - gap).max(20.0);
+    let label_w = MeshBuilder::screen_text_width(&label, px);
+    let text_x = content_right - label_w;
+    let text_y = bar_y + (bar_h - px * 7.0) * 0.5;
+    mesh.push_screen_text(cam, &label, text_x, text_y, px, text_color, None);
+    hp_bar_w
 }
 
 /// Draws Row 4 `ULT` gauge / active countdown drain bar strictly within `DESIGN.md` tokens.

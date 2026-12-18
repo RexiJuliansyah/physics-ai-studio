@@ -347,7 +347,11 @@ impl AudioTrack {
                 match self.physics {
                     PhysicsProfile::Bouncy => {
                         if self.allow_event(SfxKind::WallClack, runner_id, start) {
-                            let intensity = ((bounce_speed - 2.0) / 16.0).clamp(0.0, 1.0);
+                            const BOUNCY_CLACK_MIN_SPEED: f32 = 7.0;
+                            const BOUNCY_CLACK_SPAN: f32 = 13.5 - BOUNCY_CLACK_MIN_SPEED;
+                            let intensity = ((bounce_speed - BOUNCY_CLACK_MIN_SPEED)
+                                / BOUNCY_CLACK_SPAN)
+                                .clamp(0.0, 1.0);
                             let pitch = intensity.mul_add(0.43, 0.85);
                             let gain = intensity.mul_add(0.16, 0.08);
                             out.push(Voice {
