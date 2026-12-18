@@ -192,6 +192,8 @@ pub struct FxState {
     hitstop: Option<ActiveHitstop>,
     /// Previous simulation tick's `hit_stop_ticks` (detects `sim-core`'s built-in skipped physics ticks).
     prev_sim_hit_stop_ticks: u32,
+    /// Tracks whether a temporary interpolated slow-mo head sample is sitting at the back of trails.
+    slowmo_head_pushed: bool,
 }
 
 impl Default for FxState {
@@ -213,6 +215,7 @@ impl Default for FxState {
             ko_banner: None,
             hitstop: None,
             prev_sim_hit_stop_ticks: 0,
+            slowmo_head_pushed: false,
         }
     }
 }
@@ -353,6 +356,84 @@ impl FxState {
         self.advance_hitstop_one_frame();
     }
 
+    /// Raises `camera_zoom_mult` monotonically to at least `zoom_mult` during slow-mo lead-in.
+    pub fn apply_slowmo_zoom(&mut self, zoom_mult: f32) {
+        if zoom_mult.is_finite() {
+            self.camera_zoom_mult = self.camera_zoom_mult.max(zoom_mult.clamp(1.0, 1.03));
+        }
+    }
+
+    /// Advances visual FX cleanly across one interpolated slow-mo subframe (`alpha = 1/3, 2/3`):
+    /// moves particles/rings at `1 / slowmo_divisor` speed without re-ingesting events, corrupting
+    /// HUD spin baselines, or shrinking weapon/orb/projectile trail lengths.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn step_slowmo_subframe(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        slowmo_divisor: u32,
+        zoom_mult: f32,
+    ) {
+        let div = slowmo_divisor.max(1) as f32;
+        let sub_dt = FIXED_DT / div;
+        let spark_drag = 0.86_f32.powf(1.0 / div);
+        let default_drag = 0.90_f32.powf(1.0 / div);
+
+        for p in &mut self.particles {
+            p.pos[0] += p.vel[0] * sub_dt;
+            p.pos[1] += p.vel[1] * sub_dt;
+            let drag = if p.kind == ParticleKind::DirectionalSpark {
+                spark_drag
+            } else {
+                default_drag
+            };
+            p.vel[0] *= drag;
+            p.vel[1] *= drag;
+        }
+        for ring in &mut self.rings {
+            ring.radius += ring.expand_speed * sub_dt;
+        }
+        for callout in &mut self.callouts {
+            callout.pos[1] += 0.9 * sub_dt;
+        }
+
+        // Keep weapon/orb/projectile trails seamlessly attached to the interpolated tip without
+        // popping full-tick historical samples out of the tail.
+        let replace_head = self.slowmo_head_pushed;
+        for body in &snapshot.bodies {
+            if body.eliminated {
+                continue;
+            }
+            let sample = WeaponTrailSample {
+                position: body.position,
+                weapon_angle: body.weapon_angle,
+                weapon_scale: body.weapon_scale,
+            };
+            let trail = self.weapon_trails.entry(body.id.clone()).or_default();
+            if replace_head && let Some(back) = trail.back_mut() {
+                *back = sample;
+            } else {
+                trail.push_back(sample);
+            }
+
+            let orb_trail = self.orb_trails.entry(body.id.clone()).or_default();
+            if replace_head && let Some(back) = orb_trail.back_mut() {
+                *back = body.position;
+            } else {
+                orb_trail.push_back(body.position);
+            }
+        }
+        for proj in &snapshot.projectiles {
+            let trail = self.projectile_trails.entry(proj.id).or_default();
+            if replace_head && let Some(back) = trail.back_mut() {
+                *back = [proj.x, proj.y];
+            } else {
+                trail.push_back([proj.x, proj.y]);
+            }
+        }
+        self.slowmo_head_pushed = true;
+        self.apply_slowmo_zoom(zoom_mult);
+    }
+
     /// Advances all active FX for a simulation tick using an explicit slice of `events` (used by
     /// `export.rs` to split `Impact` on KO frame 0 from `Eliminated` on the shatter frame).
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
@@ -363,7 +444,10 @@ impl FxState {
         contestants: &[ContestantConfig],
         trigger: Option<HitstopTrigger>,
     ) {
-        let was_sim_frozen = self.prev_sim_hit_stop_ticks > 0;
+        // Once the match is finished (`stats.is_finished == true`), `sim-core` leaves its final
+        // `hit_stop_ticks` value frozen on every post-KO snapshot; ignore that stale flag so the
+        // winner's post-KO follow-through slash trail updates smoothly and fades naturally to rest.
+        let was_sim_frozen = self.prev_sim_hit_stop_ticks > 0 && !snapshot.stats.is_finished;
 
         self.decay_particles_and_rings();
         self.decay_flashes();
@@ -392,6 +476,21 @@ impl FxState {
             }
         }
 
+        // If the previous frame was an interpolated slow-mo subframe, discard its temporary tip
+        // sample so the incoming real simulation tick replaces it cleanly without shrinking trails.
+        if self.slowmo_head_pushed {
+            for trail in self.weapon_trails.values_mut() {
+                let _ = trail.pop_back();
+            }
+            for trail in self.orb_trails.values_mut() {
+                let _ = trail.pop_back();
+            }
+            for trail in self.projectile_trails.values_mut() {
+                let _ = trail.pop_back();
+            }
+            self.slowmo_head_pushed = false;
+        }
+
         // Record weapon arc slash trail samples and HUD passive baselines deterministically,
         // skipping duplicate trail samples while physics is frozen by hitstop.
         let freeze_trails = was_sim_frozen || self.is_hitstop_active();
@@ -409,6 +508,7 @@ impl FxState {
 
             if let Some(baseline) = self.runner_baselines.get_mut(&body.id) {
                 if !body.eliminated
+                    && !snapshot.stats.is_finished
                     && snapshot.hit_stop_ticks == 0
                     && !was_sim_frozen
                     && !parried_this_tick

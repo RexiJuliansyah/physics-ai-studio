@@ -1,6 +1,7 @@
 //! Direct raw `RGBA8` -> `ffmpeg` stdin 60 FPS MP4 exporter with synchronized WAV SFX,
 //! optional Colosseum announcer voice-bank, BGM auto-ducking, and `-14 LUFS` loudness mixing.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,10 @@ use crate::announcer::{
 };
 use crate::audio::{AUDIO_SAMPLE_RATE, AudioTrack};
 use crate::camera::Camera2D;
+use crate::cinematic::{
+    ArenaInteriorBounds, WinnerFollowThrough, interpolate_snapshot, shortest_arc_delta,
+    slowmo_zoom_at,
+};
 use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::gpu::OffscreenRenderer;
@@ -199,6 +204,14 @@ pub struct ExportSummary {
     pub final_state_hash: String,
     /// Aggregate hitstop expansion statistics for the rendered output window.
     pub hitstop: HitstopStats,
+    /// Total rendered 60 FPS frames inside the cinematic KO slow-mo lead-in window (`0` if no KO).
+    pub slowmo_lead_frames: u64,
+    /// Active post-shatter frames during which the winner completes their weapon follow-through.
+    pub follow_through_frames: u32,
+    /// Active post-shatter winner follow-through duration in seconds (`follow_through_frames / 60.0`).
+    pub follow_through_duration_secs: f32,
+    /// Total angular arc in degrees swept by the winner's weapon during post-KO follow-through.
+    pub follow_through_arc_deg: f32,
 }
 
 /// RAII drop guard ensuring temporary WAV files are always removed, even on error.
@@ -360,19 +373,55 @@ pub fn export_match_to_mp4_with_renderer(
 
     let mut world = SimulationWorld::from_compiled(&compiled, seed)?;
     let mut prev_snapshot = world.snapshot();
+    let mut current_opt = (prepared.sim_total_frames > 0).then(|| world.step_tick());
     let mut fx = FxState::default();
     let mut pipe_error: Option<RenderError> = None;
     let mut output_frame: u64 = 0;
+    let mut last_active_omega: BTreeMap<String, f32> = BTreeMap::new();
+    let total_slowmo_frames =
+        u32::try_from(prepared.timeline.stats.slowmo_frames).unwrap_or(u32::MAX);
+    let mut active_slowmo_zoom: f32 = 1.0;
+    let mut ko_passed = false;
+    let mut winner_follow_through: Option<WinnerFollowThrough> = None;
+    let mut follow_through_frames: u32 = 0;
+    let mut follow_through_duration_secs: f32 = 0.0;
+    let mut follow_through_arc_deg: f32 = 0.0;
 
     'render_loop: for sim_idx in 0..prepared.sim_total_frames {
-        let snapshot = world.step_tick();
+        let Some(snapshot) = current_opt.take() else {
+            break 'render_loop;
+        };
+        let next_snapshot = (sim_idx + 1 < prepared.sim_total_frames).then(|| world.step_tick());
+
+        // Track each living fighter's latest signed weapon angular velocity (`rad/s`) on active
+        // physics ticks so post-KO follow-through continues seamlessly in the exact spin direction.
+        if prev_snapshot.hit_stop_ticks == 0 && !ko_passed {
+            for body in &snapshot.bodies {
+                if body.eliminated {
+                    continue;
+                }
+                if let Some(prev_body) = prev_snapshot
+                    .bodies
+                    .iter()
+                    .find(|b| b.id == body.id && !b.eliminated)
+                {
+                    let delta = shortest_arc_delta(prev_body.weapon_angle, body.weapon_angle);
+                    if delta.abs() > 1e-4 {
+                        last_active_omega.insert(body.id.clone(), delta / FIXED_DT);
+                    }
+                }
+            }
+        }
+
         if sim_idx < prepared.timeline.start_tick {
             fx.update_with_contestants(&snapshot, &config.contestants);
             prev_snapshot = snapshot;
+            current_opt = next_snapshot;
             continue;
         }
         let Some(entry) = prepared.timeline.entry_for_sim_index(sim_idx) else {
             prev_snapshot = snapshot;
+            current_opt = next_snapshot;
             continue;
         };
 
@@ -384,7 +433,8 @@ pub fn export_match_to_mp4_with_renderer(
                 .cloned()
                 .partition(|ev| !matches!(ev, SimEvent::Eliminated { .. }));
 
-            // Frame 0..extra_holds: pre-shatter freeze with victim held visible, jittering & flashing.
+            // Frame 0..extra_holds (`8` frames): pre-shatter freeze with victim held visible,
+            // jittering & flashing solid ivory at peak KO micro-zoom.
             fx.update_with_contestants_and_events(
                 &ko_display,
                 &blow_events,
@@ -422,13 +472,116 @@ pub fn export_match_to_mp4_with_renderer(
                 output_frame = output_frame.saturating_add(1);
             }
 
-            // Shatter frame: release freeze, hide victim, trigger KO burst & `KO!` banner.
-            fx.update_with_contestants_and_events(
+            // Initialize post-KO winner weapon follow-through & wall-safe inertial body glide.
+            let winner_omega = snapshot
+                .stats
+                .winner_id
+                .as_deref()
+                .and_then(|id| last_active_omega.get(id).copied())
+                .or_else(|| {
+                    snapshot
+                        .bodies
+                        .iter()
+                        .find(|b| !b.eliminated)
+                        .and_then(|b| last_active_omega.get(&b.id).copied())
+                });
+            let available_post_ko_frames = prepared.sim_total_frames.saturating_sub(sim_idx);
+            let bounds = ArenaInteriorBounds::from_arena(&config.arena, &snapshot);
+            winner_follow_through = WinnerFollowThrough::new(
                 &snapshot,
+                &config.contestants,
+                bounds,
+                winner_omega,
+                available_post_ko_frames,
+            );
+            if let Some(ft) = &winner_follow_through {
+                follow_through_frames = ft.follow_through_frames();
+                follow_through_duration_secs = ft.duration_secs();
+                follow_through_arc_deg = ft.total_arc_deg();
+            }
+
+            // Shatter frame: release freeze, hide victim, trigger KO burst & `KO!` banner, and
+            // begin the winner's smooth follow-through sweep through the explosion debris.
+            let mut shatter_display = snapshot.clone();
+            if let Some(ft) = winner_follow_through.as_mut() {
+                ft.apply_frame(&mut shatter_display);
+            } else {
+                shatter_display.projectiles.clear();
+            }
+            fx.update_with_contestants_and_events(
+                &shatter_display,
                 &elim_events,
                 &config.contestants,
                 None,
             );
+            if let Err(err) = pipe_single_frame(
+                renderer,
+                &mut stdin,
+                config,
+                &shatter_display,
+                &fx,
+                options,
+                output_frame,
+            ) {
+                pipe_error = Some(err);
+                break 'render_loop;
+            }
+            output_frame = output_frame.saturating_add(1);
+            ko_passed = true;
+            active_slowmo_zoom = 1.0;
+        } else if ko_passed {
+            // Post-KO tail: continue winner weapon follow-through & inertial glide until rest.
+            let mut tail_display = snapshot.clone();
+            if let Some(ft) = winner_follow_through.as_mut() {
+                ft.apply_frame(&mut tail_display);
+            } else {
+                tail_display.projectiles.clear();
+            }
+            fx.update_with_contestants_and_events(
+                &tail_display,
+                &snapshot.events,
+                &config.contestants,
+                None,
+            );
+            if let Err(err) = pipe_single_frame(
+                renderer,
+                &mut stdin,
+                config,
+                &tail_display,
+                &fx,
+                options,
+                output_frame,
+            ) {
+                pipe_error = Some(err);
+                break 'render_loop;
+            }
+            output_frame = output_frame.saturating_add(1);
+        } else if entry.slowmo_frames > 1 {
+            // Cinematic KO slow-mo lead-in: emit `alpha = 0/3, 1/3, 2/3` interpolated frames at
+            // 60 FPS with monotonic camera micro-zoom (`1.00x -> 1.025x`) and single event trigger.
+            let interp_target = match next_snapshot.as_ref() {
+                Some(next_snap)
+                    if prepared
+                        .timeline
+                        .entry_for_sim_index(sim_idx + 1)
+                        .is_some_and(|e| e.is_ko_split) =>
+                {
+                    build_ko_hold_snapshot(&snapshot, next_snap)
+                }
+                Some(next_snap) => next_snap.clone(),
+                None => snapshot.clone(),
+            };
+            let base_offset = entry.slowmo_frame_offset.unwrap_or(0);
+            let zoom_0 = slowmo_zoom_at(base_offset, total_slowmo_frames);
+            active_slowmo_zoom = active_slowmo_zoom.max(zoom_0);
+
+            fx.update_with_contestants_and_events(
+                &snapshot,
+                &snapshot.events,
+                &config.contestants,
+                None,
+            );
+            fx.apply_slowmo_zoom(active_slowmo_zoom);
             if let Err(err) = pipe_single_frame(
                 renderer,
                 &mut stdin,
@@ -442,6 +595,27 @@ pub fn export_match_to_mp4_with_renderer(
                 break 'render_loop;
             }
             output_frame = output_frame.saturating_add(1);
+
+            for sub in 1..entry.slowmo_frames {
+                let alpha = (sub as f32) / (entry.slowmo_frames as f32);
+                let interp = interpolate_snapshot(&snapshot, &interp_target, alpha);
+                let zoom_s = slowmo_zoom_at(base_offset.saturating_add(sub), total_slowmo_frames);
+                active_slowmo_zoom = active_slowmo_zoom.max(zoom_s);
+                fx.step_slowmo_subframe(&interp, entry.slowmo_frames, active_slowmo_zoom);
+                if let Err(err) = pipe_single_frame(
+                    renderer,
+                    &mut stdin,
+                    config,
+                    &interp,
+                    &fx,
+                    options,
+                    output_frame,
+                ) {
+                    pipe_error = Some(err);
+                    break 'render_loop;
+                }
+                output_frame = output_frame.saturating_add(1);
+            }
         } else {
             let trig = (entry.trigger.tier != HitstopTier::None).then(|| entry.trigger.clone());
             fx.update_with_contestants_and_events(
@@ -450,6 +624,9 @@ pub fn export_match_to_mp4_with_renderer(
                 &config.contestants,
                 trig,
             );
+            if active_slowmo_zoom > 1.0 {
+                fx.apply_slowmo_zoom(active_slowmo_zoom);
+            }
             if let Err(err) = pipe_single_frame(
                 renderer,
                 &mut stdin,
@@ -466,6 +643,9 @@ pub fn export_match_to_mp4_with_renderer(
 
             for _ in 0..entry.extra_holds {
                 fx.step_hitstop_hold();
+                if active_slowmo_zoom > 1.0 {
+                    fx.apply_slowmo_zoom(active_slowmo_zoom);
+                }
                 if let Err(err) = pipe_single_frame(
                     renderer,
                     &mut stdin,
@@ -482,6 +662,7 @@ pub fn export_match_to_mp4_with_renderer(
             }
         }
         prev_snapshot = snapshot;
+        current_opt = next_snapshot;
     }
 
     // Always close stdin before waiting so ffmpeg flushes and terminates cleanly.
@@ -515,6 +696,10 @@ pub fn export_match_to_mp4_with_renderer(
         first_contact_tick: prepared.first_contact_tick,
         final_state_hash: prepared.final_state_hash,
         hitstop: prepared.timeline.stats,
+        slowmo_lead_frames: prepared.timeline.stats.slowmo_frames,
+        follow_through_frames,
+        follow_through_duration_secs,
+        follow_through_arc_deg,
     })
 }
 

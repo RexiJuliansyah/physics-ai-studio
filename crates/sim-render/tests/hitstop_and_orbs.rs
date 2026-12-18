@@ -178,7 +178,7 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
     assert!(HitstopTier::Parry.target_frames() >= 2 && HitstopTier::Parry.target_frames() <= 3);
     assert!(HitstopTier::Normal.target_frames() >= 3 && HitstopTier::Normal.target_frames() <= 4);
     assert!(HitstopTier::Heavy.target_frames() >= 5 && HitstopTier::Heavy.target_frames() <= 7);
-    assert!(HitstopTier::Ko.target_frames() >= 10 && HitstopTier::Ko.target_frames() <= 14);
+    assert_eq!(HitstopTier::Ko.target_frames(), 8);
     assert!(HitstopTier::Parry.target_frames() <= HitstopTier::Normal.target_frames());
     assert!(HitstopTier::Normal.target_frames() < HitstopTier::Heavy.target_frames());
     assert!(HitstopTier::Heavy.target_frames() < HitstopTier::Ko.target_frames());
@@ -294,13 +294,17 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
     let parry_extra = u64::from(HitstopTier::Parry.target_frames().saturating_sub(2));
     let norm_extra = u64::from(HitstopTier::Normal.target_frames());
     let ko_extra = u64::from(HitstopTier::Ko.target_frames());
+    // Tick 0 is the only clean active tick inside the KO slow-mo lead-in (ticks 1 and 2 carry
+    // Parry / Normal hitstop triggers, so they stay at slowmo_frames = 1 without double expansion).
+    assert_eq!(timeline.stats.slowmo_lead_ticks, 1);
+    assert_eq!(timeline.stats.slowmo_extra_frames, 2);
     assert_eq!(
         timeline.stats.extra_freeze_frames,
         parry_extra + norm_extra + ko_extra
     );
     assert_eq!(
         timeline.output_frames,
-        4 + parry_extra + norm_extra + ko_extra
+        4 + parry_extra + norm_extra + ko_extra + timeline.stats.slowmo_extra_frames
     );
     assert_eq!(timeline.stats.parry_events, 1);
     assert_eq!(timeline.stats.normal_hit_events, 1);
@@ -689,7 +693,9 @@ fn match_17_hitstop_plan_preserves_golden_hashes_and_reports_stats()
     assert!(timeline.stats.extra_freeze_frames > 0);
     assert_eq!(
         timeline.stats.expanded_output_frames,
-        timeline.stats.base_output_frames + timeline.stats.extra_freeze_frames
+        timeline.stats.base_output_frames
+            + timeline.stats.extra_freeze_frames
+            + timeline.stats.slowmo_extra_frames
     );
 
     // Classic Decagon golden hash must also remain 100% bit-identical.

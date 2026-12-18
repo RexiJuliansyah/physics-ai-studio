@@ -5,7 +5,9 @@
 //! - `Parry` / weapon clash: `3` frames (`50 ms`)
 //! - `Normal` hit: `4` frames (`67 ms`)
 //! - `Heavy` / high-speed / Ultimate hit: `6` frames (`100 ms`)
-//! - `Ko` / finishing blow: `12` frames (`200 ms`) held *before* the victim shatters & `"KNOCKOUT!"` enters
+//! - `Ko` / finishing blow: `8` frames (`~133 ms`) held *before* the victim shatters & `"KNOCKOUT!"` enters
+//! - Cinematic KO slow-mo lead-in: last `7` active simulation ticks before `ko_sim_tick` expanded
+//!   `3x` (`~0.33x` speed; `alpha = 0/3, 1/3, 2/3`) without double-expanding hitstop/frozen ticks.
 //!
 //! For non-KO events, `sim-core`'s built-in `hit_stop_ticks` paused ticks are subtracted so the
 //! perceived on-screen freeze matches the exact target duration instead of double-counting.
@@ -32,8 +34,14 @@ pub const PARRY_HITSTOP_FRAMES: u32 = 3;
 pub const NORMAL_HITSTOP_FRAMES: u32 = 4;
 /// Target perceived freeze frames for a heavy, high-speed, or Ultimate hit (`100 ms` @ 60 FPS).
 pub const HEAVY_HITSTOP_FRAMES: u32 = 6;
-/// Target pre-shatter freeze frames for a KO finishing blow (`200 ms` @ 60 FPS).
-pub const KO_HITSTOP_FRAMES: u32 = 12;
+/// Target pre-shatter freeze frames for a KO finishing blow (`~133 ms` @ 60 FPS).
+pub const KO_HITSTOP_FRAMES: u32 = 8;
+/// Number of simulation ticks immediately preceding `ko_sim_tick` eligible for slow-mo lead-in.
+pub const KO_SLOWMO_LEAD_TICKS: u64 = 7;
+/// Rendered 60 FPS frames per slow-mo lead-in simulation tick (`3` frames = `~0.33x` speed).
+pub const KO_SLOWMO_FRAMES_PER_TICK: u32 = 3;
+/// Peak subtle camera micro-zoom multiplier reached at the end of the KO slow-mo lead-in.
+pub const KO_SLOWMO_PEAK_ZOOM: f32 = 1.025;
 
 /// Coalesced impact severity tier for one 60 Hz simulation tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -47,7 +55,7 @@ pub enum HitstopTier {
     Normal,
     /// High-damage, high-speed, or active-Ultimate hit (`6` frames).
     Heavy,
-    /// Finishing blow that eliminates a fighter (`12` pre-shatter hold frames).
+    /// Finishing blow that eliminates a fighter (`8` pre-shatter hold frames).
     Ko,
 }
 
@@ -161,6 +169,10 @@ pub struct HitstopPlanEntry {
     pub start_render_frame: u64,
     /// Number of extra duplicated hold frames inserted for this tick.
     pub extra_holds: u32,
+    /// Number of rendered frames emitted for this tick's motion (`1` normally, `3` during slow-mo).
+    pub slowmo_frames: u32,
+    /// Zero-based frame offset inside the KO slow-mo lead-in sequence (`None` when not slow-mo).
+    pub slowmo_frame_offset: Option<u32>,
     /// When `true`, `extra_holds` pre-shatter freeze frames play *before* the single shatter frame.
     pub is_ko_split: bool,
     /// Coalesced hitstop trigger for this tick.
@@ -178,13 +190,19 @@ pub struct HitstopStats {
     pub heavy_hit_events: u32,
     /// Count of coalesced `Ko`-tier ticks inside the rendered window.
     pub ko_events: u32,
-    /// Total extra hold frames inserted into the output video (`expanded - base`).
+    /// Total extra hold frames inserted by hitstop freezes.
     pub extra_freeze_frames: u64,
     /// Sum of `target_frames` across all triggered ticks (including `sim-core`'s built-in pause ticks).
     pub total_effective_freeze_frames: u64,
-    /// Output frame count prior to hitstop expansion.
+    /// Number of simulation ticks expanded by the cinematic KO slow-mo lead-in window.
+    pub slowmo_lead_ticks: u32,
+    /// Total rendered frames inside the cinematic KO slow-mo lead-in (`slowmo_lead_ticks * 3`).
+    pub slowmo_frames: u64,
+    /// Extra interpolated frames inserted by the KO slow-mo lead-in (`slowmo_frames - slowmo_lead_ticks`).
+    pub slowmo_extra_frames: u64,
+    /// Output frame count prior to hitstop and slow-mo expansion.
     pub base_output_frames: u64,
-    /// Final output frame count after hitstop expansion (drives video, SFX, and announcer length).
+    /// Final output frame count after hitstop and slow-mo expansion (drives video, SFX, and announcer length).
     pub expanded_output_frames: u64,
 }
 
@@ -399,6 +417,22 @@ pub(crate) fn build_expanded_timeline_from_records(
     let mut cursor: u64 = 0;
     let mut ko_shatter_frame: Option<u64> = None;
 
+    // Only activate the cinematic KO slow-mo lead-in when `ko_tick` is a true KO elimination
+    // inside the retained window (never on timeout draws).
+    let slowmo_window: Option<(u64, u64)> = ko_tick.and_then(|ko_idx| {
+        let is_real_ko = slice
+            .iter()
+            .any(|rec| rec.sim_index == ko_idx && rec.trigger.tier == HitstopTier::Ko);
+        if !is_real_ko {
+            return None;
+        }
+        let window_start = ko_idx
+            .saturating_sub(KO_SLOWMO_LEAD_TICKS)
+            .max(clamped_start);
+        (window_start < ko_idx).then_some((window_start, ko_idx))
+    });
+    let mut slowmo_cursor: u32 = 0;
+
     for rec in slice {
         let tier = rec.trigger.tier;
         let is_ko_split = tier == HitstopTier::Ko;
@@ -409,6 +443,27 @@ pub(crate) fn build_expanded_timeline_from_records(
             rec.core_hit_stop_ticks
         };
         let extra_holds = target.saturating_sub(core_hold);
+
+        // Expand active, non-hitstop simulation ticks inside the slow-mo lead-in window to 3x
+        // interpolated frames. Ticks that carry Parry/Normal/Heavy hitstop or `sim-core` freeze
+        // ticks stay at `slowmo_frames = 1` so we never double-expand hitstop + slow-mo.
+        let in_slowmo_window =
+            slowmo_window.is_some_and(|(s, e)| rec.sim_index >= s && rec.sim_index < e);
+        let (slowmo_frames, slowmo_frame_offset) =
+            if in_slowmo_window && tier == HitstopTier::None && rec.core_hit_stop_ticks == 0 {
+                let offset = slowmo_cursor;
+                slowmo_cursor = slowmo_cursor.saturating_add(KO_SLOWMO_FRAMES_PER_TICK);
+                stats.slowmo_lead_ticks = stats.slowmo_lead_ticks.saturating_add(1);
+                stats.slowmo_frames = stats
+                    .slowmo_frames
+                    .saturating_add(u64::from(KO_SLOWMO_FRAMES_PER_TICK));
+                stats.slowmo_extra_frames = stats
+                    .slowmo_extra_frames
+                    .saturating_add(u64::from(KO_SLOWMO_FRAMES_PER_TICK.saturating_sub(1)));
+                (KO_SLOWMO_FRAMES_PER_TICK, Some(offset))
+            } else {
+                (1, None)
+            };
 
         match tier {
             HitstopTier::None => {}
@@ -441,11 +496,13 @@ pub(crate) fn build_expanded_timeline_from_records(
             sim_index: rec.sim_index,
             start_render_frame,
             extra_holds,
+            slowmo_frames,
+            slowmo_frame_offset,
             is_ko_split,
             trigger: rec.trigger.clone(),
         });
         cursor = cursor
-            .saturating_add(1)
+            .saturating_add(u64::from(slowmo_frames))
             .saturating_add(u64::from(extra_holds));
     }
 

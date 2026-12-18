@@ -7,6 +7,7 @@
 pub mod announcer;
 pub mod audio;
 pub mod camera;
+pub mod cinematic;
 pub mod error;
 pub mod export;
 pub mod fx;
@@ -31,6 +32,10 @@ pub use audio::{
     render_sfx_preview,
 };
 pub use camera::Camera2D;
+pub use cinematic::{
+    ArenaInteriorBounds, BODY_GLIDE_FRAMES, DEFAULT_FOLLOW_THROUGH_FRAMES, SHATTER_RAMP_FRAMES,
+    WinnerFollowThrough, interpolate_snapshot, shortest_arc_delta, slowmo_zoom_at,
+};
 pub use error::RenderError;
 pub use export::{
     DEFAULT_ANNOUNCER_DB, DEFAULT_ANNOUNCER_POST_KO_TICKS, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
@@ -44,6 +49,7 @@ pub use fx::FxState;
 pub use gpu::{OffscreenRenderer, align_to_copy_row};
 pub use hitstop::{
     ExpandedTimeline, HitstopPlanEntry, HitstopStats, HitstopTier, HitstopTrigger,
+    KO_HITSTOP_FRAMES, KO_SLOWMO_FRAMES_PER_TICK, KO_SLOWMO_LEAD_TICKS, KO_SLOWMO_PEAK_ZOOM,
     build_expanded_timeline, classify_tick_hitstop, plan_match_hitstop,
 };
 pub use palette::{
