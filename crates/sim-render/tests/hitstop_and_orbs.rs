@@ -342,6 +342,7 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
             winner_fallback_id: None,
             ko_tick: timeline.ko_shatter_frame,
             intro_mode: sim_render::MatchIntroAnnouncer::Disabled,
+            ..AnnouncerSpec::default()
         },
     );
     assert_eq!(

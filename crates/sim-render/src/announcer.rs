@@ -27,8 +27,14 @@ pub const KO_TO_WINNER_GAP_SAMPLES: usize = 9_600;
 pub const WINNER_TO_WINS_GAP_SAMPLES: usize = 3_840;
 /// Safety fade-out applied before track end if any clip is truncated: `50 ms` at `48 kHz`.
 pub const TAIL_FADE_OUT_SAMPLES: usize = 2_400;
+/// Gentle safety fade-out applied when a short `--post-ko-secs` window truncates a clip: `40 ms` at `48 kHz`.
+pub const GENTLE_TAIL_FADE_OUT_SAMPLES: usize = 1_920;
 /// Smooth fade-out applied when trimming short post-KO tails (`150 ms` at `48 kHz`).
 pub const SHORT_TAIL_FADE_OUT_SAMPLES: usize = 7_200;
+/// Tight gap between `ko` / `ko_clutch` and full-phrase `<winner>_wins.wav`: `50 ms` at `48 kHz`.
+pub const KO_TO_FULL_WINS_GAP_SAMPLES: usize = 2_400;
+/// Winner remaining HP ratio threshold (`<= 15%`) that triggers `ko_clutch.wav` when available.
+pub const CLUTCH_HP_RATIO_THRESHOLD: f32 = 0.15;
 /// Gap after the round callout (`quarterfinal` / `semifinal` / `grand_final`) in `SpotlightScene`: `80 ms`.
 pub const SPOTLIGHT_ROUND_GAP_SAMPLES: usize = 3_840;
 /// Start offset for the champion announcement in `ChampionScene`: `250 ms` at `48 kHz`.
@@ -71,8 +77,89 @@ pub struct AnnouncerClipRef {
     pub gap_after_samples: usize,
 }
 
-/// Match metadata specifying which announcer clips to place and at which 60 Hz ticks.
+/// Structured specification for a 16:9 tournament intro callout sequence:
+/// `[optional round_clip] -> <left_weapon> -> versus -> <right_weapon>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TournamentIntroSpec {
+    /// Exact total number of 60 FPS video frames (`total_sample_frames = total_frames * 800`).
+    pub total_frames: u64,
+    /// Start offset in stereo sample frames (`48 kHz`).
+    pub start_sample: usize,
+    /// Optional tournament round clip stem (e.g. `"quarterfinal"`, `"qf"`, `"semifinal"`, `"sf"`, `"grand_final"`, `"final"`).
+    pub round_clip_id: Option<String>,
+    /// Left (west) weapon clip stem.
+    pub left_weapon_id: String,
+    /// Optional fallback clip stem for the left weapon.
+    pub left_fallback_id: Option<String>,
+    /// Right (east) weapon clip stem.
+    pub right_weapon_id: String,
+    /// Optional fallback clip stem for the right weapon.
+    pub right_fallback_id: Option<String>,
+}
+
+/// Maps tournament round clip stems to their alternate alias (`quarterfinal <-> qf`,
+/// `semifinal <-> sf`, `grand_final <-> final`).
+#[must_use]
+pub fn round_clip_fallback(round_clip_id: &str) -> Option<&'static str> {
+    match round_clip_id {
+        "quarterfinal" => Some("qf"),
+        "qf" => Some("quarterfinal"),
+        "semifinal" => Some("sf"),
+        "sf" => Some("semifinal"),
+        "grand_final" => Some("final"),
+        "final" => Some("grand_final"),
+        _ => None,
+    }
+}
+
+/// Deterministically selects the opening callout clip stem (`"fight"` or `"hajime"`).
+///
+/// Rotates deterministically on `match_seed % 2` only when `hajime.wav` exists in
+/// `voice_bank_dir`; otherwise always falls back cleanly to `"fight"`.
+#[must_use]
+pub fn opening_callout_clip_id(voice_bank_dir: &Path, match_seed: u64) -> &'static str {
+    if match_seed % 2 == 1 && voice_bank_dir.join("hajime.wav").is_file() {
+        "hajime"
+    } else {
+        "fight"
+    }
+}
+
+/// Schedules a 16:9 tournament intro sequence (`[round_clip] -> <left> -> versus -> <right>`)
+/// with deterministic inter-clip spacing and zero overlap.
+#[must_use]
+pub fn schedule_tournament_intro(
+    voice_bank_dir: &Path,
+    spec: &TournamentIntroSpec,
+) -> AnnouncerTrack {
+    let mut clips = Vec::with_capacity(4);
+    if let Some(round_id) = spec.round_clip_id.as_deref() {
+        clips.push(AnnouncerClipRef {
+            primary_id: round_id.to_owned(),
+            fallback_id: round_clip_fallback(round_id).map(str::to_owned),
+            gap_after_samples: SPOTLIGHT_ROUND_GAP_SAMPLES,
+        });
+    }
+    clips.push(AnnouncerClipRef {
+        primary_id: spec.left_weapon_id.clone(),
+        fallback_id: spec.left_fallback_id.clone(),
+        gap_after_samples: INTRO_GAP_SAMPLES,
+    });
+    clips.push(AnnouncerClipRef {
+        primary_id: String::from("versus"),
+        fallback_id: None,
+        gap_after_samples: INTRO_GAP_SAMPLES,
+    });
+    clips.push(AnnouncerClipRef {
+        primary_id: spec.right_weapon_id.clone(),
+        fallback_id: spec.right_fallback_id.clone(),
+        gap_after_samples: 0,
+    });
+    AnnouncerTrack::assemble_sequence(voice_bank_dir, spec.total_frames, spec.start_sample, &clips)
+}
+
+/// Match metadata specifying which announcer clips to place and at which 60 Hz ticks.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnnouncerSpec {
     /// Exact total number of 60 FPS video frames (`total_sample_frames = total_frames * 800`).
     pub total_frames: u64,
@@ -88,6 +175,10 @@ pub struct AnnouncerSpec {
     pub winner_id: Option<String>,
     /// Optional fallback weapon ID for the winner (e.g. mirror matchups).
     pub winner_fallback_id: Option<String>,
+    /// Winner remaining HP ratio (`winner_hp / winner_max_hp`) at KO, used to trigger `ko_clutch.wav`.
+    pub winner_hp_ratio: Option<f32>,
+    /// Deterministic match seed used for opening callout rotation (`fight.wav` / `hajime.wav`).
+    pub match_seed: u64,
     /// Exact 60 Hz frame index when the KO occurred (`ko_time_sec = ko_tick / 60.0`).
     pub ko_tick: Option<u64>,
     /// Which intro announcement plays at match start (`Matchup`, `FightOnly`, or `Disabled`).
@@ -101,6 +192,8 @@ pub struct AnnouncerTrack {
     /// Interleaved stereo samples `[L0, R0, L1, R1, ...]` in `[-1.0, 1.0]`.
     samples: Vec<f32>,
     clips_loaded: usize,
+    /// Exact active `[start_sample, end_sample)` windows for placed clips (stereo sample frames).
+    active_windows: Vec<(usize, usize)>,
 }
 
 impl AnnouncerTrack {
@@ -131,11 +224,17 @@ impl AnnouncerTrack {
             .unwrap_or(0)
             .saturating_mul(SAMPLES_PER_TICK);
         let mut samples = vec![0.0_f32; total_sample_frames.saturating_mul(2)];
+        let mut active_windows = Vec::new();
         let mut clips_loaded = 0_usize;
         let mut truncated = false;
 
-        let (intro_loaded, intro_truncated) =
-            mix_intro_sequence(voice_bank_dir, spec, &mut samples, total_sample_frames);
+        let (intro_loaded, intro_truncated) = mix_intro_sequence(
+            voice_bank_dir,
+            spec,
+            &mut samples,
+            total_sample_frames,
+            &mut active_windows,
+        );
         clips_loaded += intro_loaded;
         truncated |= intro_truncated;
 
@@ -147,6 +246,7 @@ impl AnnouncerTrack {
                 ko_mode,
                 &mut samples,
                 total_sample_frames,
+                &mut active_windows,
             );
             clips_loaded += ko_loaded;
             truncated |= ko_truncated;
@@ -160,6 +260,7 @@ impl AnnouncerTrack {
             total_sample_frames,
             samples,
             clips_loaded,
+            active_windows,
         }
     }
 
@@ -194,6 +295,7 @@ impl AnnouncerTrack {
         }
 
         let mut truncated = false;
+        let mut active_windows = Vec::with_capacity(loaded.len());
         let mut cursor = start_sample;
         for (buf, gap) in &loaded {
             if cursor >= total_sample_frames {
@@ -201,6 +303,10 @@ impl AnnouncerTrack {
                 break;
             }
             let clip_frames = buf.len() / 2;
+            let end_frame = cursor.saturating_add(clip_frames).min(total_sample_frames);
+            if end_frame > cursor {
+                active_windows.push((cursor, end_frame));
+            }
             if mix_clip(&mut samples, total_sample_frames, cursor, buf) {
                 truncated = true;
             }
@@ -215,6 +321,7 @@ impl AnnouncerTrack {
             total_sample_frames,
             samples,
             clips_loaded: loaded.len(),
+            active_windows,
         }
     }
 
@@ -309,6 +416,13 @@ impl AnnouncerTrack {
         self.clips_loaded
     }
 
+    /// Returns the exact active `[start_sample, end_sample)` windows for all placed announcer
+    /// clips (in stereo sample frames at `48 kHz`), clamped to `total_sample_frames`.
+    #[must_use]
+    pub fn active_windows(&self) -> &[(usize, usize)] {
+        &self.active_windows
+    }
+
     /// Writes this track as a `48 kHz`, 2-channel, 16-bit PCM `.wav` file.
     ///
     /// # Errors
@@ -343,7 +457,7 @@ fn spotlight_clip_refs(
     [
         AnnouncerClipRef {
             primary_id: round_clip_id.to_owned(),
-            fallback_id: None,
+            fallback_id: round_clip_fallback(round_clip_id).map(str::to_owned),
             gap_after_samples: SPOTLIGHT_ROUND_GAP_SAMPLES,
         },
         AnnouncerClipRef {
@@ -364,12 +478,13 @@ fn spotlight_clip_refs(
     ]
 }
 
-/// Mixes the configured match intro hook starting at `t = 0.05 s`.
+/// Mixes the configured match intro hook starting at `t = 0.05 s` (or `t = 0.00 s` for `FightImmediate`).
 fn mix_intro_sequence(
     voice_bank_dir: &Path,
     spec: &AnnouncerSpec,
     samples: &mut [f32],
     total_sample_frames: usize,
+    active_windows: &mut Vec<(usize, usize)>,
 ) -> (usize, bool) {
     let mut intro_clips: Vec<Vec<f32>> = Vec::with_capacity(3);
     match spec.intro_mode {
@@ -391,7 +506,9 @@ fn mix_intro_sequence(
             }
         }
         MatchIntroAnnouncer::FightOnly | MatchIntroAnnouncer::FightImmediate => {
-            if let Some(clip) = load_clip(voice_bank_dir, "fight", None) {
+            let opening_id = opening_callout_clip_id(voice_bank_dir, spec.match_seed);
+            let fallback = (opening_id != "fight").then_some("fight");
+            if let Some(clip) = load_clip(voice_bank_dir, opening_id, fallback) {
                 intro_clips.push(clip);
             }
         }
@@ -411,6 +528,10 @@ fn mix_intro_sequence(
             break;
         }
         let clip_frames = clip.len() / 2;
+        let end_frame = cursor.saturating_add(clip_frames).min(total_sample_frames);
+        if end_frame > cursor {
+            active_windows.push((cursor, end_frame));
+        }
         if mix_clip(samples, total_sample_frames, cursor, clip) {
             truncated = true;
         }
@@ -422,39 +543,51 @@ fn mix_intro_sequence(
     (intro_clips.len(), truncated)
 }
 
-/// Mixes the KO & winner announcement (`ko + 200ms + [winner] + 80ms + wins`) starting at `ko_tick`.
-fn mix_ko_sequence(
-    voice_bank_dir: &Path,
-    spec: &AnnouncerSpec,
-    ko_tick: u64,
-    ko_mode: MatchKoAnnouncer,
-    samples: &mut [f32],
-    total_sample_frames: usize,
-) -> (usize, bool) {
-    let ko_start = usize::try_from(ko_tick)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(SAMPLES_PER_TICK);
+fn build_ko_items(voice_bank_dir: &Path, spec: &AnnouncerSpec) -> Vec<(Vec<f32>, usize)> {
     let mut ko_items: Vec<(Vec<f32>, usize)> = Vec::with_capacity(3);
+    let is_clutch = spec
+        .winner_hp_ratio
+        .is_some_and(|r| r.is_finite() && r <= CLUTCH_HP_RATIO_THRESHOLD);
+    let ko_clip = if is_clutch {
+        load_clip_quiet(voice_bank_dir, "ko_clutch", None)
+            .or_else(|| load_clip(voice_bank_dir, "ko", None))
+    } else {
+        load_clip(voice_bank_dir, "ko", None)
+    };
 
-    if let Some(ko_clip) = load_clip(voice_bank_dir, "ko", None) {
-        ko_items.push((ko_clip, KO_TO_WINNER_GAP_SAMPLES));
-    }
-    if let Some(winner_id) = spec.winner_id.as_deref()
-        && let Some(winner_clip) = load_clip(
-            voice_bank_dir,
-            winner_id,
-            spec.winner_fallback_id.as_deref(),
-        )
-    {
-        ko_items.push((winner_clip, WINNER_TO_WINS_GAP_SAMPLES));
-    }
-    if let Some(wins_clip) = load_clip(voice_bank_dir, "wins", None) {
-        ko_items.push((wins_clip, 0));
+    let full_wins_clip = spec.winner_id.as_deref().and_then(|winner_id| {
+        let primary = format!("{winner_id}_wins");
+        let fallback = spec
+            .winner_fallback_id
+            .as_deref()
+            .filter(|fb| *fb != winner_id)
+            .map(|fb| format!("{fb}_wins"));
+        load_clip_quiet(voice_bank_dir, &primary, fallback.as_deref())
+    });
+
+    if let Some(full_wins) = full_wins_clip {
+        if let Some(ko) = ko_clip {
+            ko_items.push((ko, KO_TO_FULL_WINS_GAP_SAMPLES));
+        }
+        ko_items.push((full_wins, 0));
+    } else {
+        if let Some(ko) = ko_clip {
+            ko_items.push((ko, KO_TO_WINNER_GAP_SAMPLES));
+        }
+        if let Some(winner_id) = spec.winner_id.as_deref()
+            && let Some(winner_clip) = load_clip(
+                voice_bank_dir,
+                winner_id,
+                spec.winner_fallback_id.as_deref(),
+            )
+        {
+            ko_items.push((winner_clip, WINNER_TO_WINS_GAP_SAMPLES));
+        }
+        if let Some(wins_clip) = load_clip(voice_bank_dir, "wins", None) {
+            ko_items.push((wins_clip, 0));
+        }
     }
 
-    if ko_items.is_empty() {
-        return (0, false);
-    }
     if let Some(last) = ko_items.last_mut() {
         last.1 = 0;
     }
@@ -464,14 +597,38 @@ fn mix_ko_sequence(
     {
         first.1 = WINNER_TO_WINS_GAP_SAMPLES;
     }
+    ko_items
+}
+
+/// Mixes the KO & winner announcement starting at `ko_tick`.
+///
+/// Uses `ko_clutch.wav` when `winner_hp_ratio <= CLUTCH_HP_RATIO_THRESHOLD` (if present, else
+/// `ko.wav`). Prefers full-phrase `<winner>_wins.wav` with a tight `50 ms` gap when available;
+/// falls back seamlessly to the legacy `[winner] + 80ms + wins` sequence otherwise.
+fn mix_ko_sequence(
+    voice_bank_dir: &Path,
+    spec: &AnnouncerSpec,
+    ko_tick: u64,
+    ko_mode: MatchKoAnnouncer,
+    samples: &mut [f32],
+    total_sample_frames: usize,
+    active_windows: &mut Vec<(usize, usize)>,
+) -> (usize, bool) {
+    let ko_start = usize::try_from(ko_tick)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(SAMPLES_PER_TICK);
+    let mut ko_items = build_ko_items(voice_bank_dir, spec);
+    if ko_items.is_empty() {
+        return (0, false);
+    }
 
     let available = total_sample_frames.saturating_sub(ko_start);
     if available == 0 {
         return (ko_items.len(), false);
     }
 
-    // In FitWindow mode (short post-KO tail such as 1.4s), drop trailing clips (`wins`, then
-    // `[winner]`) that cannot complete inside `available` so words are never sliced mid-syllable.
+    // In FitWindow mode (short post-KO tail such as 1.4s), drop trailing clips that cannot
+    // complete inside `available` so words are never sliced mid-syllable.
     if ko_mode == MatchKoAnnouncer::FitWindow {
         while ko_items.len() > 1 {
             let sum: usize = ko_items.iter().map(|(clip, _)| clip.len() / 2).sum();
@@ -510,6 +667,10 @@ fn mix_ko_sequence(
             break;
         }
         let clip_frames = clip.len() / 2;
+        let end_frame = cursor.saturating_add(clip_frames).min(total_sample_frames);
+        if end_frame > cursor {
+            active_windows.push((cursor, end_frame));
+        }
         if mix_clip(samples, total_sample_frames, cursor, clip) {
             truncated = true;
         }
@@ -642,6 +803,16 @@ fn probe_clip_frames(
     usize::try_from(reader.duration()).ok()
 }
 
+/// Quietly loads a `48 kHz` `.wav` clip without warning if the file does not exist.
+fn load_clip_quiet(
+    voice_bank_dir: &Path,
+    primary_id: &str,
+    fallback_id: Option<&str>,
+) -> Option<Vec<f32>> {
+    let chosen_path = resolve_clip_path_quiet(voice_bank_dir, primary_id, fallback_id)?;
+    load_clip_from_path(&chosen_path)
+}
+
 /// Reads a `48 kHz` `.wav` clip from `voice_bank_dir`, returning interleaved stereo `f32` samples.
 ///
 /// Logs a warning to `stderr` and returns `None` on missing or incompatible files.
@@ -651,7 +822,11 @@ fn load_clip(
     fallback_id: Option<&str>,
 ) -> Option<Vec<f32>> {
     let chosen_path = resolve_clip_path(voice_bank_dir, primary_id, fallback_id)?;
-    let reader = match hound::WavReader::open(&chosen_path) {
+    load_clip_from_path(&chosen_path)
+}
+
+fn load_clip_from_path(chosen_path: &Path) -> Option<Vec<f32>> {
+    let reader = match hound::WavReader::open(chosen_path) {
         Ok(reader) => reader,
         Err(err) => {
             eprintln!(
@@ -681,7 +856,7 @@ fn load_clip(
         return None;
     }
 
-    let raw_samples = decode_wav_samples(reader, spec, &chosen_path)?;
+    let raw_samples = decode_wav_samples(reader, spec, chosen_path)?;
     if spec.channels == 1 {
         let mut stereo = Vec::with_capacity(raw_samples.len().saturating_mul(2));
         for s in raw_samples {
@@ -832,6 +1007,7 @@ mod tests {
             winner_fallback_id: None,
             ko_tick: Some(ko_tick),
             intro_mode: MatchIntroAnnouncer::Matchup,
+            ..AnnouncerSpec::default()
         };
 
         let track = AnnouncerTrack::assemble(&dir, &spec);
@@ -912,6 +1088,7 @@ mod tests {
             winner_fallback_id: None,
             ko_tick: Some(ko_tick),
             intro_mode: MatchIntroAnnouncer::Matchup,
+            ..AnnouncerSpec::default()
         };
 
         let track = AnnouncerTrack::assemble(&dir, &spec);
@@ -970,6 +1147,7 @@ mod tests {
             winner_fallback_id: None,
             ko_tick: Some(ko_tick),
             intro_mode: MatchIntroAnnouncer::FightImmediate,
+            ..AnnouncerSpec::default()
         };
 
         let track = AnnouncerTrack::assemble_with_options(

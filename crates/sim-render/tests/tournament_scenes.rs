@@ -166,6 +166,7 @@ fn announcer_spotlight_champion_and_fight_only_sequences_match_exact_samples()
         winner_fallback_id: None,
         ko_tick: Some(120),
         intro_mode: MatchIntroAnnouncer::FightOnly,
+        ..AnnouncerSpec::default()
     };
     let fight_track = AnnouncerTrack::assemble(&dir, &fight_spec);
     // fight (1) + ko + demon_katana + wins (3) = 4 clips total.

@@ -6,6 +6,13 @@ AI agents must append an entry under `[Unreleased]` upon completing any feature,
 ## [Unreleased]
 
 ### Added
+- **Kuro-Neko Arena Master Voice Bank + BGM Auto-Ducking + Winner & Versus Callouts (`scripts`, `sim-render`):**
+  - Added deterministic generator `scripts/generate_voice_bank_kuro.py` creating 29 stereo `48 kHz` 16-bit PCM WAV clips in `assets/voice_bank_kuro/` (non-destructive; legacy `assets/voice_bank/` untouched) using native Kokoro-82M tensor voice blending (`0.60 * am_fenrir + 0.40 * jm_kumo` for English, `0.85 * jm_kumo + 0.15 * am_fenrir` with raw Japanese phonemes `haʥime!` for `"Hajime!"`), pronunciation overrides (`[Aegis](/ˈiʤɪs/)`, `[Gladius](/ɡlˈɑdiəs/)`), uniform `-1.8` semitone / grit EQ / `tanh` saturation / `240 ms` dojo slapback DSP, procedural *Hyōshigi*/*Taiko*/bronze-gong/low feline growl sonic signatures (zero external audio assets; zero loud percussive layering on the 8 weapon names and 8 `*_wins` phrases), strict duration caps (`ko_clutch <= 0.90 s`, `*_wins <= 1.00 s`), `-1.0 dBFS` peak normalization, and `out/preview/kuro_voice_audition.wav`.
+  - Upgraded `crates/sim-render/src/{announcer,audio,export,lib}.rs` (zero new Rust deps, zero `unsafe`, exact `0.000 ms` A/V drift):
+    - Added `BgmAutoDucker` & `apply_bgm_auto_ducking` (`BGM_DUCK_GAIN_DB = -5.0`, `15 ms` attack, `180 ms` release) driven by `AnnouncerTrack::active_windows()`.
+    - Aligned FFmpeg BGM `sidechaincompress` in `export.rs` to a single consistent ducking path (`ratio=1.8:attack=15:release=180`, no double-ducking).
+    - Added `ko_clutch.wav` trigger (`winner_hp_ratio <= 0.15`) + full-phrase `<winner>_wins.wav` (`50 ms` gap, `40 ms` gentle tail fade-out safety on short `--post-ko-secs`, seamless fallback to legacy `assets/voice_bank/` layout), deterministic `fight.wav` / `hajime.wav` opening rotation (`opening_callout_clip_id`), and `TournamentIntroSpec` / `schedule_tournament_intro` (`[round] -> <left> -> versus -> <right>` with `quarterfinal<->qf`, `semifinal<->sf`, `grand_final<->final` aliases).
+  - Added TDD regression suite `crates/sim-render/tests/kuro_announcer.rs` and updated `AnnouncerSpec` struct literals in existing render tests.
 - **Phase 4B (Season 2) — Headless Balance Tuning (560-Match Audit -> `43.6%–57.1% WR`, `<= 31.92 s`, `0.0%` Draws):**
   - Reduced `PROJECTILE_PARRY_GAUGE_BONUS` from `8.0` to `2.5` (`crates/sim-core/src/{projectile,lib}.rs`) so parrying ranged projectiles no longer over-charges opponents' Ultimate gauges while keeping weapon-vs-weapon parry gauge full (`18.0`).
   - Tuned 6 weapons (`crates/sim-core/src/{weapons,world}.rs`) while preserving all Season 2 identities, visual scaling, and untouched `demon_katana`/`dragon_slayer` hashes:

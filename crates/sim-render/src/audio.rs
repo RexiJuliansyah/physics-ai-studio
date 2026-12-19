@@ -30,6 +30,147 @@ pub const AUDIO_SAMPLE_RATE: u32 = crate::procedural_sfx::SFX_SAMPLE_RATE;
 /// Exact number of stereo audio sample frames per 60 FPS simulation tick.
 pub const SAMPLES_PER_TICK: usize = 800;
 
+/// BGM attenuation applied whenever an announcer clip is active (`-5.0 dB` ≈ `0.5623x`).
+pub const BGM_DUCK_GAIN_DB: f32 = -5.0;
+/// BGM auto-ducking attack time in stereo sample frames (`15 ms` at `48 kHz`).
+pub const BGM_DUCK_ATTACK_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize * 15) / 1000;
+/// BGM auto-ducking release time in stereo sample frames (`180 ms` at `48 kHz`).
+pub const BGM_DUCK_RELEASE_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize * 180) / 1000;
+
+pub use crate::announcer::{
+    CLUTCH_HP_RATIO_THRESHOLD, GENTLE_TAIL_FADE_OUT_SAMPLES, KO_TO_FULL_WINS_GAP_SAMPLES,
+    TournamentIntroSpec, opening_callout_clip_id, schedule_tournament_intro,
+};
+
+/// Deterministic offline BGM auto-ducker driven by exact announcer clip windows.
+///
+/// Attenuates BGM gain by [`BGM_DUCK_GAIN_DB`] (`-5.0 dB`, ~`0.562x`) with a linear
+/// `15 ms` attack and `180 ms` release while preserving the exact sample count (`0.000 ms` drift).
+/// Note: MP4 export applies BGM ducking once via FFmpeg `sidechaincompress` (matching `-5.0 dB`,
+/// `15 ms` / `180 ms`) so this helper should not be stacked onto that same FFmpeg-ducked stream.
+#[derive(Debug, Clone)]
+pub struct BgmAutoDucker {
+    windows: Vec<(usize, usize)>,
+    duck_gain: f32,
+    attack_samples: usize,
+    release_samples: usize,
+}
+
+impl BgmAutoDucker {
+    /// Builds a ducker from announcer active `[start_sample, end_sample)` stereo frame intervals.
+    ///
+    /// Empty intervals (`end <= start`) are discarded, and overlapping or contiguous intervals are
+    /// deterministically sorted and merged so closely spaced words stay smoothly ducked.
+    #[must_use]
+    pub fn from_windows(windows: &[(usize, usize)]) -> Self {
+        let mut sorted: Vec<(usize, usize)> =
+            windows.iter().copied().filter(|(s, e)| *e > *s).collect();
+        sorted.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        for (start, end) in sorted {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        Self {
+            windows: merged,
+            duck_gain: db_to_gain(BGM_DUCK_GAIN_DB),
+            attack_samples: BGM_DUCK_ATTACK_SAMPLES,
+            release_samples: BGM_DUCK_RELEASE_SAMPLES,
+        }
+    }
+
+    /// Builds a ducker directly from an assembled [`crate::announcer::AnnouncerTrack`].
+    #[must_use]
+    pub fn from_announcer(track: &crate::announcer::AnnouncerTrack) -> Self {
+        Self::from_windows(track.active_windows())
+    }
+
+    /// Returns the merged active `[start_sample, end_sample)` intervals.
+    #[must_use]
+    pub fn windows(&self) -> &[(usize, usize)] {
+        &self.windows
+    }
+
+    /// Evaluates the linear BGM ducking gain multiplier at stereo `sample_frame`.
+    #[must_use]
+    pub fn gain_at(&self, sample_frame: usize) -> f32 {
+        let mut gain = 1.0_f32;
+        for &(start, end) in &self.windows {
+            if sample_frame < start {
+                break;
+            }
+            let release_end = end.saturating_add(self.release_samples);
+            if sample_frame >= release_end {
+                continue;
+            }
+            let win_gain = if sample_frame < end {
+                let elapsed = sample_frame - start;
+                if self.attack_samples == 0 || elapsed >= self.attack_samples {
+                    self.duck_gain
+                } else {
+                    let t = (elapsed as f32 / self.attack_samples as f32).clamp(0.0, 1.0);
+                    (self.duck_gain - 1.0).mul_add(t, 1.0)
+                }
+            } else {
+                // If the clip was shorter than `attack_samples`, release from the actual gain
+                // reached at `end` to guarantee zero step discontinuity.
+                let dur = end - start;
+                let end_gain = if self.attack_samples == 0 || dur >= self.attack_samples {
+                    self.duck_gain
+                } else {
+                    let t = (dur as f32 / self.attack_samples as f32).clamp(0.0, 1.0);
+                    (self.duck_gain - 1.0).mul_add(t, 1.0)
+                };
+                if self.release_samples == 0 {
+                    1.0
+                } else {
+                    let elapsed = sample_frame - end;
+                    let t = (elapsed as f32 / self.release_samples as f32).clamp(0.0, 1.0);
+                    (1.0 - end_gain).mul_add(t, end_gain)
+                }
+            };
+            gain = gain.min(win_gain);
+        }
+        gain
+    }
+
+    /// Applies the ducking envelope in-place to interleaved stereo BGM samples `[L0, R0, ...]`.
+    ///
+    /// Never resizes `bgm_interleaved`, guaranteeing exact `0.000 ms` drift.
+    pub fn apply_interleaved(&self, bgm_interleaved: &mut [f32]) {
+        if self.windows.is_empty() {
+            return;
+        }
+        let stereo_frames = bgm_interleaved.len() / 2;
+        for frame in 0..stereo_frames {
+            let g = self.gain_at(frame);
+            if g < 1.0 {
+                let idx = frame.saturating_mul(2);
+                if let Some(l) = bgm_interleaved.get_mut(idx) {
+                    *l *= g;
+                }
+                if let Some(r) = bgm_interleaved.get_mut(idx + 1) {
+                    *r *= g;
+                }
+            }
+        }
+    }
+}
+
+/// Applies deterministic `-5.0 dB` (`15 ms` attack, `180 ms` release) BGM auto-ducking in-place
+/// driven by `track.active_windows()`, keeping the exact sample length unchanged.
+pub fn apply_bgm_auto_ducking(
+    bgm_interleaved: &mut [f32],
+    track: &crate::announcer::AnnouncerTrack,
+) {
+    BgmAutoDucker::from_announcer(track).apply_interleaved(bgm_interleaved);
+}
+
 /// Damage at or above which a heavy weapon hit is treated as critical.
 pub const HEAVY_CRIT_DAMAGE: f32 = 18.0;
 /// Relative level of the extra `ShieldBlock` layer on parries involving a shield.

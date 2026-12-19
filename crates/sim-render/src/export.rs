@@ -12,7 +12,8 @@ use std::thread;
 use sim_core::{CompiledMatch, ContestantConfig, FIXED_DT, MatchConfig, SimEvent, SimulationWorld};
 
 use crate::announcer::{
-    AnnouncerSpec, AnnouncerTrack, MatchIntroAnnouncer, MatchKoAnnouncer, TAIL_FADE_OUT_SAMPLES,
+    AnnouncerSpec, AnnouncerTrack, GENTLE_TAIL_FADE_OUT_SAMPLES, MatchIntroAnnouncer,
+    MatchKoAnnouncer, TAIL_FADE_OUT_SAMPLES,
 };
 use crate::audio::{AUDIO_SAMPLE_RATE, AudioTrack};
 use crate::camera::Camera2D;
@@ -1096,6 +1097,7 @@ fn prepare_timeline_and_audio(
     let mut sim_total_frames: u64 = 0;
     let mut remaining_tail: Option<u64> = None;
     let mut winner_id: Option<String> = None;
+    let mut winner_hp_ratio: Option<f32> = None;
     let mut ko_tick: Option<u64> = None;
     let mut first_contact_tick: Option<u64> = None;
     let mut final_state_hash: Option<String> = None;
@@ -1144,6 +1146,18 @@ fn prepare_timeline_and_audio(
             }
             *tail -= 1;
         } else if is_finished {
+            winner_hp_ratio = last_combat_snapshot
+                .bodies
+                .iter()
+                .find(|b| snap_winner.as_deref() == Some(b.id.as_str()))
+                .or_else(|| last_combat_snapshot.bodies.iter().find(|b| !b.eliminated))
+                .and_then(|b| {
+                    if b.max_hp.is_finite() && b.max_hp > 0.0 && b.hp.is_finite() {
+                        Some((b.hp / b.max_hp).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    }
+                });
             winner_id = snap_winner;
             ko_tick = Some(frame_idx);
             final_state_hash = Some(last_combat_snapshot.state_hash_sha256());
@@ -1263,11 +1277,13 @@ fn prepare_timeline_and_audio(
             left_id,
             right_id,
             winner_id: winner_id.clone(),
+            winner_hp_ratio,
+            match_seed: seed,
             ko_tick: output_ko_tick,
             intro_mode: effective_intro_mode,
         };
         let (ko_mode, ann_fade_samples) = if options.post_ko_secs.is_some() {
-            (MatchKoAnnouncer::FitWindow, short_tail_fade_samples)
+            (MatchKoAnnouncer::FitWindow, GENTLE_TAIL_FADE_OUT_SAMPLES)
         } else {
             (MatchKoAnnouncer::Full, TAIL_FADE_OUT_SAMPLES)
         };
@@ -1531,7 +1547,7 @@ fn build_scene_audio_filter(
                 audio.announcer_db
             ));
             stages.push(String::from(
-                "[bgm_in][ann_sc]sidechaincompress=threshold=0.04:ratio=3:attack=15:release=250:knee=2.8:makeup=1[bgm_ducked]",
+                "[bgm_in][ann_sc]sidechaincompress=threshold=0.04:ratio=1.8:attack=15:release=180:knee=2.8:makeup=1[bgm_ducked]",
             ));
             stages.push(String::from(
                 "[ann_mix][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]",
@@ -1618,9 +1634,10 @@ fn build_automix_filter_complex(
                 options.announcer_db
             ));
             if duck_bgm {
-                // Ducks BGM by ~7-8 dB while announcer speaks (RMS ~ -16 dB vs -28 dB threshold).
+                // Single BGM ducking path: ducks BGM by ~5.0 dB while announcer speaks
+                // (attack 15 ms, release 180 ms; no duplicate PCM ducking applied upstream).
                 stages.push(String::from(
-                    "[bgm_in][ann_sc_bgm]sidechaincompress=threshold=0.04:ratio=3:attack=15:release=250:knee=2.8:makeup=1[bgm_ducked]",
+                    "[bgm_in][ann_sc_bgm]sidechaincompress=threshold=0.04:ratio=1.8:attack=15:release=180:knee=2.8:makeup=1[bgm_ducked]",
                 ));
             }
             if duck_sfx {
@@ -1888,7 +1905,7 @@ mod tests {
         assert!(filter.contains("afade=t=out:st=38.800000:d=1.200000[bgm_in]"));
         assert!(filter.contains("asplit=3[ann_mix][ann_sc_bgm][ann_sc_sfx]"));
         assert!(filter.contains(
-            "[bgm_in][ann_sc_bgm]sidechaincompress=threshold=0.04:ratio=3:attack=15:release=250"
+            "[bgm_in][ann_sc_bgm]sidechaincompress=threshold=0.04:ratio=1.8:attack=15:release=180"
         ));
         assert!(filter.contains(
             "[sfx_in][ann_sc_sfx]sidechaincompress=threshold=0.04:ratio=1.65:attack=10:release=180"

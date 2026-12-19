@@ -729,6 +729,7 @@ fn match17_cinematic_ko_preserves_golden_hash_exact_audio_samples_and_export_sum
             winner_fallback_id: None,
             ko_tick: timeline.ko_shatter_frame,
             intro_mode: MatchIntroAnnouncer::Disabled,
+            ..AnnouncerSpec::default()
         },
     );
     assert_eq!(ann.total_sample_frames(), expected_samples);

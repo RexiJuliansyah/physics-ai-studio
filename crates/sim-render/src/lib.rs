@@ -23,13 +23,17 @@ use sim_core::RenderSnapshot;
 
 pub use announcer::{
     AnnouncerClipRef, AnnouncerSpec, AnnouncerTrack, CHAMPION_GAP_SAMPLES, CHAMPION_START_SAMPLES,
-    INTRO_GAP_SAMPLES, INTRO_START_SAMPLES, KO_TO_WINNER_GAP_SAMPLES, MatchIntroAnnouncer,
-    MatchKoAnnouncer, SHORT_TAIL_FADE_OUT_SAMPLES, SPOTLIGHT_ROUND_GAP_SAMPLES,
-    TAIL_FADE_OUT_SAMPLES, WINNER_TO_WINS_GAP_SAMPLES,
+    CLUTCH_HP_RATIO_THRESHOLD, GENTLE_TAIL_FADE_OUT_SAMPLES, INTRO_GAP_SAMPLES,
+    INTRO_START_SAMPLES, KO_TO_FULL_WINS_GAP_SAMPLES, KO_TO_WINNER_GAP_SAMPLES,
+    MatchIntroAnnouncer, MatchKoAnnouncer, SHORT_TAIL_FADE_OUT_SAMPLES,
+    SPOTLIGHT_ROUND_GAP_SAMPLES, TAIL_FADE_OUT_SAMPLES, TournamentIntroSpec,
+    WINNER_TO_WINS_GAP_SAMPLES, opening_callout_clip_id, round_clip_fallback,
+    schedule_tournament_intro,
 };
 pub use audio::{
-    AUDIO_SAMPLE_RATE, AudioTrack, HEAVY_CRIT_DAMAGE, SAMPLES_PER_TICK, SfxCue, SfxPreview,
-    render_sfx_preview,
+    AUDIO_SAMPLE_RATE, AudioTrack, BGM_DUCK_ATTACK_SAMPLES, BGM_DUCK_GAIN_DB,
+    BGM_DUCK_RELEASE_SAMPLES, BgmAutoDucker, HEAVY_CRIT_DAMAGE, SAMPLES_PER_TICK, SfxCue,
+    SfxPreview, apply_bgm_auto_ducking, render_sfx_preview,
 };
 pub use camera::Camera2D;
 pub use cinematic::{
