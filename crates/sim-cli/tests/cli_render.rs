@@ -997,3 +997,67 @@ fn cli_render_retention_hook_preserves_hash_trims_duration_and_has_zero_av_drift
     let _ = fs::remove_dir_all(&out_dir);
     Ok(())
 }
+
+#[test]
+fn cli_render_accepts_intro_announcer_modes_and_rejects_invalid()
+-> Result<(), Box<dyn std::error::Error>> {
+    let out_dir =
+        std::env::temp_dir().join(format!("sim_cli_render_intro_modes_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir)?;
+    let out_mp4 = out_dir.join("render.mp4");
+    let out_str = out_mp4.to_str().ok_or("non-utf8 out path")?;
+
+    for mode in ["matchup", "fight-only", "fight-immediate", "disabled"] {
+        let output = Command::new(sim_cli_bin())
+            .args([
+                "render",
+                "--left",
+                "demon_katana",
+                "--right",
+                "executioner_axe",
+                "--seed",
+                "49883",
+                "--aspect",
+                "9:16",
+                "--intro-announcer",
+                mode,
+                "--max-ticks",
+                "5",
+                "--out",
+                out_str,
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "`--intro-announcer {mode}` failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let bad = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "demon_katana",
+            "--right",
+            "executioner_axe",
+            "--seed",
+            "49883",
+            "--intro-announcer",
+            "bogus",
+            "--max-ticks",
+            "5",
+            "--out",
+            out_str,
+        ])
+        .output()?;
+    assert!(
+        !bad.status.success(),
+        "invalid --intro-announcer value must fail cleanly"
+    );
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

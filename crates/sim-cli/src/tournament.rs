@@ -91,6 +91,16 @@ pub struct TournamentCliArgs {
     pub arena: Option<ArenaPreset>,
     /// Optional fixed frame count override for non-match scenes (useful for fast debug CI tests).
     pub scene_frames: Option<u64>,
+    /// Whether to export standalone vertical duel clips.
+    pub export_shorts: bool,
+    /// Optional explicit tail for 16:9 match clips.
+    pub post_ko_secs: Option<f32>,
+    /// Vertical Shorts post-KO tail in seconds.
+    pub shorts_post_ko_secs: f32,
+    /// Vertical Shorts pre-contact lead in seconds.
+    pub shorts_pre_contact_lead: f32,
+    /// Optional vertical Shorts hook callout override.
+    pub shorts_hook_callout: Option<String>,
 }
 
 /// Kind of rendered segment in the deterministic tournament timeline.
@@ -376,6 +386,19 @@ fn validate_cli_args(args: &TournamentCliArgs) -> Result<()> {
         bail!("--max-ticks must be at least 1");
     }
     for (flag, val) in [
+        ("--shorts-post-ko-secs", args.shorts_post_ko_secs),
+        ("--shorts-pre-contact-lead", args.shorts_pre_contact_lead),
+    ] {
+        if !val.is_finite() || val < 0.0 {
+            bail!("{flag} must be finite and >= 0.0, got {val}");
+        }
+    }
+    if let Some(post_ko_secs) = args.post_ko_secs
+        && (!post_ko_secs.is_finite() || post_ko_secs < 0.0)
+    {
+        bail!("--post-ko-secs must be finite and >= 0.0, got {post_ko_secs}");
+    }
+    for (flag, val) in [
         ("--bgm-db", args.bgm_db),
         ("--sfx-db", args.sfx_db),
         ("--announcer-db", args.announcer_db),
@@ -524,6 +547,12 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
         probed_segments.push((seg, dur));
     }
 
+    let short_entries = if args.export_shorts {
+        render_shorts(&bracket, args, &args.out_dir.join("shorts"))?
+    } else {
+        Vec::new()
+    };
+
     // Phase 3: Write `concat_list.txt`, concatenate via `-c copy`, and write `chapters.txt`.
     let filenames: Vec<String> = probed_segments
         .iter()
@@ -547,6 +576,19 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
 
     let total_dur = probe_media_duration_secs(&final_mp4)
         .context("failed probing final concatenated tournament MP4")?;
+    let manifest = build_manifest_json(
+        &bracket,
+        total_dur,
+        &probed_segments,
+        &short_entries,
+        args.voice_bank.as_deref(),
+    );
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .context("failed to serialize tournament manifest")?;
+    write_file_atomic(
+        &args.out_dir.join("manifest.json"),
+        manifest_json.as_bytes(),
+    )?;
     println!(
         "TOURNAMENT_COMPLETE out={} duration={:.2}s segments={} rendered={} skipped={} champion={} elapsed={:.2}s",
         final_mp4.display(),
@@ -660,6 +702,9 @@ fn render_single_segment(
                 loudnorm: args.loudnorm,
                 intro_announcer: MatchIntroAnnouncer::FightOnly,
                 match_banner: Some(banner),
+                post_ko_secs: args
+                    .post_ko_secs
+                    .or_else(|| args.voice_bank.as_ref().map(|_| 2.2)),
                 ..ExportOptions::new(AspectRatio::Widescreen16x9, tmp_path.to_path_buf())
             };
             export_match_to_mp4_with_renderer(renderer, &match_cfg, record.seed, &opts)?;
@@ -702,6 +747,275 @@ fn render_single_segment(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ShortManifestEntry {
+    filename: String,
+    metrics: MatchManifestMetrics,
+}
+
+#[derive(Debug, Clone)]
+struct MatchManifestMetrics {
+    match_label: String,
+    round: TournamentRound,
+    left_id: String,
+    right_id: String,
+    seed: u64,
+    winner: String,
+    winner_hp: f32,
+    winner_max_hp: f32,
+    is_clutch: bool,
+    sim_duration_secs: f32,
+    video_duration_secs: f64,
+    first_contact_secs: Option<f32>,
+    max_gap_secs: f32,
+    parries: u32,
+    hits: u32,
+    ultimates_left: u32,
+    ultimates_right: u32,
+    final_state_hash: String,
+    opening_callout: String,
+}
+
+impl MatchManifestMetrics {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "match_label": self.match_label,
+            "round": self.round,
+            "left_id": self.left_id,
+            "right_id": self.right_id,
+            "seed": self.seed,
+            "winner": self.winner,
+            "winner_hp": self.winner_hp,
+            "winner_max_hp": self.winner_max_hp,
+            "is_clutch": self.is_clutch,
+            "sim_duration_secs": self.sim_duration_secs,
+            "video_duration_secs": self.video_duration_secs,
+            "first_contact_secs": self.first_contact_secs,
+            "max_gap_secs": self.max_gap_secs,
+            "parries": self.parries,
+            "hits": self.hits,
+            "ultimates_left": self.ultimates_left,
+            "ultimates_right": self.ultimates_right,
+            "final_state_hash": self.final_state_hash,
+            "opening_callout": self.opening_callout,
+        })
+    }
+}
+
+fn build_manifest_json(
+    bracket: &TournamentBracket,
+    final_video_duration_secs: f64,
+    probed_segments: &[(PlannedSegment, f64)],
+    short_entries: &[ShortManifestEntry],
+    voice_bank: Option<&Path>,
+) -> serde_json::Value {
+    let segments: Vec<serde_json::Value> = probed_segments
+        .iter()
+        .map(|(segment, duration)| {
+            let match_metrics = match segment.kind {
+                SegmentKind::Match { match_index } => bracket
+                    .matches
+                    .get(match_index)
+                    .map(|record| manifest_metrics(record, *duration, voice_bank).to_json()),
+                _ => None,
+            };
+            let mut object = serde_json::Map::new();
+            object.insert(
+                String::from("filename"),
+                serde_json::Value::String(segment.filename.clone()),
+            );
+            object.insert(
+                String::from("kind"),
+                serde_json::Value::String(segment_kind_name(segment.kind).to_owned()),
+            );
+            object.insert(String::from("video_duration_secs"), json_f64(*duration));
+            if let Some(metrics) = match_metrics {
+                object.insert(String::from("match"), metrics);
+            }
+            serde_json::Value::Object(object)
+        })
+        .collect();
+    let shorts: Vec<serde_json::Value> = short_entries
+        .iter()
+        .map(|entry| {
+            let mut object = match entry.metrics.to_json() {
+                serde_json::Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            object.insert(
+                String::from("filename"),
+                serde_json::Value::String(entry.filename.clone()),
+            );
+            serde_json::Value::Object(object)
+        })
+        .collect();
+    serde_json::json!({
+        "title": bracket.title,
+        "config_hash": bracket.config_hash,
+        "long_form": {
+            "final_video": "tournament_final.mp4",
+            "final_video_duration_secs": final_video_duration_secs,
+            "concat_list": "concat_list.txt",
+            "chapters": "chapters.txt",
+            "segments": segments,
+        },
+        "shorts": shorts,
+    })
+}
+
+fn json_f64(value: f64) -> serde_json::Value {
+    serde_json::Number::from_f64(value).map_or(serde_json::Value::Null, serde_json::Value::Number)
+}
+
+fn render_shorts(
+    bracket: &TournamentBracket,
+    args: &TournamentCliArgs,
+    shorts_dir: &Path,
+) -> Result<Vec<ShortManifestEntry>> {
+    fs::create_dir_all(shorts_dir).with_context(|| {
+        format!(
+            "failed to create Shorts output directory `{}`",
+            shorts_dir.display()
+        )
+    })?;
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Vertical9x16))
+        .context("failed to initialize 9:16 offscreen WGPU renderer")?;
+    let mut entries = Vec::with_capacity(bracket.matches.len());
+    for (index, record) in bracket.matches.iter().enumerate() {
+        let filename = short_filename(index, record);
+        let final_path = shorts_dir.join(&filename);
+        if args.resume && probe_resumable_mp4(&final_path)?.is_some() {
+            println!(
+                "SKIP (resume) shorts/{}",
+                final_path.file_name().map_or_else(
+                    || "short.mp4".to_owned(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            );
+            let duration = probe_media_duration_secs(&final_path)?;
+            entries.push(ShortManifestEntry {
+                filename,
+                metrics: manifest_metrics(record, duration, args.voice_bank.as_deref()),
+            });
+            continue;
+        }
+        let mut match_cfg = build_duel_match_with_arena(
+            record.seed,
+            &record.left_id,
+            &record.right_id,
+            bracket.arena,
+        )?;
+        match_cfg.rules.ultimates_enabled = bracket.ultimates;
+        match_cfg.physics = bracket.physics;
+        let hook_callout = short_hook_callout(record, args.shorts_hook_callout.as_deref());
+        let opts = ExportOptions {
+            theme: RenderTheme::Colosseum,
+            max_ticks: args.max_ticks,
+            enable_audio: true,
+            voice_bank_dir: args.voice_bank.clone(),
+            bgm_path: args.bgm.clone(),
+            bgm_start_secs: TOURNAMENT_MATCH_BGM_START_SECS,
+            bgm_db: args.bgm_db,
+            sfx_db: args.sfx_db,
+            announcer_db: args.announcer_db,
+            loudnorm: args.loudnorm,
+            intro_announcer: MatchIntroAnnouncer::FightImmediate,
+            match_banner: Some(build_match_banner_text(bracket, record, None)),
+            pre_contact_lead_secs: Some(args.shorts_pre_contact_lead),
+            hook_callout: Some(hook_callout),
+            post_ko_secs: Some(args.shorts_post_ko_secs),
+            ..ExportOptions::new(AspectRatio::Vertical9x16, final_path.clone())
+        };
+        let summary =
+            export_match_to_mp4_with_renderer(&mut renderer, &match_cfg, record.seed, &opts)
+                .with_context(|| format!("failed rendering Short `{}`", final_path.display()))?;
+        println!(
+            "RENDERED shorts/{}",
+            final_path.file_name().map_or_else(
+                || "short.mp4".to_owned(),
+                |n| n.to_string_lossy().into_owned()
+            )
+        );
+        entries.push(ShortManifestEntry {
+            filename,
+            metrics: manifest_metrics(
+                record,
+                f64::from(summary.duration_secs),
+                args.voice_bank.as_deref(),
+            ),
+        });
+    }
+    Ok(entries)
+}
+
+fn short_filename(index: usize, record: &MatchRecord) -> String {
+    let short_label = if record.match_label == "GF" || record.match_label == "GF-G1" {
+        "gf1".to_owned()
+    } else {
+        match_label_slug(&record.match_label)
+    };
+    format!(
+        "{:02}_{short_label}_{}_vs_{}.mp4",
+        index + 1,
+        record.left_id,
+        record.right_id
+    )
+}
+
+fn short_hook_callout(record: &MatchRecord, override_callout: Option<&str>) -> String {
+    if let Some(callout) = override_callout {
+        return callout.to_owned();
+    }
+    if record.match_label == "GF"
+        || (record.round == TournamentRound::GrandFinal && record.match_label == "GF-G1")
+    {
+        String::from("GRAND FINAL!")
+    } else {
+        String::from("PICK YOUR WINNER!")
+    }
+}
+
+fn manifest_metrics(
+    record: &MatchRecord,
+    video_duration_secs: f64,
+    voice_bank: Option<&Path>,
+) -> MatchManifestMetrics {
+    MatchManifestMetrics {
+        match_label: record.match_label.clone(),
+        round: record.round,
+        left_id: record.left_id.clone(),
+        right_id: record.right_id.clone(),
+        seed: record.seed,
+        winner: record.winner_id.clone(),
+        winner_hp: record.winner_hp,
+        winner_max_hp: record.winner_max_hp,
+        is_clutch: record.is_clutch,
+        sim_duration_secs: record.duration_secs,
+        video_duration_secs,
+        first_contact_secs: record.first_contact_secs,
+        max_gap_secs: record.max_gap_secs,
+        parries: record.parries,
+        hits: record.hits,
+        ultimates_left: record.ultimates_left,
+        ultimates_right: record.ultimates_right,
+        final_state_hash: record.final_state_hash.clone(),
+        opening_callout: voice_bank.map_or_else(
+            || String::from("fight"),
+            |path| sim_render::opening_callout_clip_id(path, record.seed).to_owned(),
+        ),
+    }
+}
+
+const fn segment_kind_name(kind: SegmentKind) -> &'static str {
+    match kind {
+        SegmentKind::IntroBracket => "intro_bracket",
+        SegmentKind::Spotlight { .. } => "spotlight",
+        SegmentKind::Match { .. } => "match",
+        SegmentKind::Transition { .. } => "transition",
+        SegmentKind::ChampionPodium => "champion_podium",
+    }
 }
 
 fn prior_gf_score_before(bracket: &TournamentBracket, match_index: usize) -> Option<(u8, u8)> {
@@ -832,6 +1146,13 @@ mod tests {
             hits: 20,
             ultimates: 2,
             winner_hp_pct: 25.0,
+            first_contact_secs: Some(0.5),
+            max_gap_secs: 2.0,
+            ultimates_left: 1,
+            ultimates_right: 1,
+            winner_hp: 50.0,
+            winner_max_hp: 200.0,
+            is_clutch: false,
             series_score: score,
             clutch_score: 80.0,
             attempts_evaluated: 48,
@@ -1064,6 +1385,77 @@ mod tests {
             short_lines.len() >= 2 && short_lines.len() < 9,
             "sub-10s segments should coalesce chapters to respect YouTube 10s rule: {short_chapters}"
         );
+    }
+
+    #[test]
+    fn bo1_chapters_are_long_form_only_and_spoiler_free_after_quarterfinals() {
+        let bracket = dummy_bracket(GrandFinalFormat::Bo1, 1);
+        let timed: Vec<(PlannedSegment, f64)> = plan_tournament_segments(&bracket)
+            .into_iter()
+            .map(|segment| (segment, 20.0))
+            .collect();
+        let chapters = format_chapters_txt(&bracket, &timed);
+        let lines: Vec<&str> = chapters.lines().collect();
+        assert_eq!(lines.len(), 7);
+        assert!(lines.iter().all(|line| !line.contains("demon_katana")));
+        let semifinal_or_later: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.contains("Semifinal") || line.contains("Grand Final"))
+            .collect();
+        assert_eq!(semifinal_or_later.len(), 3);
+        assert!(
+            semifinal_or_later.iter().all(|line| {
+                !line.contains("Demon Katana") && !line.contains("Colosseum Gladius")
+            })
+        );
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.contains("Grand Final & Champion Podium"))
+        );
+    }
+
+    #[test]
+    fn short_filename_and_hook_defaults_match_season2_contract() {
+        let bracket = dummy_bracket(GrandFinalFormat::Bo1, 1);
+        assert_eq!(
+            short_filename(0, &bracket.matches[0]),
+            "01_qf1_demon_katana_vs_dragon_slayer.mp4"
+        );
+        assert_eq!(
+            short_filename(6, &bracket.matches[6]),
+            "07_gf1_demon_katana_vs_colosseum_gladius.mp4"
+        );
+        assert_eq!(
+            short_hook_callout(&bracket.matches[0], None),
+            "PICK YOUR WINNER!"
+        );
+        assert_eq!(
+            short_hook_callout(&bracket.matches[6], None),
+            "GRAND FINAL!"
+        );
+        assert_eq!(
+            short_hook_callout(&bracket.matches[6], Some("CUSTOM HOOK")),
+            "CUSTOM HOOK"
+        );
+
+        let metrics = manifest_metrics(&bracket.matches[0], 30.5, None);
+        assert_eq!(metrics.opening_callout, "fight");
+        assert_eq!(metrics.match_label, "QF1");
+        assert_eq!(metrics.winner, "demon_katana");
+        assert_eq!(metrics.winner_hp, 50.0);
+        assert_eq!(metrics.winner_max_hp, 200.0);
+        assert_eq!(metrics.sim_duration_secs, 38.0);
+        assert_eq!(metrics.video_duration_secs, 30.5);
+        assert_eq!(metrics.first_contact_secs, Some(0.5));
+        assert_eq!(metrics.max_gap_secs, 2.0);
+        assert_eq!(metrics.ultimates_left, 1);
+        assert_eq!(metrics.ultimates_right, 1);
+        let json = metrics.to_json();
+        assert_eq!(json["first_contact_secs"].as_f64(), Some(0.5));
+        assert_eq!(json["winner"].as_str(), Some("demon_katana"));
+        assert_eq!(json["round"].as_str(), Some("quarterfinal"));
     }
 
     #[test]

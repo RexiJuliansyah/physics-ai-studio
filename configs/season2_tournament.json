@@ -1,0 +1,27 @@
+{
+  "title": "SEASON 2: 8-WEAPON COLOSSEUM TOURNAMENT",
+  "tournament_seed": 202602,
+  "ultimates": true,
+  "grand_final_format": "bo1",
+  "arena": "chamfered_square",
+  "physics": "bouncy",
+  "entrants": [
+    "demon_katana",
+    "aegis_shield",
+    "dragon_slayer",
+    "titan_bow",
+    "colosseum_gladius",
+    "executioner_axe",
+    "primal_spear",
+    "arcane_wand"
+  ],
+  "seed_overrides": {
+    "QF1": 49585,
+    "QF2": 48752,
+    "QF3": 50836,
+    "QF4": 48271,
+    "SF1": 60587,
+    "SF2": 62627,
+    "GF1": 84663
+  }
+}

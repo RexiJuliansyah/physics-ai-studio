@@ -1917,6 +1917,27 @@ mod tests {
     }
 
     #[test]
+    fn automix_filter_has_single_bgm_sidechain_stage_and_no_pcm_ducker() {
+        let opts = ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("out.mp4"));
+        let filter = build_automix_filter_complex(Some(1), Some(2), Some(3), 40.0, &opts);
+
+        assert_eq!(
+            filter.matches("sidechaincompress=").count(),
+            2,
+            "expected exactly one BGM and one SFX sidechain stage: {filter}"
+        );
+        assert_eq!(
+            filter
+                .matches("[bgm_in][ann_sc_bgm]sidechaincompress=threshold=0.04:ratio=1.8:attack=15:release=180")
+                .count(),
+            1,
+            "BGM ducking must be applied exactly once: {filter}"
+        );
+        assert!(!filter.contains("BgmAutoDucker"));
+        assert!(!filter.contains("apply_bgm_auto_ducking"));
+    }
+
+    #[test]
     fn automix_filter_respects_no_loudnorm_and_two_track_combinations() {
         let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("out.mp4"));
         opts.loudnorm = false;

@@ -331,14 +331,25 @@ fn archetype_label(archetype: WeaponArchetype) -> &'static str {
 
 fn passive_description(archetype: WeaponArchetype) -> &'static str {
     match archetype {
-        WeaponArchetype::RapidSlash => "STACKING SPIN SPEED ON HIT",
-        WeaponArchetype::HeavyCrush => "+DMG ON HEAVY IMPACT",
-        WeaponArchetype::ChargeParry => "PARRY BOOSTS TEMPO + GUARD",
-        WeaponArchetype::BattleAxe => "BONUS EXECUTE ON LOW HP FOES",
-        WeaponArchetype::Spear => "EXTENDS REACH ON EVERY STRIKE",
-        WeaponArchetype::Shield => "REFLECTS IRON THORNS ON CLASH",
-        WeaponArchetype::Bow => "RAPID MULTI-ARROW VOLLEY",
-        WeaponArchetype::Wand => "RICOCHET ARCANE ORB BURST",
+        WeaponArchetype::RapidSlash => "STACKING SPIN + BLOODLUST",
+        WeaponArchetype::HeavyCrush => "STACKING DMG + GIANT SCALE",
+        WeaponArchetype::ChargeParry => "PARRY RIPOSTE + HEAL",
+        WeaponArchetype::BattleAxe => "EXECUTE BONUS ON LOW HP FOES",
+        WeaponArchetype::Spear => "GROWING REACH + TIPPER DMG",
+        WeaponArchetype::Shield => "WALL-SLAM + IRON THORNS",
+        WeaponArchetype::Bow => "AUTO ARROWS + PARRY BACKSTEP",
+        WeaponArchetype::Wand => "RICOCHET ORBS + ESCALATION",
+    }
+}
+
+fn format_dmg_value(value: f32) -> String {
+    if !value.is_finite() {
+        return String::from("0");
+    }
+    if (value - value.round()).abs() < 1e-4 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
     }
 }
 
@@ -2350,7 +2361,7 @@ fn draw_spotlight_fighter_card(
         y + 382.0,
         inner_w,
         "DMG",
-        &format!("{dmg:.0}"),
+        &format_dmg_value(dmg),
         (dmg / 16.0).clamp(0.0, 1.0),
         TERTIARY,
     );
@@ -2981,6 +2992,52 @@ fn draw_champion_particles(mesh: &mut MeshBuilder, cam: Camera2D, frame_idx: u64
             );
         } else {
             mesh.push_screen_circle(cam, [x, y], radius, 8, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use sim_core::starter_weapon_catalog;
+
+    use super::*;
+
+    #[test]
+    fn spotlight_dmg_format_uses_one_decimal_only_when_fractional() {
+        assert_eq!(format_dmg_value(9.0), "9");
+        assert_eq!(format_dmg_value(15.0), "15");
+        assert_eq!(format_dmg_value(14.0), "14");
+        assert_eq!(format_dmg_value(6.0), "6");
+        assert_eq!(format_dmg_value(8.5), "8.5");
+        assert_eq!(format_dmg_value(12.5), "12.5");
+        assert_eq!(format_dmg_value(10.0), "10");
+    }
+
+    #[test]
+    fn spotlight_passive_subtitles_match_season2_mechanics_for_all_starter_weapons() {
+        let catalog = starter_weapon_catalog();
+        let descriptions: BTreeMap<&str, &str> = catalog
+            .iter()
+            .map(|weapon| (weapon.id.as_str(), passive_description(weapon.archetype)))
+            .collect();
+        assert_eq!(descriptions.len(), 8);
+        for (id, expected) in [
+            ("demon_katana", "STACKING SPIN + BLOODLUST"),
+            ("dragon_slayer", "STACKING DMG + GIANT SCALE"),
+            ("colosseum_gladius", "PARRY RIPOSTE + HEAL"),
+            ("executioner_axe", "EXECUTE BONUS ON LOW HP FOES"),
+            ("primal_spear", "GROWING REACH + TIPPER DMG"),
+            ("aegis_shield", "WALL-SLAM + IRON THORNS"),
+            ("titan_bow", "AUTO ARROWS + PARRY BACKSTEP"),
+            ("arcane_wand", "RICOCHET ORBS + ESCALATION"),
+        ] {
+            assert_eq!(
+                descriptions.get(id).copied(),
+                Some(expected),
+                "unexpected Season 2 passive subtitle for {id}"
+            );
         }
     }
 }

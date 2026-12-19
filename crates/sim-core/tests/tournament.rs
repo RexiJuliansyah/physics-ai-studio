@@ -1,6 +1,6 @@
 //! Unit and integration tests for Milestone 5.5 Tournament mode (`sim-core::tournament`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -52,12 +52,23 @@ fn tournament_config_deserializes_with_defaults_and_validates()
     assert!((cfg.seed_hunt.min_duration_secs - 35.0).abs() < f32::EPSILON);
     assert!((cfg.seed_hunt.max_duration_secs - 45.0).abs() < f32::EPSILON);
     assert_eq!(cfg.seed_hunt.max_attempts, 48);
+    assert!(cfg.seed_overrides.is_empty());
     cfg.validate()?;
 
     let hash_a = cfg.canonical_hash_sha256();
     let hash_b = cfg.canonical_hash_sha256();
     assert_eq!(hash_a, hash_b);
     assert_eq!(hash_a.len(), 64);
+
+    let mut with_override = cfg.clone();
+    with_override
+        .seed_overrides
+        .insert("QF1".to_owned(), 49_585);
+    assert_ne!(
+        hash_a,
+        with_override.canonical_hash_sha256(),
+        "TournamentConfig hash must include seed_overrides"
+    );
 
     let mut mutated = cfg;
     mutated.tournament_seed += 1;
@@ -77,6 +88,7 @@ fn tournament_config_rejects_invalid_inputs() {
         arena: ArenaPreset::default(),
         entrants: valid_entrants(),
         seed_hunt: SeedHuntParams::default(),
+        seed_overrides: BTreeMap::new(),
     };
 
     // 1. Blank title
@@ -182,10 +194,255 @@ fn tournament_config_schema_serializes_with_expected_properties()
         "grand_final_format",
         "entrants",
         "seed_hunt",
+        "seed_overrides",
     ] {
         assert!(json.contains(field), "schema missing field `{field}`");
     }
     Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn season2_locked_seed_overrides_replay_the_scouted_hashes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let raw = fs::read_to_string(workspace_root.join("configs/season2_tournament.json"))?;
+    let cfg: TournamentConfig = serde_json::from_str(&raw)?;
+    cfg.validate()?;
+
+    assert_eq!(cfg.grand_final_format, GrandFinalFormat::Bo1);
+    assert_eq!(cfg.physics, PhysicsProfile::Bouncy);
+    assert_eq!(cfg.arena, ArenaPreset::ChamferedSquare);
+    assert_eq!(
+        cfg.seed_overrides,
+        BTreeMap::from([
+            ("QF1".to_owned(), 49_585),
+            ("QF2".to_owned(), 48_752),
+            ("QF3".to_owned(), 50_836),
+            ("QF4".to_owned(), 48_271),
+            ("SF1".to_owned(), 60_587),
+            ("SF2".to_owned(), 62_627),
+            ("GF1".to_owned(), 84_663),
+        ])
+    );
+
+    let bracket = run_tournament(&cfg)?;
+    // Runner-up GF seed `85495` (hash `95216dbac1cdfbb2f335888a563bd27863cceba32a8475a2d2234b3e12846729`)
+    // remains an unlisted backup, intentionally not stored in `configs/season2_tournament.json`.
+    #[allow(clippy::type_complexity)]
+    let expected: [(
+        &str,
+        &str,
+        u64,
+        f32,
+        f32,
+        f32,
+        u32,
+        u32,
+        u32,
+        u32,
+        f32,
+        f32,
+        &str,
+    ); 7] = [
+        (
+            "QF1",
+            "aegis_shield",
+            49_585,
+            28.1333,
+            0.48333,
+            3.4,
+            15,
+            41,
+            3,
+            4,
+            8.0,
+            212.0,
+            "5d0391867880acc0b167a1992a90a15483e2d74f608eb71683d44315249415c1",
+        ),
+        (
+            "QF2",
+            "titan_bow",
+            48_752,
+            24.9,
+            0.3,
+            1.7333,
+            39,
+            44,
+            3,
+            4,
+            7.5,
+            182.0,
+            "a5f66b85e07eba228389bc29e8510148b87d931c0ad97b72db105b402f50ad5c",
+        ),
+        (
+            "QF3",
+            "executioner_axe",
+            50_836,
+            21.6667,
+            0.28333,
+            3.45,
+            14,
+            13,
+            3,
+            3,
+            10.999_989,
+            208.0,
+            "a80eef9c6ade3fec31f77566cb0a8d1d05bccd792cea9d5a90df4ac86ce4087b",
+        ),
+        (
+            "QF4",
+            "primal_spear",
+            48_271,
+            26.1,
+            0.3,
+            1.9833,
+            63,
+            47,
+            4,
+            4,
+            1.299_986,
+            198.0,
+            "056979c7856f9af36f72873a8aed7ea6bde042c549c6d8235484706098e8a1b7",
+        ),
+        (
+            "SF1",
+            "aegis_shield",
+            60_587,
+            25.0667,
+            0.33333,
+            1.8,
+            33,
+            63,
+            4,
+            4,
+            2.700_027,
+            212.0,
+            "ba91895359a3e47d0e29ebdc482e09c560053ab58b9a3c49e3b68601c132d8d6",
+        ),
+        (
+            "SF2",
+            "executioner_axe",
+            62_627,
+            26.2167,
+            0.28333,
+            2.4667,
+            20,
+            17,
+            4,
+            4,
+            31.0,
+            208.0,
+            "ae3cf42d7ffa9c47952c8e45dda1e6cbd4e76c0a28b5f6ca4639cc2ea68c27b4",
+        ),
+        (
+            "GF",
+            "executioner_axe",
+            84_663,
+            30.85,
+            0.41667,
+            2.85,
+            13,
+            35,
+            4,
+            4,
+            8.600_006,
+            208.0,
+            "e20d8b800911761cf73982906f72ef78da2f7c4492147db547a3bb71bdad094f",
+        ),
+    ];
+    assert_eq!(bracket.matches.len(), expected.len());
+    for (record, exp) in bracket.matches.iter().zip(expected) {
+        let (
+            label,
+            winner,
+            seed,
+            duration,
+            first_contact,
+            max_gap,
+            parries,
+            hits,
+            ult_left,
+            ult_right,
+            winner_hp,
+            winner_max_hp,
+            final_hash,
+        ) = exp;
+        assert_eq!(record.match_label, label);
+        assert_eq!(record.seed, seed, "{label} locked seed drifted");
+        assert_eq!(record.winner_id, winner, "{label} winner drifted");
+        assert_eq!(record.final_state_hash, final_hash, "{label} hash drifted");
+        assert_eq!(
+            record.attempts_evaluated, 1,
+            "{label} must bypass seed hunting"
+        );
+        assert!(
+            (record.duration_secs - duration).abs() < 1e-3,
+            "{label} duration drifted: {}",
+            record.duration_secs
+        );
+        assert!(
+            record
+                .first_contact_secs
+                .is_some_and(|t| (t - first_contact).abs() < 1e-3),
+            "{label} first_contact drifted: {:?}",
+            record.first_contact_secs
+        );
+        assert!(
+            (record.max_gap_secs - max_gap).abs() < 1e-3,
+            "{label} max_gap drifted: {}",
+            record.max_gap_secs
+        );
+        assert_eq!(
+            (record.parries, record.hits),
+            (parries, hits),
+            "{label} combat counts drifted"
+        );
+        assert_eq!(
+            (record.ultimates_left, record.ultimates_right),
+            (ult_left, ult_right),
+            "{label} ult counts drifted"
+        );
+        assert!(
+            (record.winner_hp - winner_hp).abs() < 1e-3,
+            "{label} winner_hp drifted: {}",
+            record.winner_hp
+        );
+        assert!(
+            (record.winner_max_hp - winner_max_hp).abs() < 1e-3,
+            "{label} winner_max_hp drifted: {}",
+            record.winner_max_hp
+        );
+        assert!(record.is_clutch, "{label} scout result must remain clutch");
+    }
+    Ok(())
+}
+
+#[test]
+fn tournament_config_rejects_noncanonical_seed_override_labels() {
+    let mut cfg = TournamentConfig {
+        title: "Override validation".to_owned(),
+        tournament_seed: 1,
+        ultimates: true,
+        grand_final_format: GrandFinalFormat::Bo1,
+        physics: PhysicsProfile::Bouncy,
+        arena: ArenaPreset::ChamferedSquare,
+        entrants: valid_entrants(),
+        seed_hunt: SeedHuntParams::default(),
+        seed_overrides: BTreeMap::from([("GF".to_owned(), 84_663)]),
+    };
+    assert!(matches!(
+        cfg.validate(),
+        Err(SimError::InvalidTournamentConfig {
+            field: "seed_overrides",
+            ..
+        })
+    ));
+    cfg.seed_overrides = BTreeMap::from([("GF1".to_owned(), 84_663)]);
+    assert!(cfg.validate().is_ok());
 }
 
 #[test]
@@ -224,6 +481,7 @@ fn tournament_runner_bo3_is_deterministic_and_stops_at_two_wins()
             max_duration_secs: 45.0,
             max_attempts: 3,
         },
+        seed_overrides: BTreeMap::new(),
     };
 
     let cfg_a = cfg.clone();
@@ -317,6 +575,7 @@ fn tournament_runner_bo1_plays_exactly_seven_matches() -> Result<(), Box<dyn std
             max_duration_secs: 45.0,
             max_attempts: 2,
         },
+        seed_overrides: BTreeMap::new(),
     };
 
     let bracket = run_tournament_with_max_ticks(&cfg, Some(1_200))?;
@@ -347,6 +606,7 @@ fn tournament_runner_handles_all_draws_with_deterministic_tiebreak()
             max_duration_secs: 45.0,
             max_attempts: 2,
         },
+        seed_overrides: BTreeMap::new(),
     };
 
     // 5 ticks (0.08s) guarantees zero KOs across every candidate; tiebreak must remain deterministic.

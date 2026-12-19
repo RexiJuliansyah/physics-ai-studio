@@ -7,17 +7,18 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sim_core::{
-    GrandFinalFormat, MatchRecord, TournamentBracket, TournamentRound, TournamentStats,
-    build_duel_match,
+    ArenaPreset, GrandFinalFormat, MatchRecord, PhysicsProfile, TournamentBracket, TournamentRound,
+    TournamentStats, build_duel_match, build_duel_match_with_arena,
 };
 use sim_render::{
     AUDIO_SAMPLE_RATE, AnnouncerSpec, AnnouncerTrack, AspectRatio, BRACKET_INTRO_FRAMES,
     BRACKET_TRANSITION_FRAMES, BracketSceneMode, BracketSceneSpec, CHAMPION_PODIUM_FRAMES,
-    ChampionSceneSpec, ExportOptions, MatchIntroAnnouncer, OffscreenRenderer, RenderConfig,
-    SAMPLES_PER_TICK, SPOTLIGHT_BASE_FRAMES, SceneAudioOptions, SpotlightSceneSpec,
-    build_bracket_scene_mesh, build_champion_scene_mesh, build_spotlight_scene_mesh,
-    concat_segments_to_mp4, export_bracket_scene_to_mp4, export_champion_scene_to_mp4,
-    export_custom_scene_to_mp4, export_match_to_mp4_with_renderer, export_spotlight_scene_to_mp4,
+    CHAMPION_START_SAMPLES, ChampionSceneSpec, ExportOptions, INTRO_START_SAMPLES,
+    MatchIntroAnnouncer, OffscreenRenderer, RenderConfig, RenderTheme, SAMPLES_PER_TICK,
+    SPOTLIGHT_BASE_FRAMES, SceneAudioOptions, SpotlightSceneSpec, build_bracket_scene_mesh,
+    build_champion_scene_mesh, build_spotlight_scene_mesh, concat_segments_to_mp4,
+    export_bracket_scene_to_mp4, export_champion_scene_to_mp4, export_custom_scene_to_mp4,
+    export_match_to_mp4, export_match_to_mp4_with_renderer, export_spotlight_scene_to_mp4,
     palette::{
         ACCENT_STEEL_BLUE, BADGE_ELIM_RED, BADGE_WIN_GREEN, BG_SANDSTONE_DARK, BG_SANDSTONE_LIGHT,
         BG_SANDSTONE_MED, BRONZE_BORDER, GOLD_ACCENT, ON_PRIMARY, PARCHMENT_IVORY,
@@ -310,6 +311,13 @@ fn sample_bo3_bracket() -> TournamentBracket {
         hits: 22,
         ultimates: 3,
         winner_hp_pct: 18.5,
+        first_contact_secs: Some(0.5),
+        max_gap_secs: 2.0,
+        ultimates_left: 1,
+        ultimates_right: 2,
+        winner_hp: 30.0,
+        winner_max_hp: 180.0,
+        is_clutch: false,
         series_score: score,
         clutch_score: 84.0,
         attempts_evaluated: 48,
@@ -1150,5 +1158,231 @@ fn bracket_up_next_badge_and_champion_stat_sublabels_have_high_dark_contrast()
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn real_kuro_voice_bank_loads_full_spotlight_and_champion_clips()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let kuro_dir = workspace_root.join("assets/voice_bank_kuro");
+    assert!(
+        kuro_dir.is_dir(),
+        "expected tracked voice bank at {}",
+        kuro_dir.display()
+    );
+
+    for (round, left, right) in [
+        (
+            TournamentRound::Quarterfinal,
+            "demon_katana",
+            "aegis_shield",
+        ),
+        (TournamentRound::Semifinal, "aegis_shield", "titan_bow"),
+        (
+            TournamentRound::GrandFinal,
+            "aegis_shield",
+            "executioner_axe",
+        ),
+    ] {
+        let frames = resolve_spotlight_frames(Some(&kuro_dir), round, left, right);
+        let track = AnnouncerTrack::assemble_spotlight(
+            &kuro_dir,
+            frames,
+            round.voice_clip_id(),
+            left,
+            right,
+        );
+        assert_eq!(
+            track.clips_loaded(),
+            4,
+            "Spotlight {round:?} must load round + left + versus + right clips"
+        );
+        assert_eq!(
+            track.total_sample_frames(),
+            usize::try_from(frames)? * SAMPLES_PER_TICK
+        );
+        assert_eq!(
+            track.active_windows().first().map(|window| window.0),
+            Some(INTRO_START_SAMPLES)
+        );
+    }
+
+    let champion =
+        AnnouncerTrack::assemble_champion(&kuro_dir, CHAMPION_PODIUM_FRAMES, "executioner_axe");
+    assert_eq!(
+        champion.clips_loaded(),
+        2,
+        "ChampionScene must load champion weapon clip and champion.wav"
+    );
+    assert_eq!(
+        champion.total_sample_frames(),
+        usize::try_from(CHAMPION_PODIUM_FRAMES)? * SAMPLES_PER_TICK
+    );
+    assert_eq!(
+        champion.active_windows().first().map(|window| window.0),
+        Some(CHAMPION_START_SAMPLES)
+    );
+    Ok(())
+}
+
+fn ffprobe_stream_duration(path: &Path, selector: &str) -> Result<f64, Box<dyn std::error::Error>> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            selector,
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "ffprobe duration failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().parse()?)
+}
+
+#[test]
+fn shorts_fight_immediate_starts_at_sample_zero_with_hajime_rotation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("shorts_immediate")?;
+    write_tone_wav(&dir, "fight", 200, 0.30)?;
+    write_tone_wav(&dir, "hajime", 200, 0.60)?;
+
+    let even_track = AnnouncerTrack::assemble(
+        &dir,
+        &AnnouncerSpec {
+            total_frames: 60,
+            match_seed: 49_584,
+            intro_mode: MatchIntroAnnouncer::FightImmediate,
+            ..AnnouncerSpec::default()
+        },
+    );
+    assert_eq!(even_track.clips_loaded(), 1);
+    assert_eq!(
+        even_track.active_windows().first().map(|window| window.0),
+        Some(0),
+        "FightImmediate must start at sample 0"
+    );
+    assert!((window_peak(even_track.samples(), 0, 1_000) - 0.30).abs() < 0.02);
+
+    let odd_track = AnnouncerTrack::assemble(
+        &dir,
+        &AnnouncerSpec {
+            total_frames: 60,
+            match_seed: 49_585,
+            intro_mode: MatchIntroAnnouncer::FightImmediate,
+            ..AnnouncerSpec::default()
+        },
+    );
+    assert_eq!(
+        odd_track.active_windows().first().map(|window| window.0),
+        Some(0),
+        "Hajime FightImmediate must also start at sample 0"
+    );
+    assert!((window_peak(odd_track.samples(), 0, 1_000) - 0.60).abs() < 0.02);
+
+    let fight_only = AnnouncerTrack::assemble(
+        &dir,
+        &AnnouncerSpec {
+            total_frames: 60,
+            match_seed: 49_585,
+            intro_mode: MatchIntroAnnouncer::FightOnly,
+            ..AnnouncerSpec::default()
+        },
+    );
+    assert_eq!(
+        fight_only.active_windows().first().map(|window| window.0),
+        Some(INTRO_START_SAMPLES),
+        "FightOnly must keep the 0.05s tournament offset"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shorts_vertical_9x16_export_has_zero_av_drift_with_fight_immediate_and_sidechain_audio()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("shorts_export")?;
+    let voice_dir = dir.join("voice");
+    fs::create_dir_all(&voice_dir)?;
+    for (stem, ms, amp) in [
+        ("fight", 200_usize, 0.30_f32),
+        ("hajime", 220, 0.45),
+        ("ko", 260, 0.40),
+        ("ko_clutch", 280, 0.50),
+        ("demon_katana_wins", 300, 0.55),
+        ("aegis_shield_wins", 300, 0.55),
+        ("wins", 180, 0.35),
+    ] {
+        write_tone_wav(&voice_dir, stem, ms, amp)?;
+    }
+    write_tone_wav(&dir, "bgm", 2_000, 0.45)?;
+    let bgm_path = dir.join("bgm.wav");
+    let out_mp4 = dir.join("shorts_qf1.mp4");
+
+    let mut config = build_duel_match_with_arena(
+        49_585,
+        "demon_katana",
+        "aegis_shield",
+        ArenaPreset::ChamferedSquare,
+    )?;
+    config.rules.ultimates_enabled = true;
+    config.physics = PhysicsProfile::Bouncy;
+
+    let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, out_mp4.clone());
+    opts.theme = RenderTheme::Colosseum;
+    opts.max_ticks = Some(90);
+    opts.voice_bank_dir = Some(voice_dir);
+    opts.bgm_path = Some(bgm_path);
+    opts.bgm_start_secs = 0.0;
+    opts.intro_announcer = MatchIntroAnnouncer::FightImmediate;
+    opts.pre_contact_lead_secs = Some(0.25);
+    opts.post_ko_secs = Some(2.0);
+    opts.hook_callout = Some(String::from("PICK YOUR WINNER!"));
+    opts.match_banner = Some(String::from(
+        "SEASON 2: 8-WEAPON COLOSSEUM TOURNAMENT  |  QUARTERFINAL 1",
+    ));
+
+    let summary = export_match_to_mp4(&config, 49_585, &opts)?;
+    assert_eq!(summary.width, 1080);
+    assert_eq!(summary.height, 1920);
+    assert!(
+        summary.start_tick > 0,
+        "0.25s pre-contact lead must trim lead-in"
+    );
+    assert!(summary.audio_enabled);
+
+    let video = ffprobe_stream_entries(&out_mp4, "v:0")?;
+    let audio = ffprobe_stream_entries(&out_mp4, "a:0")?;
+    assert_eq!(video.get("codec_name").map(String::as_str), Some("h264"));
+    assert_eq!(video.get("width").map(String::as_str), Some("1080"));
+    assert_eq!(video.get("height").map(String::as_str), Some("1920"));
+    assert_eq!(video.get("r_frame_rate").map(String::as_str), Some("60/1"));
+    assert_eq!(audio.get("codec_name").map(String::as_str), Some("aac"));
+    assert_eq!(audio.get("sample_rate").map(String::as_str), Some("48000"));
+    assert_eq!(audio.get("channels").map(String::as_str), Some("2"));
+
+    let video_dur = ffprobe_stream_duration(&out_mp4, "v:0")?;
+    let audio_dur = ffprobe_stream_duration(&out_mp4, "a:0")?;
+    let drift_ms = (video_dur - audio_dur).abs() * 1000.0;
+    assert!(
+        drift_ms < 0.001,
+        "expected 0.000 ms A/V drift, got {drift_ms:.4} ms (v={video_dur:.6}s, a={audio_dur:.6}s)"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

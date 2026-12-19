@@ -305,6 +305,7 @@ fn tournament_config_hash_depends_on_arena_preset() {
             "arcane_wand".to_owned(),
         ],
         seed_hunt: SeedHuntParams::default(),
+        seed_overrides: BTreeMap::new(),
     };
     let h_chamfered = cfg.canonical_hash_sha256();
     cfg.arena = ArenaPreset::Decagon;

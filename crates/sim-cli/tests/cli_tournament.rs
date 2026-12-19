@@ -1,5 +1,6 @@
 //! End-to-end CLI tests for `sim-cli tournament` (Milestone 5.5).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,6 +49,7 @@ fn sample_bo1_config(seed: u64) -> TournamentConfig {
             max_duration_secs: 45.0,
             max_attempts: 1,
         },
+        seed_overrides: BTreeMap::new(),
     }
 }
 
@@ -171,6 +173,27 @@ fn cli_tournament_end_to_end_bo1_renders_all_outputs_and_supports_resume_and_gua
         chapter_lines.first()
     );
 
+    // 3b. Check manifest.json lists all 16:9 segments with per-match metrics (no shorts by default).
+    let manifest_raw = fs::read_to_string(out_dir.join("manifest.json"))?;
+    let manifest: Value = serde_json::from_str(&manifest_raw)?;
+    assert_eq!(
+        manifest["long_form"]["segments"].as_array().map(Vec::len),
+        Some(23)
+    );
+    assert_eq!(manifest["shorts"].as_array().map(Vec::len), Some(0));
+    let match_segment = manifest["long_form"]["segments"]
+        .as_array()
+        .and_then(|segments| {
+            segments
+                .iter()
+                .find(|segment| segment["kind"].as_str() == Some("match"))
+        })
+        .ok_or("manifest missing match segment")?;
+    assert_eq!(
+        match_segment["match"]["final_state_hash"].as_str(),
+        Some(bracket.matches[0].final_state_hash.as_str())
+    );
+
     // 4. Verify final concatenated MP4 via ffprobe
     let final_mp4 = out_dir.join("tournament_final.mp4");
     let probe = probe_json(&final_mp4)?;
@@ -247,6 +270,234 @@ fn cli_tournament_end_to_end_bo1_renders_all_outputs_and_supports_resume_and_gua
         !run3.status.success(),
         "resume with mismatched config must exit non-zero"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_tournament_export_shorts_writes_seven_vertical_clips_manifest_and_resumes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("export_shorts")?;
+    let cfg_path = dir.join("tournament.json");
+    let out_dir = dir.join("out_cup");
+    let cfg = sample_bo1_config(55_201);
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
+
+    let run1 = Command::new(sim_cli_bin())
+        .args(["tournament", "--config"])
+        .arg(&cfg_path)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args([
+            "--max-ticks",
+            "30",
+            "--scene-frames",
+            "15",
+            "--export-shorts",
+        ])
+        .output()?;
+    assert!(
+        run1.status.success(),
+        "shorts run 1 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    let results_raw = fs::read_to_string(out_dir.join("results.json"))?;
+    let bracket: TournamentBracket = serde_json::from_str(&results_raw)?;
+    assert_eq!(bracket.matches.len(), 7);
+
+    let expected_short_names: Vec<String> = bracket
+        .matches
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let label = if record.match_label == "GF" {
+                "gf1".to_owned()
+            } else {
+                record
+                    .match_label
+                    .to_ascii_lowercase()
+                    .replace(['-', ' '], "_")
+            };
+            format!(
+                "{:02}_{label}_{}_vs_{}.mp4",
+                index + 1,
+                record.left_id,
+                record.right_id
+            )
+        })
+        .collect();
+    assert_eq!(expected_short_names.len(), 7);
+    assert_eq!(
+        expected_short_names.first().map(String::as_str),
+        Some("01_qf1_demon_katana_vs_dragon_slayer.mp4")
+    );
+
+    let shorts_dir = out_dir.join("shorts");
+    let short_entries = fs::read_dir(&shorts_dir)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        short_entries.len(),
+        7,
+        "expected exactly 7 Shorts files, got {short_entries:?}"
+    );
+    for (index, name) in expected_short_names.iter().enumerate() {
+        let path = shorts_dir.join(name);
+        let meta = fs::metadata(&path)?;
+        assert!(meta.len() > 0, "short {name} must be non-empty");
+
+        let probe = probe_json(&path)?;
+        let streams = probe
+            .get("streams")
+            .and_then(Value::as_array)
+            .ok_or("missing streams in short")?;
+        let video = streams
+            .iter()
+            .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
+            .ok_or("missing video stream in short")?;
+        let audio = streams
+            .iter()
+            .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"))
+            .ok_or("missing audio stream in short")?;
+        assert_eq!(video.get("width").and_then(Value::as_u64), Some(1080));
+        assert_eq!(video.get("height").and_then(Value::as_u64), Some(1920));
+        assert_eq!(
+            video.get("r_frame_rate").and_then(Value::as_str),
+            Some("60/1")
+        );
+        assert_eq!(audio.get("codec_name").and_then(Value::as_str), Some("aac"));
+        assert_eq!(
+            audio.get("sample_rate").and_then(Value::as_str),
+            Some("48000")
+        );
+        assert_eq!(audio.get("channels").and_then(Value::as_u64), Some(2));
+        let video_dur: f64 = video
+            .get("duration")
+            .and_then(Value::as_str)
+            .ok_or("missing video duration")?
+            .parse()?;
+        let audio_dur: f64 = audio
+            .get("duration")
+            .and_then(Value::as_str)
+            .ok_or("missing audio duration")?
+            .parse()?;
+        let drift_ms = (video_dur - audio_dur).abs() * 1000.0;
+        assert!(
+            drift_ms < 0.001,
+            "short {name} expected 0.000 ms drift, got {drift_ms:.4} ms"
+        );
+
+        let expected_hash = &bracket.matches[index].final_state_hash;
+        assert_eq!(expected_hash.len(), 64);
+    }
+
+    // Manifest lists all 23 long-form segments plus 7 Shorts with complete per-match metrics.
+    let manifest_raw = fs::read_to_string(out_dir.join("manifest.json"))?;
+    let manifest: Value = serde_json::from_str(&manifest_raw)?;
+    assert_eq!(
+        manifest["long_form"]["segments"].as_array().map(Vec::len),
+        Some(23)
+    );
+    let shorts_manifest = manifest["shorts"]
+        .as_array()
+        .ok_or("manifest missing shorts array")?;
+    assert_eq!(shorts_manifest.len(), 7);
+    for (index, entry) in shorts_manifest.iter().enumerate() {
+        for key in [
+            "filename",
+            "seed",
+            "winner",
+            "winner_hp",
+            "winner_max_hp",
+            "is_clutch",
+            "sim_duration_secs",
+            "video_duration_secs",
+            "first_contact_secs",
+            "max_gap_secs",
+            "parries",
+            "hits",
+            "ultimates_left",
+            "ultimates_right",
+            "final_state_hash",
+            "opening_callout",
+        ] {
+            assert!(
+                entry.get(key).is_some(),
+                "shorts[{index}] missing manifest key `{key}`: {entry}"
+            );
+        }
+        assert_eq!(
+            entry["filename"].as_str(),
+            Some(expected_short_names[index].as_str())
+        );
+        assert_eq!(
+            entry["final_state_hash"].as_str(),
+            Some(bracket.matches[index].final_state_hash.as_str())
+        );
+        assert_eq!(entry["seed"].as_u64(), Some(bracket.matches[index].seed));
+        assert_eq!(
+            entry["opening_callout"].as_str(),
+            Some("fight"),
+            "without a voice bank the deterministic fallback callout is `fight`"
+        );
+        assert!(
+            entry["video_duration_secs"]
+                .as_f64()
+                .is_some_and(|duration| duration > 0.0)
+        );
+    }
+
+    // Shorts stay out of concat/chapters (16:9 long-form only).
+    let concat_raw = fs::read_to_string(out_dir.join("concat_list.txt"))?;
+    assert_eq!(concat_raw.lines().count(), 23);
+    assert!(!concat_raw.contains("shorts/"));
+    let chapters_raw = fs::read_to_string(out_dir.join("chapters.txt"))?;
+    assert!(!chapters_raw.contains("shorts"));
+    assert!(!chapters_raw.contains(".mp4"));
+
+    // Resume skips valid Shorts and re-renders missing/corrupt ones, preserving manifest metrics.
+    let missing_short = shorts_dir.join(&expected_short_names[6]);
+    let corrupt_short = shorts_dir.join(&expected_short_names[5]);
+    fs::remove_file(&missing_short)?;
+    fs::write(&corrupt_short, b"")?;
+
+    let run2 = Command::new(sim_cli_bin())
+        .args(["tournament", "--config"])
+        .arg(&cfg_path)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args([
+            "--max-ticks",
+            "30",
+            "--scene-frames",
+            "15",
+            "--export-shorts",
+            "--resume",
+        ])
+        .output()?;
+    assert!(
+        run2.status.success(),
+        "shorts resume run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run2.stdout),
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let run2_stdout = String::from_utf8_lossy(&run2.stdout);
+    assert!(
+        run2_stdout.contains("SKIP (resume) shorts/"),
+        "resume must skip valid Shorts: {run2_stdout}"
+    );
+    assert!(
+        run2_stdout.contains("RENDERED shorts/"),
+        "resume must re-render missing/corrupt Shorts: {run2_stdout}"
+    );
+    assert!(fs::metadata(&missing_short)?.len() > 0);
+    assert!(fs::metadata(&corrupt_short)?.len() > 0);
+
+    let manifest_after: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json"))?)?;
+    assert_eq!(manifest_after["shorts"].as_array().map(Vec::len), Some(7));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

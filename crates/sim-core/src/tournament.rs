@@ -1,7 +1,7 @@
 //! Deterministic 8-weapon single-elimination tournament schemas, validation, and bracket models.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use rayon::prelude::*;
@@ -142,6 +142,9 @@ pub struct TournamentConfig {
     /// Deterministic per-match auto-seed hunter parameters.
     #[serde(default)]
     pub seed_hunt: SeedHuntParams,
+    /// Optional pinned simulation seed per canonical bracket key (`QF1..QF4`, `SF1`, `SF2`, `GF1`).
+    #[serde(default)]
+    pub seed_overrides: BTreeMap<String, u64>,
 }
 
 impl TournamentConfig {
@@ -189,6 +192,19 @@ impl TournamentConfig {
         }
 
         validate_seed_hunt(&self.seed_hunt)?;
+        for label in self.seed_overrides.keys() {
+            if !matches!(
+                label.as_str(),
+                "QF1" | "QF2" | "QF3" | "QF4" | "SF1" | "SF2" | "GF1"
+            ) {
+                return Err(SimError::InvalidTournamentConfig {
+                    field: "seed_overrides",
+                    reason: format!(
+                        "unsupported seed override key `{label}`; expected QF1..QF4, SF1, SF2, or GF1"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -197,7 +213,7 @@ impl TournamentConfig {
     #[must_use]
     pub fn canonical_hash_sha256(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"sim-core:tournament-config:v1\0");
+        hasher.update(b"sim-core:tournament-config:v2\0");
         hash_str(&mut hasher, self.title.trim());
         hasher.update(self.tournament_seed.to_le_bytes());
         hasher.update([u8::from(self.ultimates)]);
@@ -215,6 +231,15 @@ impl TournamentConfig {
         hasher.update(canonical_f32_bits(self.seed_hunt.min_duration_secs).to_le_bytes());
         hasher.update(canonical_f32_bits(self.seed_hunt.max_duration_secs).to_le_bytes());
         hasher.update(self.seed_hunt.max_attempts.to_le_bytes());
+        hasher.update(
+            u32::try_from(self.seed_overrides.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for (label, seed) in &self.seed_overrides {
+            hash_str(&mut hasher, label);
+            hasher.update(seed.to_le_bytes());
+        }
 
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(64);
@@ -370,6 +395,27 @@ pub struct MatchRecord {
     pub ultimates: u32,
     /// Winner remaining HP percentage in `0.0..=100.0`.
     pub winner_hp_pct: f32,
+    /// First combat contact in seconds, if combat contact occurred.
+    #[serde(default)]
+    pub first_contact_secs: Option<f32>,
+    /// Longest combat-free interval in seconds, including the tail to match end.
+    #[serde(default)]
+    pub max_gap_secs: f32,
+    /// Ultimate activations by the left contestant.
+    #[serde(default)]
+    pub ultimates_left: u32,
+    /// Ultimate activations by the right contestant.
+    #[serde(default)]
+    pub ultimates_right: u32,
+    /// Winner's absolute remaining HP at match end.
+    #[serde(default)]
+    pub winner_hp: f32,
+    /// Winner's maximum HP at match end.
+    #[serde(default)]
+    pub winner_max_hp: f32,
+    /// Whether the winner finished at or below 15 percent HP.
+    #[serde(default)]
+    pub is_clutch: bool,
     /// Running Grand Final BO3 series score `(left_wins, right_wins)` after this game,
     /// or `None` for single-game rounds (`QF`, `SF`, or `BO1` Grand Final).
     pub series_score: Option<(u8, u8)>,
@@ -678,7 +724,13 @@ fn hunt_and_play_match(
     let max_ticks =
         max_ticks_override.unwrap_or_else(|| default_max_ticks(match_cfg.max_duration_secs));
 
-    let attempts = config.seed_hunt.max_attempts;
+    let override_key = canonical_override_label(&match_label);
+    let locked_seed = config.seed_overrides.get(override_key).copied();
+    let attempts = if locked_seed.is_some() {
+        1
+    } else {
+        config.seed_hunt.max_attempts
+    };
     let round_index = round.round_index();
     let min_dur = config.seed_hunt.min_duration_secs;
     let max_dur = config.seed_hunt.max_duration_secs;
@@ -687,16 +739,26 @@ fn hunt_and_play_match(
         max_duration: max_dur,
         max_first_contact: None,
     };
-    let mut candidates: Vec<(u32, EvaluatedSeed)> = (0..attempts)
+    let candidate_seeds: Vec<(u32, u64)> = match locked_seed {
+        Some(seed) => vec![(0, seed)],
+        None => (0..config.seed_hunt.max_attempts)
+            .map(|attempt| {
+                (
+                    attempt,
+                    derive_candidate_seed(
+                        config.tournament_seed,
+                        round_index,
+                        match_index,
+                        game_index,
+                        attempt,
+                    ),
+                )
+            })
+            .collect(),
+    };
+    let mut candidates: Vec<(u32, EvaluatedSeed)> = candidate_seeds
         .into_par_iter()
-        .map(|attempt| {
-            let seed = derive_candidate_seed(
-                config.tournament_seed,
-                round_index,
-                match_index,
-                game_index,
-                attempt,
-            );
+        .map(|(attempt, seed)| {
             let evaluated = evaluate_seed_detailed(&compiled, seed, max_ticks, eval_target)?;
             Ok((attempt, evaluated))
         })
@@ -733,11 +795,26 @@ fn hunt_and_play_match(
         hits: best.report.total_impacts,
         ultimates: best.report.ultimate_activations,
         winner_hp_pct,
+        first_contact_secs: best.report.first_contact_secs,
+        max_gap_secs: best.report.max_gap_secs,
+        ultimates_left: best.report.ultimates_left,
+        ultimates_right: best.report.ultimates_right,
+        winner_hp: best.report.winner_hp,
+        winner_max_hp: best.report.winner_max_hp,
+        is_clutch: best.report.is_clutch,
         series_score: None,
         clutch_score: best.report.clutch_score,
         attempts_evaluated: attempts,
         final_state_hash: best.report.final_state_hash,
     })
+}
+
+fn canonical_override_label(match_label: &str) -> &str {
+    if match_label == "GF" {
+        "GF1"
+    } else {
+        match_label
+    }
 }
 
 fn candidate_tier(eval: &EvaluatedSeed, min_dur: f32, max_dur: f32) -> u8 {

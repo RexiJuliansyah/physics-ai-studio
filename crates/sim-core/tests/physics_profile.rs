@@ -2,6 +2,8 @@
 
 use std::thread;
 
+use std::collections::BTreeMap;
+
 use sim_core::{
     ArenaPreset, GrandFinalFormat, MatchConfig, PhysicsProfile, PrefabKind, SeedHuntParams,
     SimEvent, SimulationWorld, TournamentConfig, boundary_inner_vertices, build_duel_match,
@@ -193,6 +195,7 @@ fn bouncy_default_serde_roundtrip_and_schema() -> Result<(), Box<dyn std::error:
             "arcane_wand".to_owned(),
         ],
         seed_hunt: SeedHuntParams::default(),
+        seed_overrides: BTreeMap::new(),
     };
     let hash_bouncy = t_bouncy.canonical_hash_sha256();
     t_bouncy.physics = PhysicsProfile::Classic;

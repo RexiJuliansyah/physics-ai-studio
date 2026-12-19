@@ -16,8 +16,8 @@ use sim_core::{
 };
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
-    DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, RenderConfig, RenderTheme,
-    export_match_to_mp4, render_sfx_preview,
+    DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, MatchIntroAnnouncer, RenderConfig,
+    RenderTheme, export_match_to_mp4, render_sfx_preview,
 };
 
 /// Visual theme CLI value (`colosseum` or `dark`) for `sim-cli render`.
@@ -34,6 +34,26 @@ impl ThemeArg {
         match self {
             Self::Colosseum => RenderTheme::Colosseum,
             Self::Dark => RenderTheme::Dark,
+        }
+    }
+}
+
+/// Opening announcer mode for a rendered duel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum IntroAnnouncerArg {
+    Matchup,
+    FightOnly,
+    FightImmediate,
+    Disabled,
+}
+
+impl IntroAnnouncerArg {
+    const fn into_match_intro_announcer(self) -> MatchIntroAnnouncer {
+        match self {
+            Self::Matchup => MatchIntroAnnouncer::Matchup,
+            Self::FightOnly => MatchIntroAnnouncer::FightOnly,
+            Self::FightImmediate => MatchIntroAnnouncer::FightImmediate,
+            Self::Disabled => MatchIntroAnnouncer::Disabled,
         }
     }
 }
@@ -237,6 +257,9 @@ enum Commands {
         /// Optional explicit post-KO tail duration in seconds (defaults to `3.5 s` with `--voice-bank`, `1.5 s` without).
         #[arg(long = "post-ko-secs", allow_hyphen_values = true)]
         post_ko_secs: Option<f32>,
+        /// Opening announcer mode (`matchup`, `fight-only`, `fight-immediate`, or `disabled`).
+        #[arg(long = "intro-announcer", value_enum, default_value_t = IntroAnnouncerArg::Matchup)]
+        intro_announcer: IntroAnnouncerArg,
     },
     /// Render a demo `.wav` of every procedural SFX (0.4 s gaps) incl. a 6x rapid parry combo.
     SfxPreview {
@@ -288,9 +311,33 @@ enum Commands {
         /// Optional fixed frame count override for non-match scenes (fast debug test harness).
         #[arg(long = "scene-frames", hide = true)]
         scene_frames: Option<u64>,
+        /// Also export seven standalone 9:16 Shorts into `<out-dir>/shorts/`.
+        #[arg(long = "export-shorts", default_value_t = false)]
+        export_shorts: bool,
+        /// Explicit 16:9 match post-KO tail in seconds (defaults to 2.2 with a voice bank).
+        #[arg(long = "post-ko-secs", allow_hyphen_values = true)]
+        post_ko_secs: Option<f32>,
+        /// 9:16 Shorts post-KO tail in seconds (default 2.0).
+        #[arg(
+            long = "shorts-post-ko-secs",
+            default_value_t = 2.0,
+            allow_hyphen_values = true
+        )]
+        shorts_post_ko_secs: f32,
+        /// Retained lead before first combat contact in 9:16 Shorts (default 0.25 seconds).
+        #[arg(
+            long = "shorts-pre-contact-lead",
+            default_value_t = 0.25,
+            allow_hyphen_values = true
+        )]
+        shorts_pre_contact_lead: f32,
+        /// Optional override for the Shorts opening hook callout.
+        #[arg(long = "shorts-hook-callout")]
+        shorts_hook_callout: Option<String>,
     },
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.list_weapons {
@@ -332,6 +379,7 @@ fn main() -> Result<()> {
             pre_contact_lead,
             hook_callout,
             post_ko_secs,
+            intro_announcer,
         } => run_render(&RenderArgs {
             match_path,
             left,
@@ -356,6 +404,7 @@ fn main() -> Result<()> {
             pre_contact_lead,
             hook_callout,
             post_ko_secs,
+            intro_announcer,
         }),
         Commands::SfxPreview { out, seed } => run_sfx_preview(&out, seed),
         Commands::Tournament {
@@ -372,6 +421,11 @@ fn main() -> Result<()> {
             physics,
             arena,
             scene_frames,
+            export_shorts,
+            post_ko_secs,
+            shorts_post_ko_secs,
+            shorts_pre_contact_lead,
+            shorts_hook_callout,
         } => tournament::run_tournament_cli(&tournament::TournamentCliArgs {
             config,
             out_dir,
@@ -386,6 +440,11 @@ fn main() -> Result<()> {
             physics: physics.map(PhysicsArg::into_physics_profile),
             arena: arena.map(ArenaArg::into_arena_preset),
             scene_frames,
+            export_shorts,
+            post_ko_secs,
+            shorts_post_ko_secs,
+            shorts_pre_contact_lead,
+            shorts_hook_callout,
         }),
     }
 }
@@ -689,6 +748,7 @@ struct RenderArgs {
     pre_contact_lead: Option<f32>,
     hook_callout: Option<String>,
     post_ko_secs: Option<f32>,
+    intro_announcer: IntroAnnouncerArg,
 }
 
 fn run_render(args: &RenderArgs) -> Result<()> {
@@ -729,6 +789,7 @@ fn run_render(args: &RenderArgs) -> Result<()> {
         pre_contact_lead_secs: args.pre_contact_lead,
         hook_callout: args.hook_callout.clone(),
         post_ko_secs: args.post_ko_secs,
+        intro_announcer: args.intro_announcer.into_match_intro_announcer(),
         ..ExportOptions::new(aspect, args.out.clone())
     };
 

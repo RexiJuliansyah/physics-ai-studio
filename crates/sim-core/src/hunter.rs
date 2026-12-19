@@ -236,6 +236,9 @@ pub struct SeedReport {
     /// or `None` if no combat contact occurred before match end.
     #[serde(default)]
     pub first_contact_secs: Option<f32>,
+    /// Longest interval without a combat event, including the tail to match end.
+    #[serde(default)]
+    pub max_gap_secs: f32,
     /// Winner's remaining HP ratio in `0.0..=1.0` (`0.0` if no winner).
     pub winner_hp_ratio: f32,
     /// Total weapon-vs-weapon parry events during the match.
@@ -247,6 +250,21 @@ pub struct SeedReport {
     /// Total Ultimate Skill activations recorded during the match (`0` when ultimates are OFF).
     #[serde(default)]
     pub ultimate_activations: u32,
+    /// Ultimate activations by the left contestant.
+    #[serde(default)]
+    pub ultimates_left: u32,
+    /// Ultimate activations by the right contestant.
+    #[serde(default)]
+    pub ultimates_right: u32,
+    /// Winner absolute remaining HP at match end.
+    #[serde(default)]
+    pub winner_hp: f32,
+    /// Winner maximum HP at match end.
+    #[serde(default)]
+    pub winner_max_hp: f32,
+    /// Whether the winner finished at or below 15 percent HP.
+    #[serde(default)]
+    pub is_clutch: bool,
     /// Total non-fatal Rhai script warnings or faults recorded during the match.
     pub script_warning_count: u32,
     /// Deterministic Clutch Drama Score in `0.0..=100.0`.
@@ -540,6 +558,7 @@ fn evaluate_seed(
     Ok(evaluate_seed_detailed(compiled, seed, max_ticks, target)?.report)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn evaluate_seed_detailed(
     compiled: &CompiledMatch,
     seed: u64,
@@ -551,12 +570,40 @@ pub(crate) fn evaluate_seed_detailed(
     let mut script_warning_count: u32 = 0;
     let mut low_hp_ultimate_runners: BTreeSet<String> = BTreeSet::new();
     let mut first_contact_secs: Option<f32> = None;
+    let mut combat_ticks: Vec<u64> = Vec::new();
+    let mut ultimates_left: u32 = 0;
+    let mut ultimates_right: u32 = 0;
+    let left_id = compiled
+        .config()
+        .contestants
+        .first()
+        .map_or("", |contestant| contestant.id.as_str());
+    let right_id = compiled
+        .config()
+        .contestants
+        .get(1)
+        .map_or("", |contestant| contestant.id.as_str());
 
     for _ in 0..max_ticks {
         last_snapshot = world.step_tick();
         let tick_warnings = u32::try_from(last_snapshot.script_warnings.len()).unwrap_or(u32::MAX);
         script_warning_count = script_warning_count.saturating_add(tick_warnings);
         for event in &last_snapshot.events {
+            match event {
+                SimEvent::Impact { tick, .. }
+                | SimEvent::Parry { tick, .. }
+                | SimEvent::ProjectileHit { tick, .. }
+                | SimEvent::WallSlam { tick, .. }
+                | SimEvent::HazardHit { tick, .. } => combat_ticks.push(*tick),
+                SimEvent::UltimateActivated { runner_id, .. } => {
+                    if runner_id == left_id {
+                        ultimates_left = ultimates_left.saturating_add(1);
+                    } else if runner_id == right_id {
+                        ultimates_right = ultimates_right.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
             if first_contact_secs.is_none()
                 && matches!(
                     event,
@@ -600,13 +647,39 @@ pub(crate) fn evaluate_seed_detailed(
             .unwrap_or(0.0),
         None => 0.0,
     };
-
     let (tiebreak_winner_id, tiebreak_winner_hp_ratio) = match &winner_id {
         Some(winner) => (winner.clone(), winner_hp_ratio),
         None => resolve_draw_tiebreak(compiled, &last_snapshot),
     };
+    let effective_winner_id = winner_id.as_deref().unwrap_or(tiebreak_winner_id.as_str());
+    let (winner_hp, winner_max_hp) = last_snapshot
+        .bodies
+        .iter()
+        .find(|body| body.id == effective_winner_id)
+        .map_or((0.0, 0.0), |body| (body.hp.max(0.0), body.max_hp.max(0.0)));
+    let effective_winner_hp_ratio = if winner_id.is_some() {
+        winner_hp_ratio
+    } else {
+        tiebreak_winner_hp_ratio
+    };
 
+    combat_ticks.sort_unstable();
+    combat_ticks.dedup();
+    let mut last_combat_tick = 0_u64;
+    let mut max_gap_ticks = 0_u64;
+    for tick in combat_ticks {
+        if tick >= last_combat_tick {
+            max_gap_ticks = max_gap_ticks.max(tick - last_combat_tick);
+            last_combat_tick = tick;
+        }
+    }
     let finished_tick = last_snapshot.tick;
+    if finished_tick > last_combat_tick {
+        max_gap_ticks = max_gap_ticks.max(finished_tick - last_combat_tick);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let max_gap_secs = (max_gap_ticks as f32) * FIXED_DT;
+
     let duration_secs = sanitize_finite(last_snapshot.elapsed_secs, 0.0, f32::MAX).unwrap_or(0.0);
     #[allow(clippy::cast_precision_loss)]
     let max_duration_secs = (max_ticks as f32) * FIXED_DT;
@@ -634,11 +707,17 @@ pub(crate) fn evaluate_seed_detailed(
             finished_tick,
             duration_secs,
             first_contact_secs,
+            max_gap_secs,
             winner_hp_ratio,
             total_parries: last_snapshot.stats.total_parries,
             total_impacts: last_snapshot.stats.total_impacts,
             total_hazard_hits: last_snapshot.stats.total_hazard_hits,
             ultimate_activations: last_snapshot.stats.total_ultimate_activations,
+            ultimates_left,
+            ultimates_right,
+            winner_hp,
+            winner_max_hp,
+            is_clutch: effective_winner_hp_ratio <= 0.15,
             script_warning_count,
             clutch_score,
             classification,
