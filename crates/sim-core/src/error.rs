@@ -145,6 +145,15 @@ pub enum SimError {
         /// Explanation of why the field failed validation.
         reason: String,
     },
+
+    /// A boss raid configuration contained an invalid field or wave constraint violation.
+    #[error("invalid raid configuration `{field}`: {reason}")]
+    InvalidRaidConfig {
+        /// Name of the invalid raid configuration field.
+        field: &'static str,
+        /// Explanation of why the field failed validation.
+        reason: String,
+    },
 }
 
 const _: () = {

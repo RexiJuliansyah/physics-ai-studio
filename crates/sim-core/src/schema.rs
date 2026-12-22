@@ -3,10 +3,39 @@
 use schemars::{JsonSchema, Schema, schema_for};
 use serde::{Deserialize, Serialize};
 
+use crate::error::SimError;
+use crate::prefab::chamfered_square_inner_params;
 use crate::units::{DEFAULT_ARENA_HEIGHT_METERS, DEFAULT_ARENA_WIDTH_METERS};
 
 /// Current JSON schema version for arena, weapon, and match configs.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Minimum clamped body size multiplier for [`FighterOverride::size_scale`].
+pub const MIN_FIGHTER_SIZE_SCALE: f32 = 0.70;
+
+/// Maximum clamped body size multiplier for [`FighterOverride::size_scale`].
+pub const MAX_FIGHTER_SIZE_SCALE: f32 = 1.55;
+
+/// Default exponent `alpha` linking body `size_scale` to HP (`hp_mult = size_scale^alpha`).
+pub const DEFAULT_HP_SIZE_ALPHA: f32 = 1.5;
+
+/// Canonical team ID assigned to the Raid Boss in Boss Raid matches.
+pub const BOSS_TEAM_ID: u8 = 0;
+
+/// Canonical team ID assigned to the Raider Squad in Boss Raid matches.
+pub const RAIDER_TEAM_ID: u8 = 1;
+
+/// Exact IEEE-754 bit comparison against `1.0_f32` for zero-overhead 1v1 fast-path checks.
+#[must_use]
+pub(crate) const fn is_exact_one(v: f32) -> bool {
+    v.to_bits() == 1.0_f32.to_bits()
+}
+
+/// Exact IEEE-754 bit comparison between two `f32` values for identity fast-path checks.
+#[must_use]
+pub(crate) const fn is_exact_f32(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits()
+}
 
 /// Default active Ultimate Skill duration in fixed 60 Hz ticks (`3.0` seconds).
 pub const DEFAULT_ULTIMATE_DURATION_TICKS: u32 = 180;
@@ -352,6 +381,175 @@ pub struct WeaponConfig {
     pub ultimate: Option<UltimateSkillSpec>,
 }
 
+/// Combat role classification for a contestant (used for Boss Raid HUD, aura, and telemetry).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FighterRole {
+    /// Standard 1v1 or free-for-all contestant.
+    #[default]
+    Normal,
+    /// Champion Raid Boss facing 2..=4 coordinated Raiders.
+    RaidBoss,
+    /// Squad Raider challenging a Raid Boss.
+    Raider,
+}
+
+impl FighterRole {
+    /// Returns a stable canonical tag byte for deterministic hashing.
+    #[must_use]
+    pub const fn canonical_tag(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::RaidBoss => 1,
+            Self::Raider => 2,
+        }
+    }
+}
+
+/// Optional per-fighter physical, passive, ultimate, and Boss Enrage overrides (`#[serde(default)]`).
+///
+/// When all fields are `None` or set to their exact identity defaults (`size_scale == 1.0`,
+/// `role_hp_mult == 1.0`, etc.), `sim-core` executes the exact zero-overhead 1v1 fast-path
+/// without introducing any `powf` or extra floating-point multiplications.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FighterOverride {
+    /// Body size multiplier, clamped to `0.70..=1.55` (default `1.0`).
+    /// Drives linked HP (`s^alpha`) and 4 physics compensations (`weapon_len = s^0.45`,
+    /// `mass = s^1.0`, `spin_speed = s^-0.25`, `move_speed = s^-0.15`).
+    #[serde(default)]
+    pub size_scale: Option<f32>,
+    /// Exponent `alpha` linking `size_scale` to HP (`s^alpha`, default `1.5`).
+    #[serde(default)]
+    pub hp_size_alpha: Option<f32>,
+    /// Role-based HP multiplier applied on top of size-linked HP (default `1.0`).
+    #[serde(default)]
+    pub role_hp_mult: Option<f32>,
+    /// Optional starting HP override for `Survival` wave carry-over (clamped to `1.0..=max_hp`).
+    #[serde(default)]
+    pub initial_hp: Option<f32>,
+    /// Optional starting Ultimate Gauge override for `Survival` carry-over (`0.0..=100.0`).
+    #[serde(default)]
+    pub initial_ult_gauge: Option<f32>,
+    /// Toggles weapon passive scaling/bonuses (default `true`; ranged weapons keep primary fire).
+    #[serde(default)]
+    pub passive_enabled: Option<bool>,
+    /// Per-fighter Ultimate Skill toggle (takes precedence over `ContestantConfig::ultimate_override`).
+    #[serde(default)]
+    pub ultimate_enabled: Option<bool>,
+    /// Multiplier applied to all Ultimate Gauge gain sources (default `1.0`).
+    #[serde(default)]
+    pub ult_gain_mult: Option<f32>,
+    /// Overrides the active Ultimate Skill duration in fixed 60 Hz ticks.
+    #[serde(default)]
+    pub ult_duration_ticks: Option<u32>,
+    /// Multiplier applied to base melee and projectile damage (default `1.0`).
+    #[serde(default)]
+    pub damage_mult: Option<f32>,
+    /// Multiplier throttling passive per-hit/parry scaling deltas (`dmg`, `spin`, `scale`, `proj_dmg`).
+    #[serde(default)]
+    pub passive_scaling_mult: Option<f32>,
+    /// When `true`, scales flat heal, self-damage, and script bonus damage by `role_hp_mult`.
+    #[serde(default)]
+    pub flat_effect_hp_scale: Option<bool>,
+    /// Multiplier applied to script `deal_bonus_damage` (Execute, Riposte, Thorns, Tipper, Bloodlust).
+    #[serde(default)]
+    pub bonus_damage_mult: Option<f32>,
+    /// Multiplier applied to script `heal` amounts (e.g., Colosseum Gladius sustain).
+    #[serde(default)]
+    pub heal_mult: Option<f32>,
+    /// Multiplier applied to Rust-computed Aegis Shield Wall-Slam damage.
+    #[serde(default)]
+    pub wall_slam_damage_mult: Option<f32>,
+    /// Multiplier applied to Aegis Shield body thorns and parry thorns damage.
+    #[serde(default)]
+    pub thorns_mult: Option<f32>,
+    /// Upper clamp on dynamic `weapon_scale` (`passive_scale_cap` and `total_scale_cap`).
+    #[serde(default)]
+    pub max_weapon_scale: Option<f32>,
+    /// Per-runner active projectile cap override (default `10` for `ArcaneOrb`, unbounded per runner otherwise).
+    #[serde(default)]
+    pub projectile_cap: Option<usize>,
+    /// Optional Phase 2 / Enrage HP ratio threshold in `(0.0, 1.0)` (latches once per wave).
+    #[serde(default)]
+    pub enrage_hp_threshold: Option<f32>,
+    /// Optional spin-speed multiplier applied while enraged (default `1.0`, visual-only).
+    #[serde(default)]
+    pub enrage_spin_mult: Option<f32>,
+    /// Optional Ultimate Gauge gain multiplier applied while enraged (default `1.0`, visual-only).
+    #[serde(default)]
+    pub enrage_ult_gain_mult: Option<f32>,
+}
+
+impl FighterOverride {
+    /// Returns the clamped effective `size_scale` (`1.0` when unset).
+    #[must_use]
+    pub fn effective_size_scale(&self) -> f32 {
+        match self.size_scale {
+            Some(s) if s.is_finite() => s.clamp(MIN_FIGHTER_SIZE_SCALE, MAX_FIGHTER_SIZE_SCALE),
+            _ => 1.0,
+        }
+    }
+
+    /// Returns `true` when every override field is either `None` or its exact identity value,
+    /// guaranteeing the bit-identical 1v1 simulation fast-path.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        let eq_opt = |opt: Option<f32>, identity: f32| match opt {
+            None => true,
+            Some(v) => is_exact_f32(v, identity),
+        };
+        eq_opt(self.size_scale, 1.0)
+            && eq_opt(self.hp_size_alpha, DEFAULT_HP_SIZE_ALPHA)
+            && eq_opt(self.role_hp_mult, 1.0)
+            && self.initial_hp.is_none()
+            && self.initial_ult_gauge.is_none()
+            && self.passive_enabled.is_none_or(|b| b)
+            && self.ultimate_enabled.is_none()
+            && eq_opt(self.ult_gain_mult, 1.0)
+            && self.ult_duration_ticks.is_none()
+            && eq_opt(self.damage_mult, 1.0)
+            && eq_opt(self.passive_scaling_mult, 1.0)
+            && self.flat_effect_hp_scale.is_none_or(|b| !b)
+            && eq_opt(self.bonus_damage_mult, 1.0)
+            && eq_opt(self.heal_mult, 1.0)
+            && eq_opt(self.wall_slam_damage_mult, 1.0)
+            && eq_opt(self.thorns_mult, 1.0)
+            && self.max_weapon_scale.is_none()
+            && self.projectile_cap.is_none()
+            && self.enrage_hp_threshold.is_none()
+            && eq_opt(self.enrage_spin_mult, 1.0)
+            && eq_opt(self.enrage_ult_gain_mult, 1.0)
+    }
+
+    /// Merges `overlay` on top of `self`, preferring `Some(_)` fields from `overlay`.
+    #[must_use]
+    pub fn merged_with(&self, overlay: &Self) -> Self {
+        Self {
+            size_scale: overlay.size_scale.or(self.size_scale),
+            hp_size_alpha: overlay.hp_size_alpha.or(self.hp_size_alpha),
+            role_hp_mult: overlay.role_hp_mult.or(self.role_hp_mult),
+            initial_hp: overlay.initial_hp.or(self.initial_hp),
+            initial_ult_gauge: overlay.initial_ult_gauge.or(self.initial_ult_gauge),
+            passive_enabled: overlay.passive_enabled.or(self.passive_enabled),
+            ultimate_enabled: overlay.ultimate_enabled.or(self.ultimate_enabled),
+            ult_gain_mult: overlay.ult_gain_mult.or(self.ult_gain_mult),
+            ult_duration_ticks: overlay.ult_duration_ticks.or(self.ult_duration_ticks),
+            damage_mult: overlay.damage_mult.or(self.damage_mult),
+            passive_scaling_mult: overlay.passive_scaling_mult.or(self.passive_scaling_mult),
+            flat_effect_hp_scale: overlay.flat_effect_hp_scale.or(self.flat_effect_hp_scale),
+            bonus_damage_mult: overlay.bonus_damage_mult.or(self.bonus_damage_mult),
+            heal_mult: overlay.heal_mult.or(self.heal_mult),
+            wall_slam_damage_mult: overlay.wall_slam_damage_mult.or(self.wall_slam_damage_mult),
+            thorns_mult: overlay.thorns_mult.or(self.thorns_mult),
+            max_weapon_scale: overlay.max_weapon_scale.or(self.max_weapon_scale),
+            projectile_cap: overlay.projectile_cap.or(self.projectile_cap),
+            enrage_hp_threshold: overlay.enrage_hp_threshold.or(self.enrage_hp_threshold),
+            enrage_spin_mult: overlay.enrage_spin_mult.or(self.enrage_spin_mult),
+            enrage_ult_gain_mult: overlay.enrage_ult_gain_mult.or(self.enrage_ult_gain_mult),
+        }
+    }
+}
+
 /// Contestant assignment binding a weapon preset to a validated `StoneSpawnPit` node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContestantConfig {
@@ -364,12 +562,24 @@ pub struct ContestantConfig {
     /// Optional per-contestant Ultimate toggle overriding `MatchRules.ultimates_enabled` (Boss Mode).
     #[serde(default)]
     pub ultimate_override: Option<bool>,
+    /// Optional team identifier (`None` = free-for-all / legacy 1v1; equal `Some(t)` = allies).
+    #[serde(default)]
+    pub team_id: Option<u8>,
+    /// Combat role metadata (`Normal`, `RaidBoss`, or `Raider`).
+    #[serde(default)]
+    pub role: FighterRole,
+    /// Optional physical, passive, ultimate, and Boss Enrage overrides.
+    #[serde(default)]
+    pub overrides: Option<FighterOverride>,
 }
 
 impl ContestantConfig {
     /// Resolves whether Ultimate Skills are enabled for this contestant under `rules`.
     #[must_use]
-    pub const fn effective_ultimate_enabled(&self, rules: &MatchRules) -> bool {
+    pub fn effective_ultimate_enabled(&self, rules: &MatchRules) -> bool {
+        if let Some(enabled) = self.overrides.as_ref().and_then(|o| o.ultimate_enabled) {
+            return enabled;
+        }
         match self.ultimate_override {
             Some(enabled) => enabled,
             None => rules.ultimates_enabled,
@@ -448,6 +658,127 @@ pub fn arena_for_preset(preset: ArenaPreset, include_center_cog: bool) -> ArenaC
         ArenaPreset::Decagon if include_center_cog => default_colosseum_arena_with_cog(),
         ArenaPreset::Decagon => default_colosseum_arena_open(),
     }
+}
+
+/// Builds a validated, scaled modular [`ArenaConfig`] for a 1vN Champion Boss Raid wave.
+///
+/// Scales `width_meters`, `height_meters`, and boundary dimensions proportionally by
+/// `arena_scale` while keeping `wall_thickness = 0.5 m` constant. Places `spawn_boss` on the
+/// west flank (sized to `1.1_f32.max(boss_radius + 0.15)`) and `raider_count` (`1..=4`)
+/// non-overlapping `spawn_raider_{i}` pits on a symmetric east-facing arc aimed at the Boss.
+///
+/// # Errors
+/// Returns [`SimError::InvalidDimensions`] if `arena_scale`, `raider_count`, or `boss_radius`
+/// are outside valid bounds.
+#[allow(clippy::cast_precision_loss)]
+pub fn arena_for_raid(
+    preset: ArenaPreset,
+    arena_scale: f32,
+    raider_count: usize,
+    boss_radius: f32,
+) -> Result<ArenaConfig, SimError> {
+    if !arena_scale.is_finite() || !(0.8..=2.0).contains(&arena_scale) {
+        return Err(SimError::InvalidDimensions {
+            field: "arena_scale",
+            value: arena_scale,
+        });
+    }
+    if !(1..=4).contains(&raider_count) {
+        return Err(SimError::InvalidDimensions {
+            field: "raider_count",
+            value: raider_count as f32,
+        });
+    }
+    if !boss_radius.is_finite() || boss_radius <= 0.0 || boss_radius > 2.5 {
+        return Err(SimError::InvalidDimensions {
+            field: "boss_radius",
+            value: boss_radius,
+        });
+    }
+
+    let wall_thickness = DEFAULT_CHAMFERED_WALL_THICKNESS;
+    let (id, boundary_prefab, inner_h) = match preset {
+        ArenaPreset::ChamferedSquare => {
+            let half_extent = DEFAULT_CHAMFERED_HALF_EXTENT * arena_scale;
+            let chamfer = DEFAULT_CHAMFERED_CHAMFER * arena_scale;
+            let (ih, _) = chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
+            let prefab = PrefabKind::ChamferedSquare {
+                half_extent,
+                chamfer,
+                wall_thickness,
+            };
+            ("colosseum_chamfered_raid", prefab, ih)
+        }
+        ArenaPreset::Decagon => {
+            let outer_radius = 6.5 * arena_scale;
+            let prefab = PrefabKind::ColosseumRing {
+                outer_radius,
+                wall_thickness,
+                segments: 10,
+            };
+            (
+                "colosseum_decagon_raid",
+                prefab,
+                outer_radius - wall_thickness,
+            )
+        }
+    };
+
+    let boss_pit_radius = 1.1_f32.max(boss_radius + 0.15);
+    let boss_x = -((inner_h - boss_pit_radius - 0.55).min(inner_h * 0.62)).max(1.2);
+    let boss_pos = [boss_x, 0.0];
+
+    let mut nodes = Vec::with_capacity(2 + raider_count);
+    nodes.push(PrefabNode {
+        id: "ring_main".to_owned(),
+        anchor_position: Some([0.0, 0.0]),
+        rotation_deg: 0.0,
+        prefab: boundary_prefab,
+    });
+    nodes.push(PrefabNode {
+        id: "spawn_boss".to_owned(),
+        anchor_position: Some(boss_pos),
+        rotation_deg: 0.0,
+        prefab: PrefabKind::StoneSpawnPit {
+            radius: boss_pit_radius,
+            launch_speed: 8.5,
+        },
+    });
+
+    let raider_pit_radius = 1.1_f32;
+    let arc_radius = (inner_h - raider_pit_radius - 0.45).min(inner_h * 0.68);
+    let angles_deg: &[f32] = match raider_count {
+        1 => &[0.0],
+        2 => &[-35.0, 35.0],
+        3 => &[-48.0, 0.0, 48.0],
+        _ => &[-57.0, -19.0, 19.0, 57.0],
+    };
+
+    for (idx, &deg) in angles_deg.iter().enumerate() {
+        let (sin_a, cos_a) = deg.to_radians().sin_cos();
+        let (rx, ry) = (arc_radius * cos_a, arc_radius * sin_a);
+        let aim_deg = (boss_pos[1] - ry).atan2(boss_pos[0] - rx).to_degrees();
+        nodes.push(PrefabNode {
+            id: format!("spawn_raider_{idx}"),
+            anchor_position: Some([rx, ry]),
+            rotation_deg: aim_deg,
+            prefab: PrefabKind::StoneSpawnPit {
+                radius: raider_pit_radius,
+                launch_speed: 8.5,
+            },
+        });
+    }
+
+    Ok(ArenaConfig {
+        schema_version: SCHEMA_VERSION,
+        id: id.to_owned(),
+        theme: ArenaTheme::AncientColosseum,
+        width_meters: DEFAULT_ARENA_WIDTH_METERS * arena_scale,
+        height_meters: DEFAULT_ARENA_HEIGHT_METERS * arena_scale,
+        gravity: [0.0, -4.5],
+        nodes,
+        connections: Vec::new(),
+    })
 }
 
 /// Open 8-vertex Chamfered Square Colosseum arena (`H = 6.0 m`, `c = 2.0 m`, `t = 0.5 m`, 0 obstacles).
@@ -627,6 +958,9 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
                 }),
             },
             ultimate_override: None,
+            team_id: None,
+            role: FighterRole::Normal,
+            overrides: None,
         },
         ContestantConfig {
             id: "demon_katana".to_owned(),
@@ -662,6 +996,9 @@ fn default_colosseum_contestants() -> Vec<ContestantConfig> {
                 }),
             },
             ultimate_override: None,
+            team_id: None,
+            role: FighterRole::Normal,
+            overrides: None,
         },
     ]
 }

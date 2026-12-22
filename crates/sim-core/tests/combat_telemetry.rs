@@ -51,7 +51,8 @@ fn combat_duel_emits_parry_impact_scaling_and_ko() {
                 | SimEvent::ProjectileSpawned { .. }
                 | SimEvent::ProjectileHit { .. }
                 | SimEvent::Healed { .. }
-                | SimEvent::WallSlam { .. } => {}
+                | SimEvent::WallSlam { .. }
+                | SimEvent::Enraged { .. } => {}
             }
         }
         if snap.stats.is_finished {

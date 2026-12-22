@@ -129,6 +129,10 @@ fn snapshot_hash_normalizes_negative_zero() {
             ultimate_active_ticks: 0,
             ultimate_duration_ticks: 0,
             ultimate_activations: 0,
+            team_id: None,
+            role: sim_core::FighterRole::Normal,
+            body_radius: 0.55,
+            enraged: false,
         }],
         prefabs: vec![PrefabSnapshot {
             id: "cog".to_owned(),
@@ -164,6 +168,10 @@ fn snapshot_hash_normalizes_negative_zero() {
             ultimate_active_ticks: 0,
             ultimate_duration_ticks: 0,
             ultimate_activations: 0,
+            team_id: None,
+            role: sim_core::FighterRole::Normal,
+            body_radius: 0.55,
+            enraged: false,
         }],
         prefabs: vec![PrefabSnapshot {
             id: "cog".to_owned(),

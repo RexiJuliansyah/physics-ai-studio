@@ -5,6 +5,7 @@ pub mod error;
 pub mod hunter;
 pub mod prefab;
 pub mod projectile;
+pub mod raid;
 pub mod schema;
 pub mod script;
 pub mod snapshot;
@@ -38,15 +39,26 @@ pub use projectile::{
     MIN_PROJECTILE_RADIUS, MIN_PROJECTILE_SPEED, MIN_PROJECTILE_TTL_TICKS,
     PROJECTILE_PARRY_GAUGE_BONUS, ProjectileKind, ProjectileSpawnRequest, ProjectileState,
 };
+pub use raid::{
+    BossRaidConfig, BossRaidRun, DEFAULT_RAID_MAX_ATTEMPTS, DEFAULT_RAID_MAX_DURATION_SECS,
+    DEFAULT_RAID_MIN_DURATION_SECS, EvaluatedRaidWave, MAX_RAID_WAVES, MAX_RAIDERS_PER_WAVE,
+    MIN_RAID_WAVES, MIN_RAIDERS_PER_WAVE, RaidCarryOverMode, RaidProgressEvent, RaidRunStats,
+    RaidWaveConfig, RaidWaveRecord, SurvivalHealMode, boss_raid_config_schema,
+    build_raid_wave_match, compute_boss_wave_max_hp, derive_raid_candidate_seed,
+    evaluate_raid_wave_seed, run_boss_raid, run_boss_raid_with_max_ticks,
+    run_boss_raid_with_progress,
+};
 pub use schema::{
-    ArenaConfig, ArenaPreset, ArenaTheme, ContestantConfig, DEFAULT_CHAMFERED_CHAMFER,
-    DEFAULT_CHAMFERED_HALF_EXTENT, DEFAULT_CHAMFERED_WALL_THICKNESS,
+    ArenaConfig, ArenaPreset, ArenaTheme, BOSS_TEAM_ID, ContestantConfig,
+    DEFAULT_CHAMFERED_CHAMFER, DEFAULT_CHAMFERED_HALF_EXTENT, DEFAULT_CHAMFERED_WALL_THICKNESS,
     DEFAULT_GAUGE_PER_DAMAGE_TAKEN, DEFAULT_GAUGE_PER_IMPACT, DEFAULT_GAUGE_PER_PARRY,
-    DEFAULT_ULTIMATE_DURATION_TICKS, DEMON_KATANA_SCRIPT, DRAGON_GREATSWORD_SCRIPT,
-    MAX_ULTIMATE_DURATION_TICKS, MatchConfig, MatchRules, PassiveSkillSpec, PhysicsProfile,
-    PortConnection, PortKind, PrefabKind, PrefabNode, SCHEMA_VERSION, UltimateSkillSpec,
-    WeaponArchetype, WeaponConfig, arena_config_schema, arena_for_preset, default_colosseum_match,
-    default_colosseum_match_with_arena, match_config_schema, weapon_config_schema,
+    DEFAULT_HP_SIZE_ALPHA, DEFAULT_ULTIMATE_DURATION_TICKS, DEMON_KATANA_SCRIPT,
+    DRAGON_GREATSWORD_SCRIPT, FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE,
+    MAX_ULTIMATE_DURATION_TICKS, MIN_FIGHTER_SIZE_SCALE, MatchConfig, MatchRules, PassiveSkillSpec,
+    PhysicsProfile, PortConnection, PortKind, PrefabKind, PrefabNode, RAIDER_TEAM_ID,
+    SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_config_schema,
+    arena_for_preset, arena_for_raid, default_colosseum_match, default_colosseum_match_with_arena,
+    match_config_schema, weapon_config_schema,
 };
 pub use script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_BONUS_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS,

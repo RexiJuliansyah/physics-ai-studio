@@ -1131,6 +1131,7 @@ impl FxState {
                     CalloutKind::Damage,
                 );
             }
+            SimEvent::Enraged { .. } => {}
         }
     }
 

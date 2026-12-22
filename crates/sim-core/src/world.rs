@@ -35,7 +35,10 @@ use crate::projectile::{
     PROJECTILE_VOLLEY_SPREAD_RAD, ProjectileKind, ProjectileSpawnRequest, ProjectileState,
     point_to_segment_dist_sq, reflect_velocity, segment_to_segment_dist_sq,
 };
-use crate::schema::{MatchConfig, PhysicsProfile, PrefabKind, WeaponArchetype};
+use crate::schema::{
+    DEFAULT_HP_SIZE_ALPHA, FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE,
+    MIN_FIGHTER_SIZE_SCALE, MatchConfig, PhysicsProfile, PrefabKind, WeaponArchetype, is_exact_one,
+};
 use crate::script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS,
     MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE, MIN_WEAPON_SCALE, SanitizedScriptActions, ScriptHook,
@@ -76,8 +79,26 @@ const BOUNCY_MAX_SPEED: f32 = 13.5;
 const BOUNCY_SPEED_FLOOR_BLEND: f32 = 0.15;
 const BOUNCY_BODY_BOUNCE_COOLDOWN_SUBSTEPS: u32 = 4;
 const BOUNCY_BODY_SEPARATION_DV: f32 = 2.8;
+const TEAMMATE_SOFT_SEPARATION_FACTOR: f32 = 0.60;
 const BOUNCY_BODY_SEPARATION_MAX_IMPULSE: f32 = 18.0;
 const BOUNCY_SHALLOW_STREAK_WINDOW_TICKS: u64 = 60;
+
+struct RunnerOverrideState {
+    passive_enabled: bool,
+    passive_scaling_mult: f32,
+    damage_mult: f32,
+    bonus_damage_mult: f32,
+    heal_mult: f32,
+    self_damage_mult: f32,
+    wall_slam_damage_mult: f32,
+    thorns_mult: f32,
+    max_weapon_scale_override: Option<f32>,
+    projectile_cap_override: Option<usize>,
+    enrage_hp_threshold: Option<f32>,
+    enrage_spin_mult: f32,
+    enrage_ult_gain_mult: f32,
+    enraged: bool,
+}
 
 struct RunnerState {
     body_handle: RigidBodyHandle,
@@ -123,6 +144,11 @@ struct RunnerState {
     ultimate_gauge: f32,
     ultimate_active_ticks: u32,
     ultimate_activations: u32,
+    team_id: Option<u8>,
+    role: FighterRole,
+    min_speed: f32,
+    max_speed: f32,
+    ov: RunnerOverrideState,
     script: Option<Arc<CompiledWeaponScript>>,
     script_disabled: bool,
 }
@@ -150,8 +176,13 @@ impl RunnerState {
         self.weapon_scale = (1.0 + self.passive_scale_bonus + self.ult_scale_bonus)
             .clamp(MIN_WEAPON_SCALE, self.total_scale_cap);
         self.passive_spin_mag = self.passive_spin_mag.clamp(0.0, self.passive_spin_cap);
-        let eff_spin_mag =
+        let raw_eff_spin_mag =
             (self.passive_spin_mag + self.ult_spin_bonus).clamp(0.0, self.total_spin_cap);
+        let eff_spin_mag = if self.ov.enraged && !is_exact_one(self.ov.enrage_spin_mult) {
+            (raw_eff_spin_mag * self.ov.enrage_spin_mult).clamp(0.0, MAX_ANGULAR_SPEED)
+        } else {
+            raw_eff_spin_mag
+        };
         self.weapon_angular_velocity = sanitize_finite(
             self.spin_sign * eff_spin_mag,
             -MAX_ANGULAR_SPEED,
@@ -420,6 +451,7 @@ impl SimulationWorld {
 
         self.decrement_wall_slam_primes();
         self.step_projectiles();
+        self.update_enrage_states();
         self.update_ultimates();
         self.run_on_tick_hooks();
         if self.physics == PhysicsProfile::Bouncy {
@@ -469,6 +501,10 @@ impl SimulationWorld {
                         0
                     },
                     ultimate_activations: runner.ultimate_activations,
+                    team_id: runner.team_id,
+                    role: runner.role,
+                    body_radius: runner.body_radius,
+                    enraged: runner.ov.enraged,
                 });
             }
         }
@@ -527,6 +563,29 @@ impl SimulationWorld {
         &mut self.rng
     }
 
+    fn are_allies(&self, first_id: &str, second_id: &str) -> bool {
+        matches!(
+            (
+                self.runners.get(first_id).and_then(|r| r.team_id),
+                self.runners.get(second_id).and_then(|r| r.team_id),
+            ),
+            (Some(ta), Some(tb)) if ta == tb
+        )
+    }
+
+    const fn max_active_projectiles(&self) -> usize {
+        if self.initial_contestants <= 2 {
+            MAX_ACTIVE_PROJECTILES
+        } else {
+            let scaled = self.initial_contestants.saturating_mul(12);
+            if scaled > MAX_ACTIVE_PROJECTILES {
+                scaled
+            } else {
+                MAX_ACTIVE_PROJECTILES
+            }
+        }
+    }
+
     fn process_collision_pairs(&mut self, pairs: &[(u128, u128)]) {
         let mut parried_this_substep: BTreeSet<(String, String)> = BTreeSet::new();
 
@@ -543,7 +602,7 @@ impl SimulationWorld {
                     ColliderEntity::RunnerWeapon { runner_id: a },
                     ColliderEntity::RunnerWeapon { runner_id: b },
                 ) => {
-                    if a != b {
+                    if a != b && !self.are_allies(&a, &b) {
                         let pair = canonical_pair(&a, &b);
                         if parried_this_substep.insert(pair.clone()) {
                             self.resolve_parry(&pair.0, &pair.1);
@@ -566,7 +625,7 @@ impl SimulationWorld {
                         runner_id: attacker,
                     },
                 ) => {
-                    if attacker != defender {
+                    if attacker != defender && !self.are_allies(&attacker, &defender) {
                         self.resolve_weapon_impact(&attacker, &defender);
                     }
                 }
@@ -707,7 +766,7 @@ impl SimulationWorld {
 
     #[allow(clippy::too_many_lines)]
     fn resolve_weapon_impact(&mut self, attacker_id: &str, defender_id: &str) {
-        if attacker_id == defender_id {
+        if attacker_id == defender_id || self.are_allies(attacker_id, defender_id) {
             return;
         }
         if self.is_runner_eliminated(attacker_id) || self.is_runner_eliminated(defender_id) {
@@ -848,7 +907,9 @@ impl SimulationWorld {
         self.wall_cooldowns
             .insert(runner_id.to_owned(), WALL_BOUNCE_COOLDOWN_SUBSTEPS);
         let max_speed = if self.physics == PhysicsProfile::Bouncy {
-            BOUNCY_MAX_SPEED
+            self.runners
+                .get(runner_id)
+                .map_or(BOUNCY_MAX_SPEED, |r| r.max_speed)
         } else {
             MAX_LINEAR_SPEED
         };
@@ -892,12 +953,35 @@ impl SimulationWorld {
 
     #[allow(clippy::cast_precision_loss)]
     fn resolve_wall_slam_impact(&mut self, attacker_id: &str, defender_id: &str, pos: [f32; 2]) {
-        let (attacker_stacks, attacker_ult_active, attacker_impact_charge) =
-            self.runners.get(attacker_id).map_or((0, false, 0.0), |a| {
-                (a.stacks, a.ultimate_active_ticks > 0, a.gauge_per_impact)
+        if self.are_allies(attacker_id, defender_id) {
+            return;
+        }
+        let (
+            attacker_stacks,
+            attacker_ult_active,
+            attacker_impact_charge,
+            attacker_passive_enabled,
+            wall_slam_damage_mult,
+        ) = self
+            .runners
+            .get(attacker_id)
+            .map_or((0, false, 0.0, true, 1.0), |a| {
+                (
+                    a.stacks,
+                    a.ultimate_active_ticks > 0,
+                    a.gauge_per_impact,
+                    a.ov.passive_enabled,
+                    a.ov.wall_slam_damage_mult,
+                )
             });
+        if !attacker_passive_enabled {
+            return;
+        }
         let base_slam = (4.0 + 0.5 * (attacker_stacks as f32)).min(8.5);
-        let raw_damage = base_slam + if attacker_ult_active { 2.5 } else { 0.0 };
+        let mut raw_damage = base_slam + if attacker_ult_active { 2.5 } else { 0.0 };
+        if !is_exact_one(wall_slam_damage_mult) {
+            raw_damage *= wall_slam_damage_mult;
+        }
         let defender_dr = self
             .runners
             .get(defender_id)
@@ -952,7 +1036,11 @@ impl SimulationWorld {
         raw_thorns: f32,
         contact_pos: [f32; 2],
     ) {
-        if !raw_thorns.is_finite() || raw_thorns <= 0.0 || shield_id == attacker_id {
+        if !raw_thorns.is_finite()
+            || raw_thorns <= 0.0
+            || shield_id == attacker_id
+            || self.are_allies(shield_id, attacker_id)
+        {
             return;
         }
         let target_dr = self
@@ -1021,8 +1109,13 @@ impl SimulationWorld {
         let normal = normalize_or_fallback(pos_b[0] - pos_a[0], pos_b[1] - pos_a[1]);
         let mass_a = self.runners.get(first_id).map_or(2.5, |r| r.body_mass);
         let mass_b = self.runners.get(second_id).map_or(2.5, |r| r.body_mass);
-        let imp_a = (mass_a * BOUNCY_BODY_SEPARATION_DV).min(BOUNCY_BODY_SEPARATION_MAX_IMPULSE);
-        let imp_b = (mass_b * BOUNCY_BODY_SEPARATION_DV).min(BOUNCY_BODY_SEPARATION_MAX_IMPULSE);
+        let separation_dv = if self.are_allies(first_id, second_id) {
+            BOUNCY_BODY_SEPARATION_DV * TEAMMATE_SOFT_SEPARATION_FACTOR
+        } else {
+            BOUNCY_BODY_SEPARATION_DV
+        };
+        let imp_a = (mass_a * separation_dv).min(BOUNCY_BODY_SEPARATION_MAX_IMPULSE);
+        let imp_b = (mass_b * separation_dv).min(BOUNCY_BODY_SEPARATION_MAX_IMPULSE);
         self.apply_runner_impulse(first_id, [-normal[0] * imp_a, -normal[1] * imp_a]);
         self.apply_runner_impulse(second_id, [normal[0] * imp_b, normal[1] * imp_b]);
     }
@@ -1082,7 +1175,13 @@ impl SimulationWorld {
             return;
         }
         let inward = self.nearest_wall_inward_normal(pos);
-        let target_speed = speed.clamp(BOUNCY_MIN_SPEED, BOUNCY_MAX_SPEED);
+        let (min_speed, max_speed) = self
+            .runners
+            .get(runner_id)
+            .map_or((BOUNCY_MIN_SPEED, BOUNCY_MAX_SPEED), |r| {
+                (r.min_speed, r.max_speed)
+            });
+        let target_speed = speed.clamp(min_speed, max_speed);
 
         if speed <= 1e-4 {
             if let Some(runner) = self.runners.get(runner_id)
@@ -1182,10 +1281,16 @@ impl SimulationWorld {
             .collect();
 
         for runner_id in runner_ids {
-            let Some((handle, radius, eliminated)) = self
-                .runners
-                .get(&runner_id)
-                .map(|r| (r.body_handle, r.body_radius, r.eliminated))
+            let Some((handle, radius, eliminated, min_speed, max_speed)) =
+                self.runners.get(&runner_id).map(|r| {
+                    (
+                        r.body_handle,
+                        r.body_radius,
+                        r.eliminated,
+                        r.min_speed,
+                        r.max_speed,
+                    )
+                })
             else {
                 continue;
             };
@@ -1205,18 +1310,18 @@ impl SimulationWorld {
                         .map_or([0.0, 0.0], |b| b.center);
                 }
 
-                // Active speed floor & safe visual/anti-tunneling cap (`7.0..=13.5 m/s`).
+                // Active speed floor & safe visual/anti-tunneling cap (default `7.0..=13.5 m/s`,
+                // scaled per runner by `size_scale^-0.15` when `size_scale != 1.0`).
                 let speed = vel[0].hypot(vel[1]);
                 if !speed.is_finite() || speed < 0.25 {
-                    let next_speed = BOUNCY_MIN_SPEED * BOUNCY_SPEED_FLOOR_BLEND;
+                    let next_speed = min_speed * BOUNCY_SPEED_FLOOR_BLEND;
                     vel = [fallback_dir[0] * next_speed, fallback_dir[1] * next_speed];
-                } else if speed < BOUNCY_MIN_SPEED {
-                    let next_speed =
-                        (BOUNCY_MIN_SPEED - speed).mul_add(BOUNCY_SPEED_FLOOR_BLEND, speed);
+                } else if speed < min_speed {
+                    let next_speed = (min_speed - speed).mul_add(BOUNCY_SPEED_FLOOR_BLEND, speed);
                     let scale = next_speed / speed;
                     vel = [vel[0] * scale, vel[1] * scale];
-                } else if speed > BOUNCY_MAX_SPEED {
-                    let scale = BOUNCY_MAX_SPEED / speed;
+                } else if speed > max_speed {
+                    let scale = max_speed / speed;
                     vel = [vel[0] * scale, vel[1] * scale];
                 }
 
@@ -1245,8 +1350,8 @@ impl SimulationWorld {
                 }
 
                 let clamped_speed = vel[0].hypot(vel[1]);
-                if clamped_speed.is_finite() && clamped_speed > BOUNCY_MAX_SPEED {
-                    let scale = BOUNCY_MAX_SPEED / clamped_speed;
+                if clamped_speed.is_finite() && clamped_speed > max_speed {
+                    let scale = max_speed / clamped_speed;
                     vel = [vel[0] * scale, vel[1] * scale];
                 } else if !clamped_speed.is_finite() {
                     vel = [0.0, 0.0];
@@ -1280,8 +1385,8 @@ impl SimulationWorld {
                 let speed = vel.x.hypot(vel.y);
                 if !speed.is_finite() {
                     rb.set_linvel(Vector::new(0.0, 0.0), true);
-                } else if speed > BOUNCY_MAX_SPEED {
-                    let scale = BOUNCY_MAX_SPEED / speed;
+                } else if speed > runner.max_speed {
+                    let scale = runner.max_speed / speed;
                     rb.set_linvel(Vector::new(vel.x * scale, vel.y * scale), true);
                 }
             }
@@ -1364,8 +1469,42 @@ impl SimulationWorld {
             if !runner.ultimate_enabled || runner.eliminated || runner.ultimate_active_ticks > 0 {
                 return;
             }
+            let effective_delta =
+                if runner.ov.enraged && !is_exact_one(runner.ov.enrage_ult_gain_mult) {
+                    delta * runner.ov.enrage_ult_gain_mult
+                } else {
+                    delta
+                };
             runner.ultimate_gauge =
-                sanitize_finite(runner.ultimate_gauge + delta, 0.0, 100.0).unwrap_or(100.0);
+                sanitize_finite(runner.ultimate_gauge + effective_delta, 0.0, 100.0)
+                    .unwrap_or(100.0);
+        }
+    }
+
+    fn update_enrage_states(&mut self) {
+        let mut newly_enraged: Vec<(String, f32)> = Vec::new();
+        for (id, runner) in &mut self.runners {
+            if runner.eliminated || runner.ov.enraged || runner.hp <= 0.0 || runner.max_hp <= 0.0 {
+                continue;
+            }
+            let Some(threshold) = runner.ov.enrage_hp_threshold else {
+                continue;
+            };
+            let hp_ratio = (runner.hp / runner.max_hp).clamp(0.0, 1.0);
+            if hp_ratio <= threshold {
+                runner.ov.enraged = true;
+                runner.recompute_effective_stats();
+                newly_enraged.push((id.clone(), hp_ratio));
+            }
+        }
+        for (runner_id, hp_ratio) in newly_enraged {
+            let pos = self.runner_position(&runner_id).unwrap_or([0.0, 0.0]);
+            self.tick_events.push(SimEvent::Enraged {
+                tick: self.tick,
+                runner_id,
+                hp_ratio,
+                position: pos,
+            });
         }
     }
 
@@ -1550,7 +1689,7 @@ impl SimulationWorld {
         &mut self,
         runner_id: &str,
         hook: ScriptHook,
-        actions: SanitizedScriptActions,
+        mut actions: SanitizedScriptActions,
         contact_pos: [f32; 2],
         target_id: Option<&str>,
     ) -> f32 {
@@ -1561,6 +1700,97 @@ impl SimulationWorld {
                 hook: hook.fn_name().to_owned(),
                 message: warning,
             });
+        }
+
+        let is_ultimate_hook = matches!(hook, ScriptHook::OnUltimate | ScriptHook::OnUltimateEnd);
+        let (
+            passive_enabled,
+            passive_scaling_mult,
+            bonus_damage_mult,
+            heal_mult,
+            self_damage_mult,
+            thorns_mult,
+            max_weapon_scale_override,
+            archetype,
+        ) = self.runners.get(runner_id).map_or(
+            (
+                true,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                None,
+                WeaponArchetype::ChargeParry,
+            ),
+            |r| {
+                (
+                    r.ov.passive_enabled,
+                    r.ov.passive_scaling_mult,
+                    r.ov.bonus_damage_mult,
+                    r.ov.heal_mult,
+                    r.ov.self_damage_mult,
+                    r.ov.thorns_mult,
+                    r.ov.max_weapon_scale_override,
+                    r.archetype,
+                )
+            },
+        );
+
+        if !passive_enabled && !is_ultimate_hook {
+            actions.damage_delta = 0.0;
+            actions.spin_speed_delta = 0.0;
+            actions.spin_speed_cap = None;
+            actions.weapon_scale_delta = 0.0;
+            actions.weapon_scale_cap = None;
+            actions.weapon_scale_override = None;
+            actions.projectile_damage_delta = 0.0;
+            actions.projectile_damage_cap = None;
+            actions.bonus_target_damage = 0.0;
+            actions.heal_amount = 0.0;
+            actions.self_damage = 0.0;
+            actions.wall_slam_prime_ticks = None;
+            actions.stacks_delta = 0;
+            // Ranged weapons keep primary firing in `on_tick`; disable passive parry shots.
+            if !(archetype.is_ranged() && hook == ScriptHook::OnTick) {
+                actions.projectile_spawns.clear();
+            }
+        } else if !is_ultimate_hook && !is_exact_one(passive_scaling_mult) {
+            if actions.damage_delta != 0.0 {
+                actions.damage_delta *= passive_scaling_mult;
+            }
+            if actions.spin_speed_delta != 0.0 {
+                actions.spin_speed_delta *= passive_scaling_mult;
+            }
+            if actions.weapon_scale_delta != 0.0 {
+                actions.weapon_scale_delta *= passive_scaling_mult;
+            }
+            if actions.projectile_damage_delta != 0.0 {
+                actions.projectile_damage_delta *= passive_scaling_mult;
+            }
+        }
+
+        if actions.bonus_target_damage > 0.0 {
+            if !is_exact_one(bonus_damage_mult) {
+                actions.bonus_target_damage *= bonus_damage_mult;
+            }
+            if hook == ScriptHook::OnParry
+                && archetype == WeaponArchetype::Shield
+                && !is_exact_one(thorns_mult)
+            {
+                actions.bonus_target_damage *= thorns_mult;
+            }
+        }
+        if actions.heal_amount > 0.0 && !is_exact_one(heal_mult) {
+            actions.heal_amount *= heal_mult;
+        }
+        if actions.self_damage > 0.0 && !is_exact_one(self_damage_mult) {
+            actions.self_damage *= self_damage_mult;
+        }
+        if let Some(ref mut thorns) = actions.body_thorns_override
+            && !is_exact_one(thorns_mult)
+        {
+            *thorns *= thorns_mult;
         }
 
         let mut scale_changed = false;
@@ -1626,7 +1856,9 @@ impl SimulationWorld {
                 match hook {
                     ScriptHook::OnUltimate => {
                         if let Some(cap) = actions.weapon_scale_cap {
-                            runner.total_scale_cap = cap.clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
+                            let bounded = max_weapon_scale_override.map_or(cap, |m| cap.min(m));
+                            runner.total_scale_cap =
+                                bounded.clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
                         }
                         runner.ult_scale_bonus = (runner.ult_scale_bonus
                             + actions.weapon_scale_delta)
@@ -1637,8 +1869,9 @@ impl SimulationWorld {
                     }
                     _ => {
                         if let Some(cap) = actions.weapon_scale_cap {
+                            let bounded = max_weapon_scale_override.map_or(cap, |m| cap.min(m));
                             runner.passive_scale_cap =
-                                cap.clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
+                                bounded.clamp(MIN_WEAPON_SCALE, MAX_WEAPON_SCALE);
                         }
                         let max_passive =
                             (runner.passive_scale_cap - 1.0).max(MIN_WEAPON_SCALE - 1.0);
@@ -1718,6 +1951,7 @@ impl SimulationWorld {
         if let Some(prime_ticks) = actions.wall_slam_prime_ticks
             && let Some(tid) = target_id
             && tid != runner_id
+            && !self.are_allies(runner_id, tid)
             && !self.is_runner_eliminated(tid)
         {
             self.wall_slam_primed.insert(
@@ -1732,6 +1966,7 @@ impl SimulationWorld {
         if actions.bonus_target_damage > 0.0
             && let Some(tid) = target_id
             && tid != runner_id
+            && !self.are_allies(runner_id, tid)
             && !self.is_runner_eliminated(tid)
         {
             self.apply_bonus_target_damage(
@@ -1770,7 +2005,7 @@ impl SimulationWorld {
         let mut best_id: Option<&str> = None;
 
         for (other_id, other) in &self.runners {
-            if other_id == runner_id || other.eliminated {
+            if other_id == runner_id || other.eliminated || self.are_allies(runner_id, other_id) {
                 continue;
             }
             let Some(other_pos) = self.runner_position(other_id) else {
@@ -1875,33 +2110,45 @@ impl SimulationWorld {
         let Some(runner_pos) = self.runner_position(runner_id) else {
             return;
         };
-        let Some((body_radius, projectile_damage_bonus)) = self
-            .runners
-            .get(runner_id)
-            .map(|r| (r.body_radius, r.projectile_damage_bonus))
+        let Some((body_radius, projectile_damage_bonus, damage_mult, projectile_cap_override)) =
+            self.runners.get(runner_id).map(|r| {
+                (
+                    r.body_radius,
+                    r.projectile_damage_bonus,
+                    r.ov.damage_mult,
+                    r.ov.projectile_cap_override,
+                )
+            })
         else {
             return;
         };
         let base_dir = self.compute_move_impulse_direction(runner_id);
         let base_angle = base_dir[1].atan2(base_dir[0]);
         let batch_len = requests.len();
+        let global_projectile_cap = self.max_active_projectiles();
 
         for (idx, req) in requests.iter().enumerate() {
-            // Cap active `ArcaneOrb` count per fighter to `MAX_ACTIVE_ARCANE_ORBS_PER_RUNNER`
-            // by deterministically evicting the oldest orb (smallest monotonic ID).
-            if req.kind == ProjectileKind::ArcaneOrb {
+            // Cap active `ArcaneOrb` count per fighter (or custom `projectile_cap_override`)
+            // by deterministically evicting the oldest projectile (smallest monotonic ID).
+            let per_runner_cap = if req.kind == ProjectileKind::ArcaneOrb {
+                Some(projectile_cap_override.unwrap_or(MAX_ACTIVE_ARCANE_ORBS_PER_RUNNER))
+            } else {
+                projectile_cap_override
+            };
+            if let Some(cap) = per_runner_cap {
                 loop {
                     let mut oldest_id: Option<u64> = None;
-                    let mut owned_orbs = 0_usize;
+                    let mut owned_count = 0_usize;
                     for (&pid, p) in &self.projectiles {
-                        if p.owner_id == runner_id && p.kind == ProjectileKind::ArcaneOrb {
+                        let matches_kind = projectile_cap_override.is_some() || p.kind == req.kind;
+                        if p.owner_id == runner_id && matches_kind {
                             if oldest_id.is_none() {
                                 oldest_id = Some(pid);
                             }
-                            owned_orbs += 1;
+                            owned_count += 1;
                         }
                     }
-                    if owned_orbs < MAX_ACTIVE_ARCANE_ORBS_PER_RUNNER {
+                    if owned_count < cap {
                         break;
                     }
                     if let Some(evict_id) = oldest_id {
@@ -1911,7 +2158,7 @@ impl SimulationWorld {
                     }
                 }
             }
-            if self.projectiles.len() >= MAX_ACTIVE_PROJECTILES {
+            if self.projectiles.len() >= global_projectile_cap {
                 break;
             }
             let spawned_so_far = self
@@ -1966,8 +2213,13 @@ impl SimulationWorld {
                 .entry(runner_id.to_owned())
                 .or_insert(0) += 1;
 
+            let scaled_req_damage = if is_exact_one(damage_mult) {
+                req.damage
+            } else {
+                req.damage * damage_mult
+            };
             let effective_damage =
-                (req.damage + projectile_damage_bonus).clamp(1.0, MAX_PROJECTILE_DAMAGE);
+                (scaled_req_damage + projectile_damage_bonus).clamp(1.0, MAX_PROJECTILE_DAMAGE);
             self.projectiles.insert(
                 id,
                 ProjectileState {
@@ -2019,10 +2271,10 @@ impl SimulationWorld {
                 continue;
             }
 
-            // 1. Check opponent weapon blades (immune to own owner_id).
+            // 1. Check opponent weapon blades (immune to own owner_id and allies).
             let mut parried_by: Option<(String, [f32; 2])> = None;
             for rid in &runner_ids {
-                if rid == &proj.owner_id {
+                if rid == &proj.owner_id || self.are_allies(rid, &proj.owner_id) {
                     continue;
                 }
                 let Some(runner) = self.runners.get(rid) else {
@@ -2067,10 +2319,10 @@ impl SimulationWorld {
                 continue;
             }
 
-            // 2. Check opponent runner bodies (immune to own owner_id).
+            // 2. Check opponent runner bodies (immune to own owner_id and allies).
             let mut hit_target: Option<(String, [f32; 2])> = None;
             for rid in &runner_ids {
-                if rid == &proj.owner_id {
+                if rid == &proj.owner_id || self.are_allies(rid, &proj.owner_id) {
                     continue;
                 }
                 let Some(runner) = self.runners.get(rid) else {
@@ -2231,7 +2483,13 @@ impl SimulationWorld {
                             }
                         }
                         proj.remaining_bounces -= 1;
-                        escalate_arcane_orb(&mut proj);
+                        let owner_passive_enabled = self
+                            .runners
+                            .get(&proj.owner_id)
+                            .is_none_or(|r| r.ov.passive_enabled);
+                        if owner_passive_enabled {
+                            escalate_arcane_orb(&mut proj);
+                        }
                         // Re-clamp inside half-planes using the updated escalated radius.
                         for plane in &boundary.planes {
                             let max_proj = (plane.distance - proj.radius).max(0.5);
@@ -2264,7 +2522,13 @@ impl SimulationWorld {
                             next[1] = next[1].clamp(-max_y + 0.03, max_y - 0.03);
                         }
                         proj.remaining_bounces -= 1;
-                        escalate_arcane_orb(&mut proj);
+                        let owner_passive_enabled = self
+                            .runners
+                            .get(&proj.owner_id)
+                            .is_none_or(|r| r.ov.passive_enabled);
+                        if owner_passive_enabled {
+                            escalate_arcane_orb(&mut proj);
+                        }
                     } else {
                         continue;
                     }
@@ -2299,7 +2563,7 @@ impl SimulationWorld {
 
         // `self.runners` is a `BTreeMap`, so strict `<` deterministically tie-breaks by canonical ID.
         for (other_id, other) in &self.runners {
-            if other_id == runner_id || other.eliminated {
+            if other_id == runner_id || other.eliminated || self.are_allies(runner_id, other_id) {
                 continue;
             }
             let Some(other_pos) = self.runner_position(other_id) else {
@@ -2381,14 +2645,52 @@ impl SimulationWorld {
             return;
         }
 
+        let has_teams = self.runners.values().any(|r| r.team_id.is_some());
+        #[allow(clippy::cast_precision_loss)]
+        let elapsed_secs = (self.tick as f32) * FIXED_DT;
+
+        if has_teams {
+            let mut living_teams: BTreeSet<u8> = BTreeSet::new();
+            for runner in self.runners.values() {
+                if !runner.eliminated
+                    && let Some(team) = runner.team_id
+                {
+                    living_teams.insert(team);
+                }
+            }
+            if living_teams.len() <= 1 {
+                self.stats.is_finished = true;
+                if let Some(&win_team) = living_teams.iter().next() {
+                    self.stats.winning_team = Some(win_team);
+                    // Lead survivor contract: highest remaining HP, tie-broken by damage_dealt DESC,
+                    // then canonical runner ID ASC (`BTreeMap` iteration order).
+                    self.stats.winner_id = self
+                        .runners
+                        .iter()
+                        .filter(|(_, r)| !r.eliminated && r.team_id == Some(win_team))
+                        .max_by(|(id_a, a), (id_b, b)| {
+                            a.hp.total_cmp(&b.hp)
+                                .then_with(|| a.damage_dealt.total_cmp(&b.damage_dealt))
+                                .then_with(|| id_b.cmp(id_a))
+                        })
+                        .map(|(id, _)| id.clone());
+                } else {
+                    self.stats.winning_team = None;
+                    self.stats.winner_id = None;
+                }
+            } else if elapsed_secs >= self.max_duration_secs {
+                self.stats.is_finished = true;
+                self.stats.winning_team = None;
+                self.stats.winner_id = None;
+            }
+            return;
+        }
+
         let survivors: Vec<&String> = self
             .runners
             .iter()
             .filter_map(|(id, r)| (!r.eliminated).then_some(id))
             .collect();
-
-        #[allow(clippy::cast_precision_loss)]
-        let elapsed_secs = (self.tick as f32) * FIXED_DT;
 
         if self.initial_contestants >= 2 && survivors.len() <= 1 {
             self.stats.is_finished = true;
@@ -2999,10 +3301,77 @@ fn spawn_single_contestant(
     collider_entities: &mut BTreeMap<u128, ColliderEntity>,
     next_tag: &mut u128,
 ) -> RunnerState {
-    let launch_speed = match spawn_node.prefab {
+    let base_launch_speed = match spawn_node.prefab {
         PrefabKind::StoneSpawnPit { launch_speed, .. } => launch_speed,
         _ => 0.0,
     };
+
+    let w = &contestant.weapon;
+    let ov: Option<&FighterOverride> = contestant.overrides.as_ref().filter(|o| !o.is_identity());
+
+    // Exact 1v1 fast-path: when `size_scale == 1.0 && role_hp_mult == 1.0` (or `ov.is_none()`),
+    // skip all `powf` and float multiplications so Season 1 & 2 hashes stay 100% bit-identical.
+    let size_scale = ov.and_then(|o| o.size_scale).map_or(1.0, |s| {
+        s.clamp(MIN_FIGHTER_SIZE_SCALE, MAX_FIGHTER_SIZE_SCALE)
+    });
+    let role_hp_mult = ov.and_then(|o| o.role_hp_mult).unwrap_or(1.0);
+    let has_size_scale = !is_exact_one(size_scale);
+
+    let (
+        body_radius,
+        body_mass,
+        weapon_length,
+        weapon_mass,
+        init_omega,
+        launch_speed,
+        min_speed,
+        max_speed,
+    ) = if has_size_scale {
+        let weapon_len_mult = size_scale.powf(0.45);
+        let spin_mult = size_scale.powf(-0.25);
+        let move_speed_mult = size_scale.powf(-0.15);
+        (
+            w.body_radius * size_scale,
+            w.body_mass * size_scale,
+            w.weapon_length * weapon_len_mult,
+            w.weapon_mass * size_scale,
+            w.initial_angular_velocity * spin_mult,
+            base_launch_speed * move_speed_mult,
+            BOUNCY_MIN_SPEED * move_speed_mult,
+            BOUNCY_MAX_SPEED * move_speed_mult,
+        )
+    } else {
+        (
+            w.body_radius,
+            w.body_mass,
+            w.weapon_length,
+            w.weapon_mass,
+            w.initial_angular_velocity,
+            base_launch_speed,
+            BOUNCY_MIN_SPEED,
+            BOUNCY_MAX_SPEED,
+        )
+    };
+
+    let max_hp = if !has_size_scale && is_exact_one(role_hp_mult) {
+        w.base_hp
+    } else if !has_size_scale {
+        w.base_hp * role_hp_mult
+    } else {
+        let alpha = ov
+            .and_then(|o| o.hp_size_alpha)
+            .unwrap_or(DEFAULT_HP_SIZE_ALPHA);
+        let scaled = w.base_hp * size_scale.powf(alpha);
+        if is_exact_one(role_hp_mult) {
+            scaled
+        } else {
+            scaled * role_hp_mult
+        }
+    };
+
+    let starting_hp = ov
+        .and_then(|o| o.initial_hp)
+        .map_or(max_hp, |v| v.clamp(1.0, max_hp));
 
     let jitter_rad: f32 = rng.random_range(-0.35_f32..=0.35_f32);
     let launch_angle = spawn_node.rotation_rad + jitter_rad;
@@ -3022,11 +3391,10 @@ fn spawn_single_contestant(
         .build();
     let body_handle = rigid_body_set.insert(rb);
 
-    let w = &contestant.weapon;
     let body_tag = alloc_tag(next_tag);
     let body_collider = apply_collider_material(
-        ColliderBuilder::ball(w.body_radius)
-            .mass(w.body_mass)
+        ColliderBuilder::ball(body_radius)
+            .mass(body_mass)
             .collision_groups(body_groups)
             .active_events(ActiveEvents::COLLISION_EVENTS)
             .user_data(body_tag),
@@ -3047,9 +3415,9 @@ fn spawn_single_contestant(
     );
 
     let initial_weapon_angle: f32 = rng.random_range(0.0_f32..TAU);
-    let half_len = (contestant.weapon.weapon_length * 0.5).max(0.05);
-    let half_thick = (contestant.weapon.weapon_thickness * 0.5).max(0.02);
-    let offset_r = contestant.weapon.body_radius + half_len;
+    let half_len = (weapon_length * 0.5).max(0.05);
+    let half_thick = (w.weapon_thickness * 0.5).max(0.02);
+    let offset_r = body_radius + half_len;
     let (sin_w, cos_w) = initial_weapon_angle.sin_cos();
 
     let weapon_tag = alloc_tag(next_tag);
@@ -3070,9 +3438,63 @@ fn spawn_single_contestant(
         },
     );
 
-    let ult_spec = contestant.weapon.ultimate.clone().unwrap_or_default();
+    let ult_spec = w.ultimate.clone().unwrap_or_default();
+    let ult_duration_ticks = ov
+        .and_then(|o| o.ult_duration_ticks)
+        .unwrap_or(ult_spec.duration_ticks);
+    let ult_gain_mult = ov.and_then(|o| o.ult_gain_mult).unwrap_or(1.0);
+    let (gauge_per_parry, gauge_per_impact, gauge_per_damage_taken) = if is_exact_one(ult_gain_mult)
+    {
+        (
+            ult_spec.gauge_per_parry,
+            ult_spec.gauge_per_impact,
+            ult_spec.gauge_per_damage_taken,
+        )
+    } else {
+        (
+            ult_spec.gauge_per_parry * ult_gain_mult,
+            ult_spec.gauge_per_impact * ult_gain_mult,
+            ult_spec.gauge_per_damage_taken * ult_gain_mult,
+        )
+    };
+    let starting_ult_gauge = if ultimate_enabled {
+        ov.and_then(|o| o.initial_ult_gauge)
+            .map_or(0.0, |v| v.clamp(0.0, 100.0))
+    } else {
+        0.0
+    };
 
-    let init_omega = contestant.weapon.initial_angular_velocity;
+    let damage_mult = ov.and_then(|o| o.damage_mult).unwrap_or(1.0);
+    let base_damage = if is_exact_one(damage_mult) {
+        w.base_damage
+    } else {
+        (w.base_damage * damage_mult).clamp(MIN_EFFECTIVE_DAMAGE, MAX_EFFECTIVE_DAMAGE)
+    };
+
+    let flat_scale = if ov.and_then(|o| o.flat_effect_hp_scale).unwrap_or(false)
+        && !is_exact_one(role_hp_mult)
+    {
+        role_hp_mult
+    } else {
+        1.0
+    };
+    let explicit_bonus_mult = ov.and_then(|o| o.bonus_damage_mult).unwrap_or(1.0);
+    let bonus_damage_mult = if is_exact_one(flat_scale) {
+        explicit_bonus_mult
+    } else {
+        explicit_bonus_mult * flat_scale
+    };
+    let explicit_heal_mult = ov.and_then(|o| o.heal_mult).unwrap_or(1.0);
+    let heal_mult = if is_exact_one(flat_scale) {
+        explicit_heal_mult
+    } else {
+        explicit_heal_mult * flat_scale
+    };
+    let self_damage_mult = flat_scale;
+
+    let max_weapon_scale_override = ov.and_then(|o| o.max_weapon_scale);
+    let scale_cap = max_weapon_scale_override.unwrap_or(MAX_WEAPON_SCALE);
+
     let spin_sign = if init_omega < 0.0 { -1.0 } else { 1.0 };
     let init_spin_mag = init_omega.abs().clamp(0.0, MAX_ANGULAR_SPEED);
 
@@ -3080,26 +3502,26 @@ fn spawn_single_contestant(
         body_handle,
         body_collider: body_collider_handle,
         weapon_collider: weapon_collider_handle,
-        archetype: contestant.weapon.archetype,
-        body_radius: contestant.weapon.body_radius,
-        body_mass: contestant.weapon.body_mass,
-        base_weapon_length: contestant.weapon.weapon_length,
-        weapon_thickness: contestant.weapon.weapon_thickness,
-        weapon_mass: contestant.weapon.weapon_mass,
-        base_damage: contestant.weapon.base_damage,
+        archetype: w.archetype,
+        body_radius,
+        body_mass,
+        base_weapon_length: weapon_length,
+        weapon_thickness: w.weapon_thickness,
+        weapon_mass,
+        base_damage,
         passive_damage_bonus: 0.0,
         ult_damage_bonus: 0.0,
         passive_scale_bonus: 0.0,
         ult_scale_bonus: 0.0,
-        passive_scale_cap: MAX_WEAPON_SCALE,
-        total_scale_cap: MAX_WEAPON_SCALE,
+        passive_scale_cap: scale_cap,
+        total_scale_cap: scale_cap,
         weapon_scale: 1.0,
-        current_damage: contestant.weapon.base_damage,
+        current_damage: base_damage,
         stacks: 0,
         damage_dealt: 0.0,
         parry_count: 0,
-        hp: contestant.weapon.base_hp,
-        max_hp: contestant.weapon.base_hp,
+        hp: starting_hp,
+        max_hp,
         weapon_angle: initial_weapon_angle,
         spin_sign,
         passive_spin_mag: init_spin_mag,
@@ -3113,13 +3535,33 @@ fn spawn_single_contestant(
         eliminated: false,
         ultimate_enabled,
         ultimate_name: ult_spec.name,
-        ultimate_duration_ticks: ult_spec.duration_ticks,
-        gauge_per_parry: ult_spec.gauge_per_parry,
-        gauge_per_impact: ult_spec.gauge_per_impact,
-        gauge_per_damage_taken: ult_spec.gauge_per_damage_taken,
-        ultimate_gauge: 0.0,
+        ultimate_duration_ticks: ult_duration_ticks,
+        gauge_per_parry,
+        gauge_per_impact,
+        gauge_per_damage_taken,
+        ultimate_gauge: starting_ult_gauge,
         ultimate_active_ticks: 0,
         ultimate_activations: 0,
+        team_id: contestant.team_id,
+        role: contestant.role,
+        min_speed,
+        max_speed,
+        ov: RunnerOverrideState {
+            passive_enabled: ov.and_then(|o| o.passive_enabled).unwrap_or(true),
+            passive_scaling_mult: ov.and_then(|o| o.passive_scaling_mult).unwrap_or(1.0),
+            damage_mult,
+            bonus_damage_mult,
+            heal_mult,
+            self_damage_mult,
+            wall_slam_damage_mult: ov.and_then(|o| o.wall_slam_damage_mult).unwrap_or(1.0),
+            thorns_mult: ov.and_then(|o| o.thorns_mult).unwrap_or(1.0),
+            max_weapon_scale_override,
+            projectile_cap_override: ov.and_then(|o| o.projectile_cap),
+            enrage_hp_threshold: ov.and_then(|o| o.enrage_hp_threshold),
+            enrage_spin_mult: ov.and_then(|o| o.enrage_spin_mult).unwrap_or(1.0),
+            enrage_ult_gain_mult: ov.and_then(|o| o.enrage_ult_gain_mult).unwrap_or(1.0),
+            enraged: false,
+        },
         script: compiled_script,
         script_disabled: false,
     }

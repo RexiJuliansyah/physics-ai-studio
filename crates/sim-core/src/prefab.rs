@@ -5,9 +5,10 @@ use std::f32::consts::{FRAC_1_SQRT_2, PI, SQRT_2, TAU};
 
 use crate::error::SimError;
 use crate::schema::{
-    ArenaConfig, MAX_ULTIMATE_DURATION_TICKS, MatchConfig, PortKind, PrefabKind, PrefabNode,
+    ArenaConfig, FighterOverride, MAX_ULTIMATE_DURATION_TICKS, MatchConfig, PortKind, PrefabKind,
+    PrefabNode, is_exact_one,
 };
-use crate::script::WeaponScriptEngine;
+use crate::script::{MAX_WEAPON_SCALE, MIN_WEAPON_SCALE, WeaponScriptEngine};
 use crate::units::{MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED};
 
 /// Geometric tolerance in meters for overlap and boundary checks.
@@ -317,7 +318,12 @@ pub fn validate_match_config(config: &MatchConfig) -> Result<CompiledArena, SimE
             });
         };
 
-        validate_weapon_for_contestant(&contestant.id, &contestant.weapon, radius)?;
+        validate_weapon_for_contestant(
+            &contestant.id,
+            &contestant.weapon,
+            contestant.overrides.as_ref(),
+            radius,
+        )?;
         if let Some(source) = &contestant.weapon.script_source {
             let _ = script_engine.compile(&contestant.weapon.id, source)?;
         }
@@ -710,6 +716,7 @@ fn check_ring_and_interior(
 fn validate_weapon_for_contestant(
     contestant_id: &str,
     weapon: &crate::schema::WeaponConfig,
+    overrides: Option<&FighterOverride>,
     spawn_radius: f32,
 ) -> Result<(), SimError> {
     let check_pos = |val: f32, name: &str| -> Result<(), SimError> {
@@ -749,12 +756,22 @@ fn validate_weapon_for_contestant(
             ),
         });
     }
-    if weapon.body_radius > spawn_radius + GEOM_EPS {
+    let effective_body_radius = if let Some(ov) = overrides {
+        validate_fighter_override(contestant_id, ov)?;
+        let s = ov.effective_size_scale();
+        if is_exact_one(s) {
+            weapon.body_radius
+        } else {
+            weapon.body_radius * s
+        }
+    } else {
+        weapon.body_radius
+    };
+    if effective_body_radius > spawn_radius + GEOM_EPS {
         return Err(SimError::InvalidContestant {
             id: contestant_id.to_owned(),
             reason: format!(
-                "weapon.body_radius ({}) exceeds spawn pit radius ({spawn_radius})",
-                weapon.body_radius
+                "effective body_radius ({effective_body_radius}) exceeds spawn pit radius ({spawn_radius})"
             ),
         });
     }
@@ -783,6 +800,81 @@ fn validate_weapon_for_contestant(
         check_rate(ult.gauge_per_impact, "gauge_per_impact")?;
         check_rate(ult.gauge_per_damage_taken, "gauge_per_damage_taken")?;
     }
+    Ok(())
+}
+
+fn validate_fighter_override(contestant_id: &str, ov: &FighterOverride) -> Result<(), SimError> {
+    let check_range = |opt: Option<f32>, min: f32, max: f32, field: &str| -> Result<(), SimError> {
+        if let Some(v) = opt
+            && (!v.is_finite() || !(min..=max).contains(&v))
+        {
+            return Err(SimError::InvalidContestant {
+                id: contestant_id.to_owned(),
+                reason: format!("overrides.{field} must be finite and in [{min}, {max}] (got {v})"),
+            });
+        }
+        Ok(())
+    };
+    let check_strict_pos = |opt: Option<f32>, max: f32, field: &str| -> Result<(), SimError> {
+        if let Some(v) = opt
+            && (!v.is_finite() || v <= 0.0 || v > max)
+        {
+            return Err(SimError::InvalidContestant {
+                id: contestant_id.to_owned(),
+                reason: format!("overrides.{field} must be finite and in (0.0, {max}] (got {v})"),
+            });
+        }
+        Ok(())
+    };
+
+    check_strict_pos(ov.size_scale, 10.0, "size_scale")?;
+    check_range(ov.hp_size_alpha, 0.0, 4.0, "hp_size_alpha")?;
+    check_strict_pos(ov.role_hp_mult, 50.0, "role_hp_mult")?;
+    check_strict_pos(ov.initial_hp, 1_000_000.0, "initial_hp")?;
+    check_range(ov.initial_ult_gauge, 0.0, 100.0, "initial_ult_gauge")?;
+    check_range(ov.ult_gain_mult, 0.0, 10.0, "ult_gain_mult")?;
+    if let Some(ticks) = ov.ult_duration_ticks
+        && (ticks == 0 || ticks > MAX_ULTIMATE_DURATION_TICKS)
+    {
+        return Err(SimError::InvalidContestant {
+            id: contestant_id.to_owned(),
+            reason: format!(
+                "overrides.ult_duration_ticks must be in 1..={MAX_ULTIMATE_DURATION_TICKS} (got {ticks})"
+            ),
+        });
+    }
+    check_range(ov.damage_mult, 0.0, 20.0, "damage_mult")?;
+    check_range(ov.passive_scaling_mult, 0.0, 20.0, "passive_scaling_mult")?;
+    check_range(ov.bonus_damage_mult, 0.0, 20.0, "bonus_damage_mult")?;
+    check_range(ov.heal_mult, 0.0, 20.0, "heal_mult")?;
+    check_range(ov.wall_slam_damage_mult, 0.0, 20.0, "wall_slam_damage_mult")?;
+    check_range(ov.thorns_mult, 0.0, 20.0, "thorns_mult")?;
+    check_range(
+        ov.max_weapon_scale,
+        MIN_WEAPON_SCALE,
+        MAX_WEAPON_SCALE,
+        "max_weapon_scale",
+    )?;
+    if let Some(cap) = ov.projectile_cap
+        && (cap == 0 || cap > 64)
+    {
+        return Err(SimError::InvalidContestant {
+            id: contestant_id.to_owned(),
+            reason: format!("overrides.projectile_cap must be in 1..=64 (got {cap})"),
+        });
+    }
+    if let Some(thresh) = ov.enrage_hp_threshold
+        && (!thresh.is_finite() || thresh <= 0.0 || thresh >= 1.0)
+    {
+        return Err(SimError::InvalidContestant {
+            id: contestant_id.to_owned(),
+            reason: format!(
+                "overrides.enrage_hp_threshold must be finite and in (0.0, 1.0) (got {thresh})"
+            ),
+        });
+    }
+    check_range(ov.enrage_spin_mult, 0.0, 10.0, "enrage_spin_mult")?;
+    check_range(ov.enrage_ult_gain_mult, 0.0, 10.0, "enrage_ult_gain_mult")?;
     Ok(())
 }
 

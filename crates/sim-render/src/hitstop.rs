@@ -395,7 +395,8 @@ pub fn classify_tick_hitstop(
             | SimEvent::UltimateActivated { .. }
             | SimEvent::UltimateEnded { .. }
             | SimEvent::ProjectileSpawned { .. }
-            | SimEvent::Healed { .. } => continue,
+            | SimEvent::Healed { .. }
+            | SimEvent::Enraged { .. } => continue,
         };
 
         if candidate.tier > best.tier

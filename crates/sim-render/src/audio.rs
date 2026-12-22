@@ -540,7 +540,8 @@ impl AudioTrack {
                     });
                 }
             }
-            SimEvent::UltimateEnded { .. } | SimEvent::Healed { .. } => {}
+            SimEvent::UltimateEnded { .. } | SimEvent::Healed { .. } | SimEvent::Enraged { .. } => {
+            }
             SimEvent::ProjectileSpawned {
                 owner_id,
                 projectile_kind,
@@ -978,7 +979,8 @@ fn with_tick(mut event: SimEvent, frame: u64) -> SimEvent {
         | SimEvent::ProjectileSpawned { tick, .. }
         | SimEvent::ProjectileHit { tick, .. }
         | SimEvent::Healed { tick, .. }
-        | SimEvent::WallSlam { tick, .. } => *tick = frame,
+        | SimEvent::WallSlam { tick, .. }
+        | SimEvent::Enraged { tick, .. } => *tick = frame,
     }
     event
 }

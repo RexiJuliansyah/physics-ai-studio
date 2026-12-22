@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::projectile::{ProjectileKind, ProjectileState};
+use crate::schema::FighterRole;
 
 /// Immutable transform and combat snapshot of a single runner body at a simulation tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +55,18 @@ pub struct BodySnapshot {
     /// Cumulative number of Ultimate Skill activations by this contestant.
     #[serde(default)]
     pub ultimate_activations: u32,
+    /// Optional team identifier (`None` = FFA / legacy 1v1).
+    #[serde(default)]
+    pub team_id: Option<u8>,
+    /// Combat role (`Normal`, `RaidBoss`, or `Raider`).
+    #[serde(default)]
+    pub role: FighterRole,
+    /// Effective circular body radius in world meters (reflecting `size_scale` overrides).
+    #[serde(default)]
+    pub body_radius: f32,
+    /// Whether this fighter has latched into Phase 2 / Enrage during the current match/wave.
+    #[serde(default)]
+    pub enraged: bool,
 }
 
 /// Immutable transform snapshot of an arena prefab at a simulation tick.
@@ -210,6 +223,17 @@ pub enum SimEvent {
         /// World wall-contact position `[x, y]` in meters.
         position: [f32; 2],
     },
+    /// Raid Boss crossed its Phase 2 / Enrage HP threshold (latched at most once per wave).
+    Enraged {
+        /// Tick index when Phase 2 / Enrage latched.
+        tick: u64,
+        /// Contestant identifier entering Phase 2 / Enrage.
+        runner_id: String,
+        /// Remaining HP ratio (`0.0..=1.0`) when Enrage triggered.
+        hp_ratio: f32,
+        /// World position `[x, y]` in meters.
+        position: [f32; 2],
+    },
 }
 
 /// Structured non-fatal warning or runtime fault emitted by the sandboxed Rhai engine.
@@ -244,8 +268,11 @@ pub struct MatchStats {
     /// Cumulative Ultimate Skill activation count keyed by contestant ID (`BTreeMap` for determinism).
     #[serde(default)]
     pub ultimate_activations_by_runner: BTreeMap<String, u32>,
-    /// Winning contestant ID if the match ended with a single survivor.
+    /// Winning contestant ID if the match ended with a single survivor (or lead survivor in team mode).
     pub winner_id: Option<String>,
+    /// Winning team identifier in team matches (`None` in legacy 1v1/FFA or on draw/timeout).
+    #[serde(default)]
+    pub winning_team: Option<u8>,
     /// Whether the match has reached its terminal condition (KO or max duration).
     pub is_finished: bool,
 }
@@ -297,6 +324,17 @@ impl RenderSnapshot {
         encode_events(&mut out, &self.events);
         encode_diagnostics(&mut out, &self.script_warnings);
         encode_stats(&mut out, &self.stats);
+
+        // Conditional multi-fighter/team extension block: omitted completely for default 1v1
+        // so all Season 1 & Season 2 SHA-256 hashes stay 100% bit-identical.
+        let has_multi_ext = self.stats.winning_team.is_some()
+            || self
+                .bodies
+                .iter()
+                .any(|b| b.team_id.is_some() || b.role != FighterRole::Normal || b.enraged);
+        if has_multi_ext {
+            encode_multi_ext(&mut out, &self.bodies, &self.stats);
+        }
 
         out
     }
@@ -544,6 +582,19 @@ fn encode_events(out: &mut Vec<u8>, events: &[SimEvent]) {
                 push_f32(out, position[0]);
                 push_f32(out, position[1]);
             }
+            SimEvent::Enraged {
+                tick,
+                runner_id,
+                hp_ratio,
+                position,
+            } => {
+                out.push(12);
+                out.extend_from_slice(&tick.to_le_bytes());
+                push_str(out, runner_id);
+                push_f32(out, *hp_ratio);
+                push_f32(out, position[0]);
+                push_f32(out, position[1]);
+            }
         }
     }
 }
@@ -590,6 +641,30 @@ fn encode_stats(out: &mut Vec<u8>, stats: &MatchStats) {
         None => out.push(0),
     }
     out.push(u8::from(stats.is_finished));
+}
+
+fn encode_multi_ext(out: &mut Vec<u8>, bodies: &[BodySnapshot], stats: &MatchStats) {
+    out.extend_from_slice(b"EXT1");
+    match stats.winning_team {
+        Some(team) => {
+            out.push(1);
+            out.push(team);
+        }
+        None => out.push(0),
+    }
+    push_len(out, bodies.len());
+    for body in bodies {
+        match body.team_id {
+            Some(team) => {
+                out.push(1);
+                out.push(team);
+            }
+            None => out.push(0),
+        }
+        out.push(body.role.canonical_tag());
+        push_f32(out, body.body_radius);
+        out.push(u8::from(body.enraged));
+    }
 }
 
 fn push_f32(buf: &mut Vec<u8>, value: f32) {

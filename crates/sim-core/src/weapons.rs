@@ -4,8 +4,9 @@ use crate::error::SimError;
 use crate::schema::{
     ArenaPreset, ContestantConfig, DEFAULT_GAUGE_PER_DAMAGE_TAKEN, DEFAULT_GAUGE_PER_IMPACT,
     DEFAULT_GAUGE_PER_PARRY, DEFAULT_ULTIMATE_DURATION_TICKS, DEMON_KATANA_SCRIPT,
-    DRAGON_GREATSWORD_SCRIPT, MatchConfig, MatchRules, PassiveSkillSpec, PhysicsProfile,
-    SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_for_preset,
+    DRAGON_GREATSWORD_SCRIPT, FighterRole, MatchConfig, MatchRules, PassiveSkillSpec,
+    PhysicsProfile, SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig,
+    arena_for_preset,
 };
 
 /// Starter Rhai script for the Colosseum Gladius (`ChargeParry` archetype).
@@ -592,12 +593,18 @@ pub fn build_duel_match_with_arena(
                 spawn_node_id: "spawn_west".to_owned(),
                 weapon: left_weapon,
                 ultimate_override: None,
+                team_id: None,
+                role: FighterRole::Normal,
+                overrides: None,
             },
             ContestantConfig {
                 id: right_id,
                 spawn_node_id: "spawn_east".to_owned(),
                 weapon: right_weapon,
                 ultimate_override: None,
+                team_id: None,
+                role: FighterRole::Normal,
+                overrides: None,
             },
         ],
         rules: MatchRules::default(),
