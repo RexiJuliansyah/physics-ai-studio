@@ -139,7 +139,7 @@ pub fn export_bracket_scene_to_mp4(
     export_bracket_scene_to_mp4_with_frames(renderer, spec, total_frames, audio, out_path)
 }
 
-fn ensure_widescreen_16x9(renderer: &OffscreenRenderer) -> Result<(), RenderError> {
+pub(crate) fn ensure_widescreen_16x9(renderer: &OffscreenRenderer) -> Result<(), RenderError> {
     if renderer.config().aspect != crate::AspectRatio::Widescreen16x9 {
         return Err(RenderError::InvalidConfig {
             field: "aspect",
@@ -290,7 +290,7 @@ pub fn export_champion_scene_to_mp4_with_frames(
 // Shared Weapon Metadata Lookup & Animation Easing
 // ============================================================================
 
-fn weapon_catalog_map() -> &'static BTreeMap<String, WeaponConfig> {
+pub(crate) fn weapon_catalog_map() -> &'static BTreeMap<String, WeaponConfig> {
     static CATALOG: OnceLock<BTreeMap<String, WeaponConfig>> = OnceLock::new();
     CATALOG.get_or_init(|| {
         starter_weapon_catalog()
@@ -300,23 +300,29 @@ fn weapon_catalog_map() -> &'static BTreeMap<String, WeaponConfig> {
     })
 }
 
-fn weapon_display_name<'a>(catalog: &'a BTreeMap<String, WeaponConfig>, id: &'a str) -> &'a str {
+pub(crate) fn weapon_display_name<'a>(
+    catalog: &'a BTreeMap<String, WeaponConfig>,
+    id: &'a str,
+) -> &'a str {
     catalog.get(id).map_or(id, |w| w.display_name.as_str())
 }
 
-fn weapon_accent(catalog: &BTreeMap<String, WeaponConfig>, id: &str) -> LinearColor {
+pub(crate) fn weapon_accent(catalog: &BTreeMap<String, WeaponConfig>, id: &str) -> LinearColor {
     catalog
         .get(id)
         .map_or(PRIMARY, |w| parse_hex_or(&w.color_hex, PRIMARY))
 }
 
-fn weapon_archetype(catalog: &BTreeMap<String, WeaponConfig>, id: &str) -> WeaponArchetype {
+pub(crate) fn weapon_archetype(
+    catalog: &BTreeMap<String, WeaponConfig>,
+    id: &str,
+) -> WeaponArchetype {
     catalog
         .get(id)
         .map_or(WeaponArchetype::ChargeParry, |w| w.archetype)
 }
 
-fn archetype_label(archetype: WeaponArchetype) -> &'static str {
+pub(crate) fn archetype_label(archetype: WeaponArchetype) -> &'static str {
     match archetype {
         WeaponArchetype::RapidSlash => "MELEE | RAPID SLASH",
         WeaponArchetype::HeavyCrush => "MELEE | HEAVY CRUSH",
@@ -329,7 +335,7 @@ fn archetype_label(archetype: WeaponArchetype) -> &'static str {
     }
 }
 
-fn passive_description(archetype: WeaponArchetype) -> &'static str {
+pub(crate) fn passive_description(archetype: WeaponArchetype) -> &'static str {
     match archetype {
         WeaponArchetype::RapidSlash => "STACKING SPIN + BLOODLUST",
         WeaponArchetype::HeavyCrush => "STACKING DMG + GIANT SCALE",
@@ -369,13 +375,13 @@ fn format_champion_heading(title: &str) -> String {
     }
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     let inv = 1.0 - x;
     1.0 - inv * inv * inv
 }
 
-fn frame_progress(frame_idx: u64, total_frames: u64) -> f32 {
+pub(crate) fn frame_progress(frame_idx: u64, total_frames: u64) -> f32 {
     let denom = total_frames.saturating_sub(1).max(1) as f32;
     (frame_idx as f32 / denom).clamp(0.0, 1.0)
 }
@@ -384,7 +390,7 @@ fn frame_progress(frame_idx: u64, total_frames: u64) -> f32 {
 /// concentric sandstone decagon masonry relief (`BG_SANDSTONE_LIGHT`), and bronze-gold
 /// architectural border with stepped corner ornaments.
 #[allow(clippy::too_many_lines)]
-fn draw_sandstone_backdrop(mesh: &mut MeshBuilder, cam: Camera2D) {
+pub(crate) fn draw_sandstone_backdrop(mesh: &mut MeshBuilder, cam: Camera2D) {
     let w = cam.width_px;
     let h = cam.height_px;
     let center = [w * 0.5, h * 0.5];
@@ -555,7 +561,7 @@ fn draw_screen_corner_ornament(
 
 /// Draws geometric golden sunburst rays radiating from `center` behind featured emblems.
 #[allow(clippy::too_many_arguments)]
-fn draw_geometric_sunburst(
+pub(crate) fn draw_geometric_sunburst(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     center: [f32; 2],
@@ -592,7 +598,7 @@ fn draw_geometric_sunburst(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_framed_box(
+pub(crate) fn draw_framed_box(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     x: f32,
@@ -617,7 +623,7 @@ fn draw_framed_box(
 /// Draws a parchment card with solid 2D `PARCHMENT_SHADOW` drop shadow (`+shadow_px, +shadow_px`),
 /// crisp dark ink hairline, bronze/gold border, and parchment ivory fill.
 #[allow(clippy::too_many_arguments)]
-fn draw_parchment_card(
+pub(crate) fn draw_parchment_card(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     x: f32,
@@ -665,7 +671,7 @@ fn draw_parchment_card(
 
 /// Draws small golden L-brackets on the 4 corners of featured parchment cards and plaques.
 #[allow(clippy::too_many_arguments)]
-fn draw_card_corner_brackets(
+pub(crate) fn draw_card_corner_brackets(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     x: f32,
@@ -692,7 +698,7 @@ fn draw_card_corner_brackets(
 
 /// Draws a beveled octagonal stone medallion housing a procedural weapon icon.
 #[allow(clippy::too_many_arguments)]
-fn draw_octagonal_stone_medallion(
+pub(crate) fn draw_octagonal_stone_medallion(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     center: [f32; 2],
@@ -2812,7 +2818,7 @@ pub fn build_champion_scene_mesh(
     }
 }
 
-fn draw_stone_podium(mesh: &mut MeshBuilder, cam: Camera2D, cx: f32, top_y: f32) {
+pub(crate) fn draw_stone_podium(mesh: &mut MeshBuilder, cam: Camera2D, cx: f32, top_y: f32) {
     // Solid ground shadow beneath podium.
     mesh.push_screen_rect(
         cam,
@@ -2887,7 +2893,7 @@ fn draw_stone_podium(mesh: &mut MeshBuilder, cam: Camera2D, cx: f32, top_y: f32)
     mesh.push_screen_rect(cam, cx - 346.0, top_y + 24.0, 692.0, 5.0, GOLD_ACCENT);
 }
 
-fn draw_vector_crown(
+pub(crate) fn draw_vector_crown(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     cx: f32,
@@ -2952,7 +2958,7 @@ fn draw_vector_crown(
     }
 }
 
-fn draw_champion_particles(mesh: &mut MeshBuilder, cam: Camera2D, frame_idx: u64) {
+pub(crate) fn draw_champion_particles(mesh: &mut MeshBuilder, cam: Camera2D, frame_idx: u64) {
     let t = frame_idx as f32;
     for i in 0..34_u32 {
         let fi = i as f32;

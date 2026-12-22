@@ -308,16 +308,49 @@ pub fn shift_orb_palette_hue(palette: OrbPalette, delta_deg: f32) -> OrbPalette 
     )
 }
 
+/// Returns the HSV hue angle in degrees (`0.0..360.0`) of `palette`'s ring color.
+#[must_use]
+pub fn orb_palette_hue_deg(palette: OrbPalette) -> f32 {
+    let [r, g, b] = palette.ring_srgb;
+    rgb_u8_to_hsv(r, g, b).0
+}
+
+/// Computes the deterministic hue offset in degrees for duplicate weapon instance `clone_idx`
+/// out of `total_clones` sharing the same `weapon.id`.
+///
+/// - For 2-fighter mirror matches (`total_clones <= 2`), preserves the exact `+165°` shift for
+///   100% 1v1 backward compatibility.
+/// - For 3+ clones (e.g. 3–4 identical Raiders in Boss Raid), distributes hues evenly around the
+///   wheel (`360° / total_clones`) so every clone stays maximally distinct (`>= 90°` apart for 4).
+#[allow(clippy::cast_precision_loss)]
+fn clone_hue_shift_deg(clone_idx: u32, total_clones: u32) -> f32 {
+    if clone_idx == 0 {
+        0.0
+    } else if total_clones <= 2 {
+        165.0 * (clone_idx as f32)
+    } else {
+        (360.0 / (total_clones as f32)) * (clone_idx as f32)
+    }
+}
+
 /// Resolves per-contestant [`OrbPalette`] entries in deterministic `ordered_ids` order (west -> east).
 ///
-/// When multiple fighters share the same `weapon.id` (mirror match), subsequent fighters receive
-/// a deterministic `+165°` complementary hue shift so both silhouettes stay immediately distinct.
+/// When multiple fighters share the same `weapon.id`, 2-fighter mirror matches keep the `+165°`
+/// complementary shift, while 3+ clones space evenly around `360° / clone_count` so all Raiders
+/// stay visually distinct.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn resolve_contestant_orb_palettes<'a>(
     ordered_ids: &[&'a str],
     contestant_map: &BTreeMap<&'a str, &ContestantConfig>,
 ) -> BTreeMap<&'a str, OrbPalette> {
+    let mut weapon_totals: BTreeMap<&str, u32> = BTreeMap::new();
+    for &id in ordered_ids {
+        if let Some(cfg) = contestant_map.get(id) {
+            let total = weapon_totals.entry(cfg.weapon.id.as_str()).or_insert(0);
+            *total = total.saturating_add(1);
+        }
+    }
+
     let mut seen_weapons: BTreeMap<&str, u32> = BTreeMap::new();
     let mut out: BTreeMap<&'a str, OrbPalette> = BTreeMap::new();
     for &id in ordered_ids {
@@ -325,11 +358,15 @@ pub fn resolve_contestant_orb_palettes<'a>(
             continue;
         };
         let base = orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex);
+        let total_clones = weapon_totals
+            .get(cfg.weapon.id.as_str())
+            .copied()
+            .unwrap_or(1);
         let count = seen_weapons.entry(cfg.weapon.id.as_str()).or_insert(0);
         let resolved = if *count == 0 {
             base
         } else {
-            shift_orb_palette_hue(base, 165.0 * (*count as f32))
+            shift_orb_palette_hue(base, clone_hue_shift_deg(*count, total_clones))
         };
         *count = count.saturating_add(1);
         out.insert(id, resolved);
@@ -338,21 +375,30 @@ pub fn resolve_contestant_orb_palettes<'a>(
 }
 
 /// Resolves the [`OrbPalette`] for a single `runner_id` from the match's `contestants` slice,
-/// honoring the same mirror-match `+165°` hue shift convention.
+/// honoring the same clone hue-spread convention as [`resolve_contestant_orb_palettes`].
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn resolve_fighter_orb_palette(
     contestants: &[ContestantConfig],
     runner_id: &str,
 ) -> OrbPalette {
+    let mut weapon_totals: BTreeMap<&str, u32> = BTreeMap::new();
+    for cfg in contestants {
+        let total = weapon_totals.entry(cfg.weapon.id.as_str()).or_insert(0);
+        *total = total.saturating_add(1);
+    }
+
     let mut seen_weapons: BTreeMap<&str, u32> = BTreeMap::new();
     for cfg in contestants {
         let base = orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex);
+        let total_clones = weapon_totals
+            .get(cfg.weapon.id.as_str())
+            .copied()
+            .unwrap_or(1);
         let count = seen_weapons.entry(cfg.weapon.id.as_str()).or_insert(0);
         let resolved = if *count == 0 {
             base
         } else {
-            shift_orb_palette_hue(base, 165.0 * (*count as f32))
+            shift_orb_palette_hue(base, clone_hue_shift_deg(*count, total_clones))
         };
         *count = count.saturating_add(1);
         if cfg.id == runner_id {

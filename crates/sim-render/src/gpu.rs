@@ -4,12 +4,12 @@ use std::sync::mpsc;
 
 use sim_core::{ArenaConfig, ContestantConfig, RenderSnapshot};
 
-use crate::camera::Camera2D;
+use crate::camera::{Camera2D, RAID_9X16_CLEARANCE, RAID_16X9_CLEARANCE};
 use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::mesh::{MeshBuilder, VERTEX_STRIDE_BYTES};
 use crate::palette::{BG_SANDSTONE_DARK, LinearColor, SURFACE};
-use crate::scene::{HookCalloutOverlay, build_scene_mesh_with_overlays};
+use crate::scene::{HookCalloutOverlay, build_scene_mesh_with_overlays, is_raid_layout};
 use crate::{AspectRatio, RenderConfig, RenderTheme};
 
 const INITIAL_VERTEX_BYTES: usize = 512 * 1024;
@@ -249,12 +249,19 @@ impl OffscreenRenderer {
         match_banner: Option<&str>,
         hook_callout: Option<HookCalloutOverlay<'_>>,
     ) -> Result<&[u8], RenderError> {
-        let mut cam = if match_banner.is_some() {
+        let raid_mode = is_raid_layout(contestants, snapshot);
+        let raid_clearance = raid_mode.then_some(match self.config.aspect {
+            AspectRatio::Vertical9x16 => RAID_9X16_CLEARANCE,
+            AspectRatio::Widescreen16x9 => RAID_16X9_CLEARANCE,
+        });
+        let mut cam = if let Some(clearance) = raid_clearance {
+            Camera2D::fit_arena_with_clearance(self.config, arena, clearance)
+        } else if match_banner.is_some() {
             Camera2D::fit_arena_with_banner(self.config, arena)
         } else {
             Camera2D::fit_arena(self.config, arena)
         };
-        cam.apply_impact_camera(
+        cam.apply_impact_camera_with_clearance(
             snapshot.tick,
             fx.shake_intensity,
             fx.camera_punch_px,
@@ -262,13 +269,15 @@ impl OffscreenRenderer {
             fx.is_hitstop_active(),
             arena,
             match_banner.is_some(),
+            raid_clearance,
         );
-        let effective_theme =
-            if self.config.aspect == AspectRatio::Widescreen16x9 && match_banner.is_some() {
-                RenderTheme::Colosseum
-            } else {
-                self.config.theme
-            };
+        let effective_theme = if self.config.aspect == AspectRatio::Widescreen16x9
+            && (match_banner.is_some() || raid_mode)
+        {
+            RenderTheme::Colosseum
+        } else {
+            self.config.theme
+        };
         build_scene_mesh_with_overlays(
             &mut self.mesh,
             cam,

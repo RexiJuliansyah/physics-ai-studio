@@ -97,6 +97,18 @@ pub struct TournamentIntroSpec {
     pub right_fallback_id: Option<String>,
 }
 
+/// Maps zero-based Boss Raid wave index (`0..=3`) to its Phase 6E optional clip stem
+/// (`"wave_1"`..`"wave_4"`).
+#[must_use]
+pub const fn raid_wave_clip_id(wave_index: usize) -> &'static str {
+    match wave_index {
+        0 => "wave_1",
+        1 => "wave_2",
+        2 => "wave_3",
+        _ => "wave_4",
+    }
+}
+
 /// Maps tournament round clip stems to their alternate alias (`quarterfinal <-> qf`,
 /// `semifinal <-> sf`, `grand_final <-> final`).
 #[must_use]
@@ -183,6 +195,9 @@ pub struct AnnouncerSpec {
     pub ko_tick: Option<u64>,
     /// Which intro announcement plays at match start (`Matchup`, `FightOnly`, or `Disabled`).
     pub intro_mode: MatchIntroAnnouncer,
+    /// Optional Phase 6E Boss Raid winner clip stem (`"boss_wins"` or `"raiders_win"`),
+    /// probed quietly via `load_clip_quiet` before falling back to existing `<winner>_wins.wav`.
+    pub raid_winner_clip_id: Option<String>,
 }
 
 /// Frame-exact 48 kHz stereo announcer audio buffer ready to write to WAV.
@@ -325,6 +340,185 @@ impl AnnouncerTrack {
         }
     }
 
+    /// Assembles a custom sequential voice-bank announcer track using quiet optional slot lookups
+    /// (`load_clip_quiet`) so future Phase 6E clips (`boss_raid`, `wave_1..4`, `raid_cleared`,
+    /// `boss_wins`, `raiders_win`) are automatically used when present without warning spam when absent.
+    #[must_use]
+    pub fn assemble_optional_sequence(
+        voice_bank_dir: &Path,
+        total_frames: u64,
+        start_sample: usize,
+        clips: &[AnnouncerClipRef],
+    ) -> Self {
+        let total_sample_frames = usize::try_from(total_frames)
+            .unwrap_or(0)
+            .saturating_mul(SAMPLES_PER_TICK);
+        let mut samples = vec![0.0_f32; total_sample_frames.saturating_mul(2)];
+
+        let mut loaded: Vec<(Vec<f32>, usize)> = Vec::with_capacity(clips.len());
+        for clip_ref in clips {
+            if let Some(buf) = load_clip_quiet(
+                voice_bank_dir,
+                &clip_ref.primary_id,
+                clip_ref.fallback_id.as_deref(),
+            ) {
+                loaded.push((buf, clip_ref.gap_after_samples));
+            }
+        }
+        if let Some(last) = loaded.last_mut() {
+            last.1 = 0;
+        }
+
+        let mut truncated = false;
+        let mut active_windows = Vec::with_capacity(loaded.len());
+        let mut cursor = start_sample;
+        for (buf, gap) in &loaded {
+            if cursor >= total_sample_frames {
+                truncated = true;
+                break;
+            }
+            let clip_frames = buf.len() / 2;
+            let end_frame = cursor.saturating_add(clip_frames).min(total_sample_frames);
+            if end_frame > cursor {
+                active_windows.push((cursor, end_frame));
+            }
+            if mix_clip(&mut samples, total_sample_frames, cursor, buf) {
+                truncated = true;
+            }
+            cursor = cursor.saturating_add(clip_frames).saturating_add(*gap);
+        }
+
+        if truncated && total_sample_frames > 0 {
+            apply_tail_fade_out(&mut samples, total_sample_frames, TAIL_FADE_OUT_SAMPLES);
+        }
+
+        Self {
+            total_sample_frames,
+            samples,
+            clips_loaded: loaded.len(),
+            active_windows,
+        }
+    }
+
+    /// Assembles the `RaidIntroScene` announcer track using optional `boss_raid.wav` + existing
+    /// `<boss_weapon_id>.wav` + `champion.wav` fallback.
+    #[must_use]
+    pub fn assemble_raid_intro(
+        voice_bank_dir: &Path,
+        total_frames: u64,
+        boss_weapon_id: &str,
+    ) -> Self {
+        let clips = [
+            AnnouncerClipRef {
+                primary_id: String::from("boss_raid"),
+                fallback_id: None,
+                gap_after_samples: SPOTLIGHT_ROUND_GAP_SAMPLES,
+            },
+            AnnouncerClipRef {
+                primary_id: boss_weapon_id.to_owned(),
+                fallback_id: None,
+                gap_after_samples: CHAMPION_GAP_SAMPLES,
+            },
+            AnnouncerClipRef {
+                primary_id: String::from("champion"),
+                fallback_id: None,
+                gap_after_samples: 0,
+            },
+        ];
+        Self::assemble_optional_sequence(voice_bank_dir, total_frames, INTRO_START_SAMPLES, &clips)
+    }
+
+    /// Measures the exact total stereo sample frames needed for a `RaidSpotlightScene` announcement
+    /// (`[optional wave_N] + <boss_weapon_id> + versus + <lead_raider_id>`).
+    #[must_use]
+    pub fn measure_raid_spotlight_samples(
+        voice_bank_dir: &Path,
+        wave_index: usize,
+        boss_weapon_id: &str,
+        lead_raider_id: &str,
+    ) -> usize {
+        let clips = raid_spotlight_clip_refs(wave_index, boss_weapon_id, lead_raider_id);
+        Self::measure_sequence_samples(voice_bank_dir, &clips)
+    }
+
+    /// Assembles the `RaidSpotlightScene` announcer track starting at `t = 0.05 s`, using optional
+    /// `wave_1..4.wav` when present and falling back cleanly to existing voice-bank clips.
+    #[must_use]
+    pub fn assemble_raid_spotlight(
+        voice_bank_dir: &Path,
+        total_frames: u64,
+        wave_index: usize,
+        boss_weapon_id: &str,
+        lead_raider_id: &str,
+    ) -> Self {
+        let clips = raid_spotlight_clip_refs(wave_index, boss_weapon_id, lead_raider_id);
+        Self::assemble_optional_sequence(voice_bank_dir, total_frames, INTRO_START_SAMPLES, &clips)
+    }
+
+    /// Assembles the `RaidTransitionScene` announcer track using optional `wave_<next>.wav`
+    /// (falling back cleanly to silence when absent so BGM breathes cleanly between waves).
+    #[must_use]
+    pub fn assemble_raid_transition(
+        voice_bank_dir: &Path,
+        total_frames: u64,
+        next_wave_index: usize,
+    ) -> Self {
+        let clips = [AnnouncerClipRef {
+            primary_id: raid_wave_clip_id(next_wave_index).to_owned(),
+            fallback_id: None,
+            gap_after_samples: 0,
+        }];
+        Self::assemble_optional_sequence(
+            voice_bank_dir,
+            total_frames,
+            CHAMPION_START_SAMPLES,
+            &clips,
+        )
+    }
+
+    /// Assembles the `RaidFinaleScene` announcer track using optional `raid_cleared.wav` /
+    /// `boss_wins.wav` / `raiders_win.wav` slots with clean fallback to existing clips
+    /// (`<boss_weapon_id>_wins.wav`, `<boss_weapon_id>.wav` + `champion.wav`, or `ko.wav`).
+    #[must_use]
+    pub fn assemble_raid_finale(
+        voice_bank_dir: &Path,
+        total_frames: u64,
+        boss_weapon_id: &str,
+        boss_cleared_all: bool,
+    ) -> Self {
+        let clips = if boss_cleared_all {
+            vec![
+                AnnouncerClipRef {
+                    primary_id: String::from("raid_cleared"),
+                    fallback_id: None,
+                    gap_after_samples: CHAMPION_GAP_SAMPLES,
+                },
+                AnnouncerClipRef {
+                    primary_id: String::from("boss_wins"),
+                    fallback_id: Some(format!("{boss_weapon_id}_wins")),
+                    gap_after_samples: CHAMPION_GAP_SAMPLES,
+                },
+                AnnouncerClipRef {
+                    primary_id: String::from("champion"),
+                    fallback_id: None,
+                    gap_after_samples: 0,
+                },
+            ]
+        } else {
+            vec![AnnouncerClipRef {
+                primary_id: String::from("raiders_win"),
+                fallback_id: Some(String::from("ko")),
+                gap_after_samples: 0,
+            }]
+        };
+        Self::assemble_optional_sequence(
+            voice_bank_dir,
+            total_frames,
+            CHAMPION_START_SAMPLES,
+            &clips,
+        )
+    }
+
     /// Measures the exact total stereo sample frames required by `clips` (including inter-clip gaps)
     /// without allocating a full output mix buffer.
     #[must_use]
@@ -449,6 +643,35 @@ impl AnnouncerTrack {
     }
 }
 
+fn raid_spotlight_clip_refs(
+    wave_index: usize,
+    boss_weapon_id: &str,
+    lead_raider_id: &str,
+) -> [AnnouncerClipRef; 4] {
+    [
+        AnnouncerClipRef {
+            primary_id: raid_wave_clip_id(wave_index).to_owned(),
+            fallback_id: None,
+            gap_after_samples: SPOTLIGHT_ROUND_GAP_SAMPLES,
+        },
+        AnnouncerClipRef {
+            primary_id: boss_weapon_id.to_owned(),
+            fallback_id: None,
+            gap_after_samples: INTRO_GAP_SAMPLES,
+        },
+        AnnouncerClipRef {
+            primary_id: String::from("versus"),
+            fallback_id: None,
+            gap_after_samples: INTRO_GAP_SAMPLES,
+        },
+        AnnouncerClipRef {
+            primary_id: lead_raider_id.to_owned(),
+            fallback_id: None,
+            gap_after_samples: 0,
+        },
+    ]
+}
+
 fn spotlight_clip_refs(
     round_clip_id: &str,
     left_id: &str,
@@ -555,14 +778,21 @@ fn build_ko_items(voice_bank_dir: &Path, spec: &AnnouncerSpec) -> Vec<(Vec<f32>,
         load_clip(voice_bank_dir, "ko", None)
     };
 
-    let full_wins_clip = spec.winner_id.as_deref().and_then(|winner_id| {
-        let primary = format!("{winner_id}_wins");
-        let fallback = spec
-            .winner_fallback_id
-            .as_deref()
-            .filter(|fb| *fb != winner_id)
-            .map(|fb| format!("{fb}_wins"));
-        load_clip_quiet(voice_bank_dir, &primary, fallback.as_deref())
+    let raid_winner_clip = spec
+        .raid_winner_clip_id
+        .as_deref()
+        .and_then(|clip_id| load_clip_quiet(voice_bank_dir, clip_id, None));
+
+    let full_wins_clip = raid_winner_clip.or_else(|| {
+        spec.winner_id.as_deref().and_then(|winner_id| {
+            let primary = format!("{winner_id}_wins");
+            let fallback = spec
+                .winner_fallback_id
+                .as_deref()
+                .filter(|fb| *fb != winner_id)
+                .map(|fb| format!("{fb}_wins"));
+            load_clip_quiet(voice_bank_dir, &primary, fallback.as_deref())
+        })
     });
 
     if let Some(full_wins) = full_wins_clip {

@@ -92,6 +92,8 @@ pub enum SfxKind {
     UltimateTrigger,
     /// Deep KO impact with a long metallic crash tail.
     KoFinish,
+    /// Crisp mid-fight Raider elimination break + punchy low thud (`320 ms`, non-final Mini-KO).
+    MiniKo,
     /// Short dry stone knock for arena wall bounces (`PhysicsProfile::Classic`).
     WallTap,
     /// Crisp short elastic clack/pop (`36 ms`) for `PhysicsProfile::Bouncy` wall/obstacle bounces.
@@ -104,7 +106,7 @@ pub enum SfxKind {
 
 impl SfxKind {
     /// Every recipe, in preview order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Parry,
         Self::SlashLight,
         Self::HitHeavy,
@@ -114,6 +116,7 @@ impl SfxKind {
         Self::ShieldBlock,
         Self::UltimateTrigger,
         Self::KoFinish,
+        Self::MiniKo,
         Self::WallTap,
         Self::WallClack,
         Self::HazardGrind,
@@ -136,6 +139,7 @@ impl SfxKind {
             Self::ShieldBlock => 190,
             Self::UltimateTrigger => 340,
             Self::KoFinish => 950,
+            Self::MiniKo => 320,
         }
     }
 
@@ -178,6 +182,7 @@ impl SfxKind {
             Self::ShieldBlock => "ShieldBlock",
             Self::UltimateTrigger => "UltimateTrigger",
             Self::KoFinish => "KoFinish",
+            Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
             Self::WallClack => "WallClack",
             Self::HazardGrind => "HazardGrind",
@@ -482,6 +487,7 @@ pub fn synthesize(kind: SfxKind, params: SfxParams, seed: u64) -> Vec<f32> {
         SfxKind::ShieldBlock => shield_block(n, pitch, &mut rng),
         SfxKind::UltimateTrigger => ultimate_trigger(n, pitch, &mut rng),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng),
+        SfxKind::MiniKo => mini_ko(n, pitch, &mut rng),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng),
         SfxKind::WallClack => wall_clack(n, pitch, params.intensity, &mut rng),
         SfxKind::HazardGrind => hazard_grind(n, pitch, &mut rng),
@@ -734,6 +740,34 @@ fn ko_finish(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
                 .sum();
             let crash = (wash + metal * 0.35) * attack(t, 0.002) * 0.5;
             sub + crash
+        })
+        .collect()
+}
+
+fn mini_ko(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+    // Crisp 320 ms metallic shatter break + punchy low thud (155 -> 48 Hz) so mid-raid
+    // eliminations pop cleanly without stepping on ongoing multi-fighter combat.
+    const PARTIALS: [(f32, f32, f32); 4] = [
+        (1.0, 0.55, 0.24),
+        (1.53, 0.45, 0.20),
+        (2.19, 0.35, 0.16),
+        (3.11, 0.25, 0.12),
+    ];
+    let mut osc = Osc::default();
+    let mut shatter_bp = Biquad::band(2_200.0, 7_600.0);
+    let base = 740.0 * pitch;
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let thud = saturate(osc.tick(glide(t, 155.0 * pitch, 48.0 * pitch, 0.18)), 2.5)
+                * attack(t, 0.002)
+                * decay(t, 0.22);
+            let crack = shatter_bp.process(rng.next_bipolar()) * decay(t, 0.14) * 1.45;
+            let metal_ring: f32 = PARTIALS
+                .iter()
+                .map(|&(r, a, d)| (TAU * base * r * t).sin() * a * decay(t, d))
+                .sum();
+            thud * 0.85 + (crack + metal_ring * 0.42) * attack(t, 0.0015) * 0.55
         })
         .collect()
 }

@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI, TAU};
 
 use sim_core::{
-    ArenaConfig, BodySnapshot, ContestantConfig, PrefabKind, ProjectileKind, RenderSnapshot,
-    WeaponArchetype, chamfered_square_inner_params, chamfered_square_world_vertices,
+    ArenaConfig, BOSS_TEAM_ID, BodySnapshot, ContestantConfig, FighterRole, PrefabKind,
+    ProjectileKind, RAIDER_TEAM_ID, RenderSnapshot, WeaponArchetype, chamfered_square_inner_params,
+    chamfered_square_world_vertices,
 };
 
 use crate::RenderTheme;
@@ -33,6 +34,45 @@ const DROP_SHADOW_OFFSET_M: [f32; 2] = [0.22, -0.22];
 /// Render-only visual length multiplier for `WeaponArchetype::RapidSlash` (`demon_katana`) so the
 /// slender curved blade reads unmistakably as a katana instead of a dagger (`sim-core` hitbox unchanged).
 pub const KATANA_VISUAL_LENGTH_SCALE: f32 = 1.20;
+
+/// Returns `true` when this match should render using the Boss Raid layout (full-width Boss HP
+/// bar at top + 2–4 mini Raider Squad cards at bottom).
+///
+/// 1v1 matches (`contestants.len() <= 2` and no [`FighterRole::RaidBoss`]) always return `false`
+/// so Season 1/2 1v1 rendering stays 100% unchanged.
+#[must_use]
+pub fn is_raid_layout(contestants: &[ContestantConfig], snapshot: &RenderSnapshot) -> bool {
+    contestants.len() > 2
+        || snapshot.bodies.len() > 2
+        || contestants.iter().any(|c| c.role == FighterRole::RaidBoss)
+        || snapshot
+            .bodies
+            .iter()
+            .any(|b| b.role == FighterRole::RaidBoss)
+}
+
+fn is_raid_layout_map(
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+) -> bool {
+    contestant_map.len() > 2
+        || snapshot.bodies.len() > 2
+        || contestant_map
+            .values()
+            .any(|c| c.role == FighterRole::RaidBoss)
+        || snapshot
+            .bodies
+            .iter()
+            .any(|b| b.role == FighterRole::RaidBoss)
+}
+
+fn effective_body_radius(body: &BodySnapshot, cfg: &ContestantConfig) -> f32 {
+    if body.body_radius.is_finite() && body.body_radius > 0.0 {
+        body.body_radius
+    } else {
+        cfg.weapon.body_radius
+    }
+}
 
 /// Returns the rendered weapon length in world meters (leaves `sim-core` physics hitboxes untouched).
 #[must_use]
@@ -486,7 +526,8 @@ pub fn build_scene_mesh_with_overlays(
     );
 
     // 7. Dynamic FX (shock rings, sparks, dust puffs, floating callouts).
-    draw_fx_layer(mesh, cam, fx);
+    let raid_mode = is_raid_layout_map(&contestant_map, snapshot);
+    draw_fx_layer(mesh, cam, fx, raid_mode);
 
     // 8. Clean non-neon HUD bars (top/bottom safe margins), hook callout & KO banner.
     draw_hud(
@@ -512,11 +553,15 @@ fn resolve_scene_orb_palettes<'a>(
 
 fn jittered_world_pos(cam: Camera2D, pos: [f32; 2], fx: &FxState, runner_id: &str) -> [f32; 2] {
     let [jx, jy] = fx.victim_jitter_px(runner_id);
-    if jx.abs() <= 1e-4 && jy.abs() <= 1e-4 {
+    if jx.abs() > 1e-4 || jy.abs() > 1e-4 {
+        let ppm = cam.effective_ppm().max(1.0);
+        return [pos[0] + jx / ppm, pos[1] - jy / ppm];
+    }
+    let [ox, oy] = fx.orb_jitter_offset_m(runner_id);
+    if ox.abs() <= 1e-5 && oy.abs() <= 1e-5 {
         return pos;
     }
-    let ppm = cam.effective_ppm().max(1.0);
-    [pos[0] + jx / ppm, pos[1] - jy / ppm]
+    [pos[0] + ox, pos[1] + oy]
 }
 
 fn colosseum_side_team_colors(
@@ -525,6 +570,24 @@ fn colosseum_side_team_colors(
 ) -> (LinearColor, LinearColor) {
     let ordered = ordered_hud_bodies(snapshot, contestant_map);
     let palettes = resolve_scene_orb_palettes(snapshot, contestant_map);
+    if is_raid_layout_map(contestant_map, snapshot) {
+        let boss = ordered
+            .iter()
+            .copied()
+            .find(|b| b.role == FighterRole::RaidBoss || b.team_id == Some(BOSS_TEAM_ID))
+            .or_else(|| ordered.first().copied());
+        let raider = ordered
+            .iter()
+            .copied()
+            .find(|b| Some(b.id.as_str()) != boss.map(|x| x.id.as_str()));
+        let left = boss
+            .and_then(|b| palettes.get(b.id.as_str()))
+            .map_or(GOLD_ACCENT, |p| p.hud);
+        let right = raider
+            .and_then(|b| palettes.get(b.id.as_str()))
+            .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| p.hud);
+        return (left, right);
+    }
     let left = ordered
         .first()
         .and_then(|b| palettes.get(b.id.as_str()))
@@ -1668,7 +1731,8 @@ fn draw_drop_shadows(
             draw_pos[0] + DROP_SHADOW_OFFSET_M[0],
             draw_pos[1] + DROP_SHADOW_OFFSET_M[1],
         ];
-        mesh.push_world_circle(cam, shadow_pos, cfg.weapon.body_radius, 24, shadow_color);
+        let body_r = effective_body_radius(body, cfg);
+        mesh.push_world_circle(cam, shadow_pos, body_r, 24, shadow_color);
         let blade_len = weapon_visual_length(
             cfg.weapon.archetype,
             cfg.weapon.weapon_length,
@@ -1686,7 +1750,7 @@ fn draw_drop_shadows(
         mesh.push_world_blade(
             cam,
             shadow_pos,
-            cfg.weapon.body_radius,
+            body_r,
             blade_len,
             shadow_half_t,
             body.weapon_angle,
@@ -1883,7 +1947,7 @@ fn draw_orb_motion_trails(
             .get(body.id.as_str())
             .copied()
             .unwrap_or_else(|| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex));
-        let body_r = cfg.weapon.body_radius;
+        let body_r = effective_body_radius(body, cfg);
         // Anchor the tail tip at the oldest orb's trailing rim so the 5-sample swept silhouette
         // stays visibly legible behind the fighter body at `7.0..=13.5 m/s` cruising speeds.
         scratch.clear();
@@ -1941,7 +2005,8 @@ fn draw_weapon_slash_trails(
             cfg.weapon.archetype,
             WeaponArchetype::HeavyCrush | WeaponArchetype::Shield
         );
-        let inner_r = cfg.weapon.body_radius
+        let body_r = effective_body_radius(body, cfg);
+        let inner_r = body_r
             + if cfg.weapon.archetype == WeaponArchetype::RapidSlash {
                 0.28
             } else if is_giant_weapon && body.weapon_scale > 1.25 {
@@ -1967,13 +2032,13 @@ fn draw_weapon_slash_trails(
                 continue;
             }
 
-            let outer_r0 = cfg.weapon.body_radius
+            let outer_r0 = body_r
                 + weapon_visual_length(
                     cfg.weapon.archetype,
                     cfg.weapon.weapon_length,
                     s0.weapon_scale,
                 );
-            let outer_r1 = cfg.weapon.body_radius
+            let outer_r1 = body_r
                 + weapon_visual_length(
                     cfg.weapon.archetype,
                     cfg.weapon.weapon_length,
@@ -2078,7 +2143,7 @@ fn draw_runner_and_weapon(
     tick: u64,
 ) {
     let accent = palette.ring;
-    let body_r = cfg.weapon.body_radius;
+    let body_r = effective_body_radius(body, cfg);
     let blade_len = weapon_visual_length(
         cfg.weapon.archetype,
         cfg.weapon.weapon_length,
@@ -2091,7 +2156,48 @@ fn draw_runner_and_weapon(
     );
     let outline_m = 0.09;
 
-    // 0. Flat 2D concentric aura when Ultimate Skill is active:
+    // 0. Boss grounded bronze-gold rim aura + Phase 2 Enrage dual pulsing ring (strictly non-neon).
+    let is_boss = body.role == FighterRole::RaidBoss || cfg.role == FighterRole::RaidBoss;
+    if is_boss {
+        let breath = ((tick as f32) * 0.14).sin() * 0.025;
+        mesh.push_world_ring(
+            cam,
+            draw_pos,
+            body_r + outline_m + 0.02,
+            body_r + outline_m + 0.10 + breath,
+            32,
+            with_alpha(GOLD_ACCENT, 0.56),
+        );
+        mesh.push_world_ring(
+            cam,
+            draw_pos,
+            body_r + outline_m + 0.10 + breath,
+            body_r + outline_m + 0.14 + breath,
+            32,
+            with_alpha(BRONZE_BORDER, 0.58),
+        );
+        if body.enraged {
+            let enrage_pulse = ((tick as f32) * 0.30).sin() * 0.045;
+            mesh.push_world_ring(
+                cam,
+                draw_pos,
+                body_r * 1.24 + enrage_pulse,
+                body_r * 1.35 + enrage_pulse,
+                32,
+                with_alpha(BADGE_ELIM_RED, 0.80),
+            );
+            mesh.push_world_ring(
+                cam,
+                draw_pos,
+                body_r * 1.15 + enrage_pulse * 0.6,
+                body_r * 1.22 + enrage_pulse * 0.6,
+                32,
+                with_alpha(GOLD_ACCENT, 0.82),
+            );
+        }
+    }
+
+    // 0.5. Flat 2D concentric aura when Ultimate Skill is active:
     // outer contestant-accent ring -> crisp `#1B1917` ink rim -> inner forged gold (`#F2B84B`) ring.
     if body.ultimate_active_ticks > 0 {
         let pulse = ((tick as f32) * 0.25).sin() * 0.05;
@@ -2230,6 +2336,9 @@ fn draw_runner_and_weapon(
         // 2–3 frame crisp solid-ivory impact flash + dark-ink squinted `> <` flinch eyes.
         mesh.push_world_circle(cam, draw_pos, body_r, 32, IMPACT_FLASH_IVORY);
         mesh.push_world_kurok_flinch_eyes(cam, draw_pos, body_r, look_offset);
+        if is_boss {
+            mesh.push_world_boss_crown(cam, draw_pos, body_r, body.enraged);
+        }
         return;
     }
 
@@ -2262,8 +2371,17 @@ fn draw_runner_and_weapon(
     let hi_pos = [draw_pos[0] - body_r * 0.18, draw_pos[1] + body_r * 0.20];
     mesh.push_world_circle(cam, hi_pos, body_r * 0.14, 14, with_alpha(ON_SURFACE, 0.10));
 
-    // 3.5. `@kurok2d`-style sharp white eye silhouettes slightly tracking velocity direction.
-    mesh.push_world_kurok_eyes(cam, draw_pos, body_r, look_offset);
+    // 3.5. `@kurok2d`-style sharp eye silhouettes (fierce golden eyes when Phase 2 Enraged).
+    if body.enraged {
+        mesh.push_world_kurok_enraged_eyes(cam, draw_pos, body_r, look_offset);
+    } else {
+        mesh.push_world_kurok_eyes(cam, draw_pos, body_r, look_offset);
+    }
+
+    // 4. Upright Raid Boss crown anchored above the top orb rim (does not spin with blade).
+    if is_boss {
+        mesh.push_world_boss_crown(cam, draw_pos, body_r, body.enraged);
+    }
 }
 
 /// Draws bold outlined integer HP readouts directly beneath each alive fighter.
@@ -2282,9 +2400,12 @@ fn draw_runner_hp_readouts(
     snapshot: &RenderSnapshot,
     fx: &FxState,
 ) {
-    let hud_bottom_limit = match cam.aspect {
-        crate::AspectRatio::Vertical9x16 => 1396.0_f32,
-        crate::AspectRatio::Widescreen16x9 => cam.height_px - 58.0_f32,
+    let raid_mode = is_raid_layout_map(contestant_map, snapshot);
+    let hud_bottom_limit = match (cam.aspect, raid_mode) {
+        (crate::AspectRatio::Vertical9x16, true) => 1264.0_f32,
+        (crate::AspectRatio::Vertical9x16, false) => 1396.0_f32,
+        (crate::AspectRatio::Widescreen16x9, true) => 918.0_f32,
+        (crate::AspectRatio::Widescreen16x9, false) => cam.height_px - 58.0_f32,
     };
     let shadow_color = with_alpha(PARCHMENT_SHADOW, 0.72);
     let border_px = 1.6_f32;
@@ -2296,7 +2417,7 @@ fn draw_runner_hp_readouts(
         let Some(cfg) = contestant_map.get(body.id.as_str()) else {
             continue;
         };
-        let body_r = cfg.weapon.body_radius;
+        let body_r = effective_body_radius(body, cfg);
         let hp_ratio = if body.max_hp > 0.0 {
             (body.hp / body.max_hp).clamp(0.0, 1.0)
         } else {
@@ -2485,7 +2606,7 @@ fn draw_projectiles(
 }
 
 #[allow(clippy::too_many_lines)]
-fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
+fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState, raid_mode: bool) {
     // Expanding shock rings (gold, contestant-accent, or terracotta).
     for ring in &fx.rings {
         let alpha = (f32::from(ring.ttl) / f32::from(ring.max_ttl.max(1))).clamp(0.0, 1.0);
@@ -2590,9 +2711,17 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
     // so they never overlap HUD cards or enter the 9:16 bottom safe zone (`y >= 1498`).
     for callout in &fx.callouts {
         let raw_px = cam.world_to_screen_px(callout.pos);
-        let (min_x, max_x, min_y, max_y) = match cam.aspect {
-            crate::AspectRatio::Vertical9x16 => (120.0, cam.width_px - 120.0, 488.0, 1320.0),
-            crate::AspectRatio::Widescreen16x9 => {
+        let (min_x, max_x, min_y, max_y) = match (cam.aspect, raid_mode) {
+            (crate::AspectRatio::Vertical9x16, true) => {
+                (110.0, cam.width_px - 110.0, 460.0, 1246.0)
+            }
+            (crate::AspectRatio::Vertical9x16, false) => {
+                (120.0, cam.width_px - 120.0, 488.0, 1320.0)
+            }
+            (crate::AspectRatio::Widescreen16x9, true) => {
+                (140.0, cam.width_px - 140.0, 168.0, 900.0)
+            }
+            (crate::AspectRatio::Widescreen16x9, false) => {
                 (140.0, cam.width_px - 140.0, 122.0, cam.height_px - 96.0)
             }
         };
@@ -2607,6 +2736,14 @@ fn draw_fx_layer(mesh: &mut MeshBuilder, cam: Camera2D, fx: &FxState) {
             CalloutKind::Heal => (
                 (cam.width_px.min(cam.height_px) * 0.0048).clamp(3.8, 6.5),
                 HEAL_POPUP_GREEN,
+            ),
+            CalloutKind::MiniKo => (
+                (cam.width_px.min(cam.height_px) * 0.0058).clamp(4.6, 7.6),
+                GOLD_ACCENT,
+            ),
+            CalloutKind::Enrage => (
+                (cam.width_px.min(cam.height_px) * 0.0062).clamp(4.8, 8.0),
+                BADGE_ELIM_RED,
             ),
             CalloutKind::Ko => (
                 (cam.width_px.min(cam.height_px) * 0.0070).clamp(5.5, 9.0),
@@ -3108,6 +3245,35 @@ fn draw_hud(
     match_banner: Option<&str>,
     hook_callout: Option<HookCalloutOverlay<'_>>,
 ) {
+    if is_raid_layout_map(contestant_map, snapshot) {
+        match cam.aspect {
+            crate::AspectRatio::Vertical9x16 => {
+                draw_hud_raid_9x16(
+                    mesh,
+                    cam,
+                    contestant_map,
+                    snapshot,
+                    fx,
+                    theme,
+                    match_banner,
+                    hook_callout,
+                );
+            }
+            crate::AspectRatio::Widescreen16x9 => {
+                draw_hud_raid_16x9(
+                    mesh,
+                    cam,
+                    contestant_map,
+                    snapshot,
+                    fx,
+                    theme,
+                    match_banner,
+                    hook_callout,
+                );
+            }
+        }
+        return;
+    }
     match cam.aspect {
         crate::AspectRatio::Vertical9x16 => {
             draw_hud_shorts_9x16(
@@ -3133,6 +3299,1233 @@ fn draw_hud(
                 hook_callout,
             );
         }
+    }
+}
+
+/// Splits snapshot bodies deterministically into `(boss_body, ordered_raiders)` for Raid HUD rendering.
+fn split_raid_bodies<'a>(
+    snapshot: &'a RenderSnapshot,
+    contestant_map: &BTreeMap<&'a str, &ContestantConfig>,
+) -> Option<(&'a BodySnapshot, Vec<&'a BodySnapshot>)> {
+    let ordered = ordered_hud_bodies(snapshot, contestant_map);
+    let boss = ordered
+        .iter()
+        .copied()
+        .find(|b| b.role == FighterRole::RaidBoss || b.team_id == Some(BOSS_TEAM_ID))
+        .or_else(|| ordered.first().copied())?;
+    let raiders: Vec<&'a BodySnapshot> = ordered.into_iter().filter(|b| b.id != boss.id).collect();
+    Some((boss, raiders))
+}
+
+/// Small upright screen-space crown emblem placed above the Raid Boss HUD weapon badge.
+fn draw_mini_screen_crown(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    cx: f32,
+    top_y: f32,
+    w: f32,
+    h: f32,
+    enraged: bool,
+) {
+    let hw = w * 0.5;
+    let base_y = top_y + h;
+    let band_y = base_y - h * 0.34;
+    let spikes = [
+        [
+            [cx - hw, band_y],
+            [cx - hw * 0.88, top_y + h * 0.16],
+            [cx - hw * 0.28, band_y - h * 0.24],
+            [cx - hw * 0.28, band_y],
+        ],
+        [
+            [cx - hw * 0.34, band_y],
+            [cx, top_y],
+            [cx + hw * 0.34, band_y],
+            [cx, band_y],
+        ],
+        [
+            [cx + hw * 0.28, band_y],
+            [cx + hw * 0.28, band_y - h * 0.24],
+            [cx + hw * 0.88, top_y + h * 0.16],
+            [cx + hw, band_y],
+        ],
+    ];
+    for spike in spikes {
+        let out = [
+            [spike[0][0] - 1.5, spike[0][1] + 1.5],
+            [spike[1][0], spike[1][1] - 2.0],
+            [spike[2][0] + 1.5, spike[2][1] + 1.5],
+            [spike[3][0], spike[3][1] + 1.5],
+        ];
+        mesh.push_screen_quad(cam, out, ARENA_INK_OUTLINE);
+        mesh.push_screen_quad(cam, spike, GOLD_ACCENT);
+    }
+    mesh.push_screen_rect(
+        cam,
+        cx - hw - 1.5,
+        band_y - 1.0,
+        w + 3.0,
+        base_y - band_y + 2.5,
+        ARENA_INK_OUTLINE,
+    );
+    mesh.push_screen_rect(
+        cam,
+        cx - hw,
+        band_y,
+        w,
+        base_y - band_y,
+        if enraged {
+            BADGE_ELIM_RED
+        } else {
+            ARENA_IMPACT_SPARK
+        },
+    );
+}
+
+/// Draws a single compact Raider Squad mini-card strictly contained inside `[x, x + w] x [y, y + h]`.
+///
+/// When `body.eliminated` is `true`, automatically dims the card and stamps a bold dark-red `KO` seal.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
+fn draw_raid_raider_mini_card(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    body: &BodySnapshot,
+    cfg: Option<&ContestantConfig>,
+    accent: LinearColor,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    is_colosseum: bool,
+    compact_vertical: bool,
+) {
+    // Keep outer ink, trim, and shadow strictly inside the caller's `[x..x+w, y..y+h]` bounds
+    // so 9:16 cards never bleed past `x = 900` or `y = 1476`.
+    let pad = 4.0_f32;
+    let ix = x + pad;
+    let iy = y + pad;
+    let iw = (w - pad * 2.0 - 2.0).max(40.0);
+    let ih = (h - pad * 2.0 - 2.0).max(40.0);
+
+    if is_colosseum {
+        draw_parchment_card_frame(
+            mesh,
+            cam,
+            ParchmentFrameSpec {
+                x: ix,
+                y: iy,
+                w: iw,
+                h: ih,
+                outer_ink: 1.5,
+                gold_rim_w: 0.0,
+                trim: 2.5,
+                outer_side_trim: 5.0,
+                outer_side_right: false,
+                inner_ink: 1.0,
+                rule_inset: 0.0,
+                rivet_arm: 9.0,
+                rivet_thick: 3.5,
+                rivet_overhang: 0.0,
+                shadow_offset: [2.5, 2.5],
+                trim_color: if body.eliminated {
+                    BADGE_ELIM_RED
+                } else {
+                    accent
+                },
+                gold_rim_color: GOLD_ACCENT,
+                alpha: 1.0,
+            },
+        );
+    } else {
+        mesh.push_screen_rect(cam, ix - 1.5, iy - 1.5, iw + 3.0, ih + 3.0, BORDER_SUBTLE);
+        mesh.push_screen_rect(cam, ix, iy, iw, ih, SURFACE_ELEVATED);
+        mesh.push_screen_rect(
+            cam,
+            ix,
+            iy,
+            5.0,
+            ih,
+            if body.eliminated { ERROR } else { accent },
+        );
+    }
+
+    let label = cfg
+        .map_or(body.id.as_str(), |c| c.weapon.display_name.as_str())
+        .to_ascii_uppercase();
+    let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
+    let is_ult_ready_or_active = !body.eliminated
+        && body.ultimate_enabled
+        && (body.ultimate_active_ticks > 0 || body.ultimate_gauge >= 99.5);
+    let text_col = if is_colosseum {
+        TEXT_DARK_CHARCOAL
+    } else {
+        ON_SURFACE
+    };
+    let hp_ratio = if body.eliminated || body.max_hp <= 0.0 {
+        0.0
+    } else {
+        (body.hp / body.max_hp).clamp(0.0, 1.0)
+    };
+    let cur_hp = if body.eliminated || !body.hp.is_finite() {
+        0.0
+    } else {
+        body.hp.ceil().clamp(0.0, 99_999.0)
+    };
+    let max_hp = if body.max_hp.is_finite() {
+        body.max_hp.ceil().clamp(0.0, 99_999.0)
+    } else {
+        0.0
+    };
+    let hp_str = format!("{cur_hp:.0}/{max_hp:.0}");
+
+    if compact_vertical {
+        // 9:16 narrow vertical card (180..410 px wide x 180 px tall).
+        let badge_s = if iw < 230.0 { 42.0_f32 } else { 48.0_f32 };
+        let bx = ix + 12.0;
+        let by = iy + 12.0;
+        draw_weapon_icon_badge_framed(
+            mesh,
+            cam,
+            bx,
+            by,
+            badge_s,
+            archetype,
+            accent,
+            is_ult_ready_or_active,
+            false,
+            is_colosseum,
+        );
+        let nx = bx + badge_s + 10.0;
+        let nw = (ix + iw - 10.0 - nx).max(32.0);
+        let name_px = MeshBuilder::fit_screen_text_size(&label, nw, 2.3).clamp(1.2, 2.3);
+        mesh.push_screen_text(cam, &label, nx, by + 4.0, name_px, text_col, None);
+        let dmg_str = format!("DMG {:.0}", body.current_damage.round().max(0.0));
+        let dmg_px = MeshBuilder::fit_screen_text_size(&dmg_str, nw, 1.8).clamp(1.1, 1.8);
+        mesh.push_screen_text(
+            cam,
+            &dmg_str,
+            nx,
+            by + badge_s - dmg_px * 7.0 - 2.0,
+            dmg_px,
+            if is_colosseum {
+                BRONZE_BORDER
+            } else {
+                ON_SURFACE_MUTED
+            },
+            None,
+        );
+
+        let bar_x = ix + 12.0;
+        let bar_w = (iw - 24.0).max(30.0);
+        let hp_label_y = by + badge_s + 14.0;
+        mesh.push_screen_text(cam, "HP", bar_x, hp_label_y, 1.45, text_col, None);
+        let hp_y = hp_label_y + 16.0;
+        let hp_h = 24.0_f32;
+        if is_colosseum {
+            let (fill_color, hi_color) = colosseum_hp_bar_colors(body.eliminated, hp_ratio);
+            draw_colosseum_gauge_bar(
+                mesh,
+                cam,
+                GaugeBarStyle {
+                    x: bar_x,
+                    y: hp_y,
+                    w: bar_w,
+                    h: hp_h,
+                    ratio: hp_ratio,
+                    fill_color,
+                    highlight_color: hi_color,
+                    active_ring: None,
+                    leading_sheen: None,
+                },
+            );
+        } else {
+            mesh.push_screen_rect(cam, bar_x, hp_y, bar_w, hp_h, NEUTRAL);
+            let fill_col = if hp_ratio > 0.60 {
+                SUCCESS
+            } else if hp_ratio >= 0.30 {
+                PRIMARY
+            } else {
+                ERROR
+            };
+            mesh.push_screen_rect(cam, bar_x, hp_y, bar_w * hp_ratio, hp_h, fill_col);
+        }
+        let hp_px = MeshBuilder::fit_screen_text_size(&hp_str, bar_w - 8.0, 1.8).clamp(1.1, 1.8);
+        mesh.push_screen_text_centered(
+            cam,
+            &hp_str,
+            bar_x + bar_w * 0.5,
+            hp_y + (hp_h - hp_px * 7.0) * 0.5,
+            hp_px,
+            TEXT_CREAM_LIGHT,
+            Some(ARENA_INK_OUTLINE),
+        );
+
+        if body.ultimate_enabled {
+            let ult_label_y = hp_y + hp_h + 14.0;
+            let ult_status = if body.ultimate_active_ticks > 0 {
+                "ULT ACTIVE"
+            } else if body.ultimate_gauge >= 99.5 {
+                "ULT READY"
+            } else {
+                "ULT"
+            };
+            mesh.push_screen_text(
+                cam,
+                ult_status,
+                bar_x,
+                ult_label_y,
+                1.4,
+                if is_ult_ready_or_active {
+                    BADGE_ELIM_RED
+                } else {
+                    text_col
+                },
+                None,
+            );
+            let ult_y = ult_label_y + 16.0;
+            let ult_h = 18.0_f32;
+            let ult_ratio = if body.ultimate_active_ticks > 0 {
+                if body.ultimate_duration_ticks > 0 {
+                    (body.ultimate_active_ticks as f32 / body.ultimate_duration_ticks as f32)
+                        .clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            } else {
+                (body.ultimate_gauge / 100.0).clamp(0.0, 1.0)
+            };
+            if is_colosseum {
+                draw_colosseum_gauge_bar(
+                    mesh,
+                    cam,
+                    GaugeBarStyle {
+                        x: bar_x,
+                        y: ult_y,
+                        w: bar_w,
+                        h: ult_h,
+                        ratio: ult_ratio,
+                        fill_color: if is_ult_ready_or_active {
+                            ARENA_IMPACT_SPARK
+                        } else {
+                            HUD_ULT_FILL_BASE
+                        },
+                        highlight_color: HUD_ULT_HIGHLIGHT,
+                        active_ring: (body.ultimate_active_ticks > 0).then_some(accent),
+                        leading_sheen: Some(HUD_ULT_TIP_GLOW),
+                    },
+                );
+            } else {
+                mesh.push_screen_rect(cam, bar_x, ult_y, bar_w, ult_h, NEUTRAL);
+                mesh.push_screen_rect(cam, bar_x, ult_y, bar_w * ult_ratio, ult_h, PRIMARY);
+            }
+        }
+    } else {
+        // 16:9 horizontal mini-card (`360..420 px` wide x `118 px` tall).
+        let badge_s = 56.0_f32;
+        let bx = ix + 14.0;
+        let by = iy + (ih - badge_s) * 0.5;
+        draw_weapon_icon_badge_framed(
+            mesh,
+            cam,
+            bx,
+            by,
+            badge_s,
+            archetype,
+            accent,
+            is_ult_ready_or_active,
+            false,
+            is_colosseum,
+        );
+        let cx = bx + badge_s + 14.0;
+        let cr = ix + iw - 12.0;
+        let cw = (cr - cx).max(60.0);
+
+        let dmg_str = format!("DMG {:.0}", body.current_damage.round().max(0.0));
+        let dmg_px = 1.7_f32;
+        let dmg_w = MeshBuilder::screen_text_width(&dmg_str, dmg_px);
+        let name_px = MeshBuilder::fit_screen_text_size(&label, (cw - dmg_w - 10.0).max(40.0), 2.1)
+            .clamp(1.2, 2.1);
+        mesh.push_screen_text(cam, &label, cx, iy + 12.0, name_px, text_col, None);
+        mesh.push_screen_text(
+            cam,
+            &dmg_str,
+            cr - dmg_w,
+            iy + 14.0,
+            dmg_px,
+            if is_colosseum {
+                BRONZE_BORDER
+            } else {
+                ON_SURFACE_MUTED
+            },
+            None,
+        );
+
+        let hp_y = iy + 40.0;
+        let hp_h = 18.0_f32;
+        let hp_bar_w = draw_hud_hp_row_readout(mesh, cam, body, cr, cx, hp_y, hp_h, 1.5, text_col);
+        if is_colosseum {
+            let (fill_color, hi_color) = colosseum_hp_bar_colors(body.eliminated, hp_ratio);
+            draw_colosseum_gauge_bar(
+                mesh,
+                cam,
+                GaugeBarStyle {
+                    x: cx,
+                    y: hp_y,
+                    w: hp_bar_w,
+                    h: hp_h,
+                    ratio: hp_ratio,
+                    fill_color,
+                    highlight_color: hi_color,
+                    active_ring: None,
+                    leading_sheen: None,
+                },
+            );
+        } else {
+            mesh.push_screen_rect(cam, cx, hp_y, hp_bar_w, hp_h, NEUTRAL);
+            mesh.push_screen_rect(cam, cx, hp_y, hp_bar_w * hp_ratio, hp_h, SUCCESS);
+        }
+
+        if body.ultimate_enabled {
+            draw_ultimate_bar_row(
+                mesh,
+                cam,
+                body,
+                accent,
+                cx,
+                cx + 34.0,
+                iy + 68.0,
+                (cw - 34.0).max(30.0),
+                13.0,
+                1.35,
+                1.25,
+                is_colosseum,
+            );
+        }
+    }
+
+    // Eliminated state: dim card + bold dark-red `KO` seal strictly inside card bounds.
+    if body.eliminated {
+        mesh.push_screen_rect(cam, ix, iy, iw, ih, with_alpha(PARCHMENT_SHADOW, 0.58));
+        let stamp_w = (iw * 0.44).clamp(56.0, 108.0);
+        let stamp_h = (ih * 0.34).clamp(32.0, 46.0);
+        let sx = ix + (iw - stamp_w) * 0.5;
+        let sy = iy + (ih - stamp_h) * 0.5;
+        mesh.push_screen_rect(
+            cam,
+            sx - 3.0,
+            sy - 3.0,
+            stamp_w + 6.0,
+            stamp_h + 6.0,
+            ARENA_INK_OUTLINE,
+        );
+        mesh.push_screen_rect(
+            cam,
+            sx - 1.5,
+            sy - 1.5,
+            stamp_w + 3.0,
+            stamp_h + 3.0,
+            GOLD_ACCENT,
+        );
+        mesh.push_screen_rect(cam, sx, sy, stamp_w, stamp_h, BADGE_ELIM_RED);
+        let ko_px = MeshBuilder::fit_screen_text_size("KO", stamp_w - 14.0, 3.4).clamp(2.0, 3.4);
+        mesh.push_screen_text_centered(
+            cam,
+            "KO",
+            sx + stamp_w * 0.5,
+            sy + (stamp_h - ko_px * 7.0) * 0.5,
+            ko_px,
+            TEXT_CREAM_LIGHT,
+            Some(ARENA_INK_OUTLINE),
+        );
+    }
+}
+
+/// Draws the centered KO victory overlay banner (`KO!` + `BOSS VICTORY!` / `RAIDERS WIN!`).
+#[allow(clippy::too_many_arguments)]
+fn draw_raid_ko_banner(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+    banner: &str,
+    is_colosseum: bool,
+) {
+    let w = cam.width_px;
+    let winner_line = resolve_winner_callout_line(contestant_map, snapshot);
+    let is_vertical = cam.aspect == crate::AspectRatio::Vertical9x16;
+    let banner_h = match (is_vertical, winner_line.is_some()) {
+        (true, true) => 176.0_f32,
+        (true, false) => 140.0_f32,
+        (false, true) => 156.0_f32,
+        (false, false) => 120.0_f32,
+    };
+    let by = cam.screen_center_px[1] - banner_h * 0.5;
+    mesh.push_screen_rect(
+        cam,
+        0.0,
+        by,
+        w,
+        banner_h,
+        with_alpha(
+            if is_colosseum {
+                PARCHMENT_SHADOW
+            } else {
+                ARENA_INK_OUTLINE
+            },
+            0.86,
+        ),
+    );
+    let ko_rail = if is_colosseum { GOLD_ACCENT } else { PRIMARY };
+    mesh.push_screen_rect(cam, 0.0, by, w, 4.0, ko_rail);
+    mesh.push_screen_rect(cam, 0.0, by + banner_h - 4.0, w, 4.0, ko_rail);
+    if let Some(win_text) = winner_line {
+        let ko_px = if is_vertical { 10.0_f32 } else { 9.0_f32 };
+        mesh.push_screen_text_centered(
+            cam,
+            banner,
+            w * 0.5,
+            by + 18.0,
+            ko_px,
+            if is_colosseum {
+                GOLD_ACCENT
+            } else {
+                PRIMARY_HOVER
+            },
+            Some(ARENA_INK_OUTLINE),
+        );
+        let win_px = MeshBuilder::fit_screen_text_size(
+            &win_text,
+            w - if is_vertical { 96.0 } else { 160.0 },
+            if is_vertical { 5.0 } else { 4.6 },
+        );
+        mesh.push_screen_text_centered(
+            cam,
+            &win_text,
+            w * 0.5,
+            by + if is_vertical { 106.0 } else { 96.0 },
+            win_px,
+            if is_colosseum {
+                TEXT_CREAM_LIGHT
+            } else {
+                ON_SURFACE
+            },
+            Some(ARENA_INK_OUTLINE),
+        );
+    } else {
+        let ko_px = if is_vertical { 11.5_f32 } else { 10.0_f32 };
+        mesh.push_screen_text_centered(
+            cam,
+            banner,
+            w * 0.5,
+            by + (banner_h - ko_px * 7.0) * 0.5,
+            ko_px,
+            if is_colosseum {
+                GOLD_ACCENT
+            } else {
+                PRIMARY_HOVER
+            },
+            Some(ARENA_INK_OUTLINE),
+        );
+    }
+}
+
+/// Renders the `9:16` Boss Raid Shorts HUD (`1080x1920`):
+/// - Boss HP Bar (full width): `x = 36..=1044`, `y = 204..=372`
+/// - Boss Ult / Phase 2 Banner slot: `x = 36..=1044`, `y = 378..=432`
+/// - Playable Arena: `y = 438..=1268`
+/// - Raider Squad strip (2–4 mini cards): `x = 36..=900`, `y = 1276..=1476`
+///   (strictly clear of `YouTube` Shorts right buttons `x >= 910` and bottom safe zone `y >= 1498`).
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss
+)]
+fn draw_hud_raid_9x16(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+    theme: RenderTheme,
+    match_banner: Option<&str>,
+    hook_callout: Option<HookCalloutOverlay<'_>>,
+) {
+    let Some((boss, raiders)) = split_raid_bodies(snapshot, contestant_map) else {
+        return;
+    };
+    let w = cam.width_px;
+    let is_colosseum = theme == RenderTheme::Colosseum;
+    let orb_palettes = resolve_scene_orb_palettes(snapshot, contestant_map);
+    let boss_cfg = contestant_map.get(boss.id.as_str()).copied();
+    let boss_accent = orb_palettes
+        .get(boss.id.as_str())
+        .map_or(GOLD_ACCENT, |p| if is_colosseum { p.hud } else { p.ring });
+    let boss_archetype = boss_cfg.map_or(WeaponArchetype::BattleAxe, |c| c.weapon.archetype);
+    let boss_name = boss_cfg
+        .map_or(boss.id.as_str(), |c| c.weapon.display_name.as_str())
+        .to_ascii_uppercase();
+    let alive_raiders = raiders.iter().filter(|r| !r.eliminated).count();
+
+    // 0. Optional top banner above Boss HP bar (`y = 156..=192`).
+    if let Some(banner_text) = match_banner {
+        let sx = 36.0_f32;
+        let sw = w - 72.0;
+        let sy = 156.0_f32;
+        let sh = 34.0_f32;
+        mesh.push_screen_rect(cam, sx - 2.0, sy - 2.0, sw + 4.0, sh + 4.0, GOLD_ACCENT);
+        mesh.push_screen_rect(
+            cam,
+            sx,
+            sy,
+            sw,
+            sh,
+            if is_colosseum {
+                BG_SANDSTONE_DARK
+            } else {
+                SURFACE_ELEVATED
+            },
+        );
+        let b_px = MeshBuilder::fit_screen_text_size(banner_text, sw - 28.0, 2.3);
+        mesh.push_screen_text_centered(
+            cam,
+            banner_text,
+            w * 0.5,
+            sy + (sh - b_px * 7.0) * 0.5,
+            b_px,
+            GOLD_ACCENT,
+            Some(PARCHMENT_SHADOW),
+        );
+    }
+
+    // 1. Full-width Boss HP Card (`x = 36..=1044`, `y = 204..=372`, `w = 1008`, `h = 168`).
+    let card_x = 42.0_f32;
+    let card_y = 210.0_f32;
+    let card_w = 996.0_f32;
+    let card_h = 156.0_f32;
+    if is_colosseum {
+        draw_parchment_card_frame(
+            mesh,
+            cam,
+            ParchmentFrameSpec {
+                x: card_x,
+                y: card_y,
+                w: card_w,
+                h: card_h,
+                outer_ink: 2.0,
+                gold_rim_w: 2.0,
+                trim: 3.5,
+                outer_side_trim: 8.0,
+                outer_side_right: false,
+                inner_ink: 1.5,
+                rule_inset: 3.5,
+                rivet_arm: 18.0,
+                rivet_thick: 6.0,
+                rivet_overhang: 1.5,
+                shadow_offset: [4.0, 4.0],
+                trim_color: if boss.enraged {
+                    BADGE_ELIM_RED
+                } else {
+                    boss_accent
+                },
+                gold_rim_color: GOLD_ACCENT,
+                alpha: 1.0,
+            },
+        );
+    } else {
+        mesh.push_screen_rect(
+            cam,
+            card_x - 2.0,
+            card_y - 2.0,
+            card_w + 4.0,
+            card_h + 4.0,
+            GOLD_ACCENT,
+        );
+        mesh.push_screen_rect(cam, card_x, card_y, card_w, card_h, SURFACE_ELEVATED);
+        mesh.push_screen_rect(cam, card_x, card_y, 10.0, card_h, boss_accent);
+    }
+
+    let badge_s = 74.0_f32;
+    let badge_x = card_x + 22.0;
+    let badge_y = card_y + 44.0;
+    let is_boss_ult_hl =
+        boss.ultimate_enabled && (boss.ultimate_active_ticks > 0 || boss.ultimate_gauge >= 99.5);
+    draw_weapon_icon_badge_framed(
+        mesh,
+        cam,
+        badge_x,
+        badge_y,
+        badge_s,
+        boss_archetype,
+        boss_accent,
+        is_boss_ult_hl,
+        false,
+        is_colosseum,
+    );
+    draw_mini_screen_crown(
+        mesh,
+        cam,
+        badge_x + badge_s * 0.5,
+        card_y + 12.0,
+        46.0,
+        24.0,
+        boss.enraged,
+    );
+
+    let cx = badge_x + badge_s + 20.0;
+    let cr = card_x + card_w - 20.0;
+    let cw = (cr - cx).max(160.0);
+    let readout = format_passive_hud_readout(boss, boss_cfg, fx);
+    let name_col = if is_colosseum {
+        TEXT_DARK_CHARCOAL
+    } else {
+        ON_SURFACE
+    };
+
+    // Row 1: `RAID BOSS - <NAME>` + optional `PHASE 2` pill + right-aligned `DMG <n>`.
+    let title_str = format!("BOSS - {boss_name}");
+    let dmg_px = 2.4_f32;
+    let dmg_w = MeshBuilder::screen_text_width(&readout.dmg_label, dmg_px);
+    let phase_pill_w = if boss.enraged { 132.0_f32 } else { 0.0 };
+    let title_max_w = (cw - dmg_w - phase_pill_w - 26.0).max(120.0);
+    let title_px = MeshBuilder::fit_screen_text_size(&title_str, title_max_w, 3.1).clamp(1.8, 3.1);
+    mesh.push_screen_text(cam, &title_str, cx, card_y + 16.0, title_px, name_col, None);
+    if boss.enraged {
+        let px = cr - dmg_w - phase_pill_w - 14.0;
+        let py = card_y + 14.0;
+        let ph = 26.0_f32;
+        mesh.push_screen_rect(
+            cam,
+            px - 1.5,
+            py - 1.5,
+            phase_pill_w + 3.0,
+            ph + 3.0,
+            GOLD_ACCENT,
+        );
+        mesh.push_screen_rect(cam, px, py, phase_pill_w, ph, BADGE_ELIM_RED);
+        mesh.push_screen_text_centered(
+            cam,
+            "PHASE 2",
+            px + phase_pill_w * 0.5,
+            py + 6.0,
+            2.0,
+            TEXT_CREAM_LIGHT,
+            Some(ARENA_INK_OUTLINE),
+        );
+    }
+    mesh.push_screen_text(
+        cam,
+        &readout.dmg_label,
+        cr - dmg_w,
+        card_y + 18.0,
+        dmg_px,
+        if is_colosseum {
+            BRONZE_BORDER
+        } else {
+            ON_SURFACE_MUTED
+        },
+        None,
+    );
+
+    // Row 2: `[PASSIVE]` value (left) + live timer & clash stats (right).
+    let row2_y = card_y + 48.0;
+    let passive_str = format!("PASSIVE: {}", readout.passive_value);
+    let stats_str = format!(
+        "T {:.1}S | P {} | H {}",
+        snapshot.elapsed_secs, snapshot.stats.total_parries, snapshot.stats.total_impacts
+    );
+    let stats_px = 1.9_f32;
+    let stats_w = MeshBuilder::screen_text_width(&stats_str, stats_px);
+    let passive_px =
+        MeshBuilder::fit_screen_text_size(&passive_str, (cw - stats_w - 18.0).max(80.0), 2.0);
+    mesh.push_screen_text(
+        cam,
+        &passive_str,
+        cx,
+        row2_y,
+        passive_px,
+        if is_colosseum {
+            BRONZE_BORDER
+        } else {
+            PRIMARY_HOVER
+        },
+        None,
+    );
+    mesh.push_screen_text(
+        cam,
+        &stats_str,
+        cr - stats_w,
+        row2_y,
+        stats_px,
+        name_col,
+        None,
+    );
+
+    // Row 3: Full-width Boss HP Bar (`h = 26 px`) + right-aligned `cur/max`.
+    let hp_y = card_y + 76.0;
+    let hp_h = 26.0_f32;
+    let hp_ratio = if boss.eliminated || boss.max_hp <= 0.0 {
+        0.0
+    } else {
+        (boss.hp / boss.max_hp).clamp(0.0, 1.0)
+    };
+    mesh.push_screen_text(cam, "HP", cx, hp_y + 5.0, 2.2, name_col, None);
+    let bar_x = cx + 48.0;
+    let hp_bar_w = draw_hud_hp_row_readout(mesh, cam, boss, cr, bar_x, hp_y, hp_h, 2.2, name_col);
+    if is_colosseum {
+        let (fill_color, hi_color) = colosseum_hp_bar_colors(boss.eliminated, hp_ratio);
+        draw_colosseum_gauge_bar(
+            mesh,
+            cam,
+            GaugeBarStyle {
+                x: bar_x,
+                y: hp_y,
+                w: hp_bar_w,
+                h: hp_h,
+                ratio: hp_ratio,
+                fill_color,
+                highlight_color: hi_color,
+                active_ring: boss.enraged.then_some(BADGE_ELIM_RED),
+                leading_sheen: None,
+            },
+        );
+    } else {
+        mesh.push_screen_rect(cam, bar_x, hp_y, hp_bar_w, hp_h, NEUTRAL);
+        mesh.push_screen_rect(cam, bar_x, hp_y, hp_bar_w * hp_ratio, hp_h, ERROR);
+    }
+
+    // Row 4: Boss `ULT` bar (`h = 20 px`) when enabled.
+    if boss.ultimate_enabled {
+        draw_ultimate_bar_row(
+            mesh,
+            cam,
+            boss,
+            boss_accent,
+            cx,
+            bar_x,
+            card_y + 114.0,
+            (cr - bar_x).max(80.0),
+            20.0,
+            2.1,
+            1.9,
+            is_colosseum,
+        );
+    }
+
+    // 2. Boss Ult / Phase 2 / Squad Status Banner Slot (`x = 36..=1044`, `y = 378..=432`).
+    let slot_x = 36.0_f32;
+    let slot_y = 378.0_f32;
+    let slot_w = 1008.0_f32;
+    let slot_h = 54.0_f32;
+    let (slot_border, slot_bg, slot_text, slot_text_col) = if boss.ultimate_active_ticks > 0 {
+        let (headline, effect) = format_ultimate_banner_lines(boss_cfg);
+        (
+            GOLD_ACCENT,
+            BG_SANDSTONE_DARK,
+            format!("{headline} - {effect}"),
+            GOLD_ACCENT,
+        )
+    } else if boss.enraged {
+        (
+            GOLD_ACCENT,
+            BADGE_ELIM_RED,
+            format!(
+                "PHASE 2 ENRAGED!   |   RAIDERS ALIVE: {alive_raiders}/{}",
+                raiders.len()
+            ),
+            TEXT_CREAM_LIGHT,
+        )
+    } else {
+        (
+            HUD_BRONZE_MID,
+            if is_colosseum {
+                BG_SANDSTONE_DARK
+            } else {
+                SURFACE_ELEVATED
+            },
+            format!(
+                "BOSS RAID   |   RAIDERS ALIVE: {alive_raiders}/{}",
+                raiders.len()
+            ),
+            if is_colosseum {
+                TEXT_CREAM_LIGHT
+            } else {
+                ON_SURFACE
+            },
+        )
+    };
+    mesh.push_screen_rect(cam, slot_x, slot_y, slot_w, slot_h, ARENA_INK_OUTLINE);
+    mesh.push_screen_rect(
+        cam,
+        slot_x + 2.0,
+        slot_y + 2.0,
+        slot_w - 4.0,
+        slot_h - 4.0,
+        slot_border,
+    );
+    mesh.push_screen_rect(
+        cam,
+        slot_x + 5.0,
+        slot_y + 5.0,
+        slot_w - 10.0,
+        slot_h - 10.0,
+        slot_bg,
+    );
+    let banner_font_px = MeshBuilder::fit_screen_text_size(&slot_text, slot_w - 36.0, 2.8);
+    mesh.push_screen_text_centered(
+        cam,
+        &slot_text,
+        slot_x + slot_w * 0.5,
+        slot_y + (slot_h - banner_font_px * 7.0) * 0.5,
+        banner_font_px,
+        slot_text_col,
+        Some(ARENA_INK_OUTLINE),
+    );
+
+    // 3. Raider Squad Mini-Cards (`x = 36..=900`, `y = 1276..=1476` — 100% Shorts safe-zone compliant!).
+    let r_count = raiders.len().max(1);
+    let strip_left = 36.0_f32;
+    let strip_right = 900.0_f32;
+    let strip_top = 1276.0_f32;
+    let strip_h = 200.0_f32;
+    let gap = 10.0_f32;
+    let card_each_w = ((strip_right - strip_left) - gap * ((r_count.saturating_sub(1)) as f32))
+        / (r_count as f32);
+    for (idx, raider) in raiders.iter().enumerate() {
+        let rx = strip_left + (idx as f32) * (card_each_w + gap);
+        let r_cfg = contestant_map.get(raider.id.as_str()).copied();
+        let r_accent = orb_palettes
+            .get(raider.id.as_str())
+            .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| {
+                if is_colosseum { p.hud } else { p.ring }
+            });
+        draw_raid_raider_mini_card(
+            mesh,
+            cam,
+            raider,
+            r_cfg,
+            r_accent,
+            rx,
+            strip_top,
+            card_each_w,
+            strip_h,
+            is_colosseum,
+            true,
+        );
+    }
+
+    // 4. Optional hook callout & KO victory overlay.
+    if let Some(overlay) = hook_callout {
+        draw_hook_callout_plaque(mesh, cam, theme, overlay, -68.0);
+    }
+    if let Some(banner) = &fx.ko_banner {
+        draw_raid_ko_banner(mesh, cam, contestant_map, snapshot, banner, is_colosseum);
+    }
+}
+
+/// Renders the `16:9` Boss Raid Long-Form HUD (`1920x1080`):
+/// - Optional Wave Banner: `y = 0..=34`
+/// - Boss HP Bar (full width): `x = 120..=1800`, `y = 38..=138`
+/// - Playable Arena: `y = 148..=922`
+/// - Raider Squad strip (2–4 mini cards, centered): `y = 930..=1066`.
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss
+)]
+fn draw_hud_raid_16x9(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+    theme: RenderTheme,
+    match_banner: Option<&str>,
+    hook_callout: Option<HookCalloutOverlay<'_>>,
+) {
+    let Some((boss, raiders)) = split_raid_bodies(snapshot, contestant_map) else {
+        return;
+    };
+    let w = cam.width_px;
+    let is_colosseum = theme == RenderTheme::Colosseum;
+    let orb_palettes = resolve_scene_orb_palettes(snapshot, contestant_map);
+    let boss_cfg = contestant_map.get(boss.id.as_str()).copied();
+    let boss_accent = orb_palettes
+        .get(boss.id.as_str())
+        .map_or(GOLD_ACCENT, |p| if is_colosseum { p.hud } else { p.ring });
+    let boss_archetype = boss_cfg.map_or(WeaponArchetype::BattleAxe, |c| c.weapon.archetype);
+    let boss_name = boss_cfg
+        .map_or(boss.id.as_str(), |c| c.weapon.display_name.as_str())
+        .to_ascii_uppercase();
+    let alive_raiders = raiders.iter().filter(|r| !r.eliminated).count();
+
+    // 0. Optional Wave Header Banner (`y = 0..=34`).
+    if let Some(banner_text) = match_banner {
+        mesh.push_screen_rect(
+            cam,
+            0.0,
+            0.0,
+            w,
+            34.0,
+            if is_colosseum {
+                BG_SANDSTONE_DARK
+            } else {
+                SURFACE_ELEVATED
+            },
+        );
+        mesh.push_screen_rect(cam, 0.0, 31.5, w, 2.5, GOLD_ACCENT);
+        let text_px = MeshBuilder::fit_screen_text_size(banner_text, w - 120.0, 2.6);
+        mesh.push_screen_text_centered(
+            cam,
+            banner_text,
+            w * 0.5,
+            (32.0 - text_px * 7.0) * 0.5,
+            text_px,
+            GOLD_ACCENT,
+            Some(PARCHMENT_SHADOW),
+        );
+    }
+
+    // 1. Full-width Boss HP Card (`x = 120..=1800`, `y = 38..=138`, `w = 1680`, `h = 100`).
+    let card_x = 126.0_f32;
+    let card_y = 42.0_f32;
+    let card_w = 1668.0_f32;
+    let card_h = 92.0_f32;
+    if is_colosseum {
+        draw_parchment_card_frame(
+            mesh,
+            cam,
+            ParchmentFrameSpec {
+                x: card_x,
+                y: card_y,
+                w: card_w,
+                h: card_h,
+                outer_ink: 1.5,
+                gold_rim_w: 2.0,
+                trim: 2.5,
+                outer_side_trim: 6.0,
+                outer_side_right: false,
+                inner_ink: 1.0,
+                rule_inset: 0.0,
+                rivet_arm: 14.0,
+                rivet_thick: 4.5,
+                rivet_overhang: 1.0,
+                shadow_offset: [3.0, 3.0],
+                trim_color: if boss.enraged {
+                    BADGE_ELIM_RED
+                } else {
+                    boss_accent
+                },
+                gold_rim_color: GOLD_ACCENT,
+                alpha: 1.0,
+            },
+        );
+    } else {
+        mesh.push_screen_rect(cam, card_x, card_y, card_w, card_h, SURFACE_PANEL);
+        mesh.push_screen_rect(cam, card_x, card_y, 8.0, card_h, boss_accent);
+    }
+
+    let badge_s = 54.0_f32;
+    let badge_x = card_x + 18.0;
+    let badge_y = card_y + 28.0;
+    let is_boss_ult_hl =
+        boss.ultimate_enabled && (boss.ultimate_active_ticks > 0 || boss.ultimate_gauge >= 99.5);
+    draw_weapon_icon_badge_framed(
+        mesh,
+        cam,
+        badge_x,
+        badge_y,
+        badge_s,
+        boss_archetype,
+        boss_accent,
+        is_boss_ult_hl,
+        false,
+        is_colosseum,
+    );
+    draw_mini_screen_crown(
+        mesh,
+        cam,
+        badge_x + badge_s * 0.5,
+        card_y + 5.0,
+        36.0,
+        19.0,
+        boss.enraged,
+    );
+
+    let cx = badge_x + badge_s + 18.0;
+    let cr = card_x + card_w - 18.0;
+    let readout = format_passive_hud_readout(boss, boss_cfg, fx);
+    let name_col = if is_colosseum {
+        TEXT_DARK_CHARCOAL
+    } else {
+        ON_SURFACE
+    };
+
+    // Row 1: `RAID BOSS - <NAME>` + optional `PHASE 2 ENRAGED` pill + stats summary on right.
+    let title_str = format!(
+        "RAID BOSS - {boss_name}   ({} | {})",
+        readout.dmg_label, readout.passive_value
+    );
+    let stats_str = format!(
+        "RAIDERS {alive_raiders}/{}  |  TIME {:.1}S  |  PARRY {}  |  HITS {}",
+        raiders.len(),
+        snapshot.elapsed_secs,
+        snapshot.stats.total_parries,
+        snapshot.stats.total_impacts
+    );
+    let stats_px = 1.9_f32;
+    let stats_w = MeshBuilder::screen_text_width(&stats_str, stats_px);
+    let phase_pill_w = if boss.enraged { 172.0_f32 } else { 0.0 };
+    let title_px = MeshBuilder::fit_screen_text_size(
+        &title_str,
+        (cr - cx - stats_w - phase_pill_w - 30.0).max(200.0),
+        2.4,
+    );
+    mesh.push_screen_text(cam, &title_str, cx, card_y + 9.0, title_px, name_col, None);
+    if boss.enraged {
+        let px = cr - stats_w - phase_pill_w - 16.0;
+        let py = card_y + 7.0;
+        let ph = 22.0_f32;
+        mesh.push_screen_rect(
+            cam,
+            px - 1.5,
+            py - 1.5,
+            phase_pill_w + 3.0,
+            ph + 3.0,
+            GOLD_ACCENT,
+        );
+        mesh.push_screen_rect(cam, px, py, phase_pill_w, ph, BADGE_ELIM_RED);
+        mesh.push_screen_text_centered(
+            cam,
+            "PHASE 2 ENRAGED",
+            px + phase_pill_w * 0.5,
+            py + 5.0,
+            1.65,
+            TEXT_CREAM_LIGHT,
+            Some(ARENA_INK_OUTLINE),
+        );
+    }
+    mesh.push_screen_text(
+        cam,
+        &stats_str,
+        cr - stats_w,
+        card_y + 11.0,
+        stats_px,
+        name_col,
+        None,
+    );
+
+    // Row 2: Full-width Boss HP Bar (`h = 22 px`) + right-aligned `cur/max`.
+    let hp_y = card_y + 36.0;
+    let hp_h = 22.0_f32;
+    let hp_ratio = if boss.eliminated || boss.max_hp <= 0.0 {
+        0.0
+    } else {
+        (boss.hp / boss.max_hp).clamp(0.0, 1.0)
+    };
+    mesh.push_screen_text(cam, "HP", cx, hp_y + 4.0, 1.9, name_col, None);
+    let bar_x = cx + 44.0;
+    let hp_bar_w = draw_hud_hp_row_readout(mesh, cam, boss, cr, bar_x, hp_y, hp_h, 1.95, name_col);
+    if is_colosseum {
+        let (fill_color, hi_color) = colosseum_hp_bar_colors(boss.eliminated, hp_ratio);
+        draw_colosseum_gauge_bar(
+            mesh,
+            cam,
+            GaugeBarStyle {
+                x: bar_x,
+                y: hp_y,
+                w: hp_bar_w,
+                h: hp_h,
+                ratio: hp_ratio,
+                fill_color,
+                highlight_color: hi_color,
+                active_ring: boss.enraged.then_some(BADGE_ELIM_RED),
+                leading_sheen: None,
+            },
+        );
+    } else {
+        mesh.push_screen_rect(cam, bar_x, hp_y, hp_bar_w, hp_h, NEUTRAL);
+        mesh.push_screen_rect(cam, bar_x, hp_y, hp_bar_w * hp_ratio, hp_h, ERROR);
+    }
+
+    // Row 3: Boss `ULT` bar (`h = 16 px`) + active skill readout on right when enabled.
+    if boss.ultimate_enabled {
+        let ult_y = card_y + 66.0;
+        let ult_h = 16.0_f32;
+        let ult_bar_w = if boss.ultimate_active_ticks > 0 {
+            let (headline, effect) = format_ultimate_banner_lines(boss_cfg);
+            let active_str = format!("{headline} - {effect}");
+            let a_px = MeshBuilder::fit_screen_text_size(&active_str, 520.0, 1.8);
+            let a_w = MeshBuilder::screen_text_width(&active_str, a_px);
+            mesh.push_screen_text(
+                cam,
+                &active_str,
+                cr - a_w,
+                ult_y + (ult_h - a_px * 7.0) * 0.5,
+                a_px,
+                BADGE_ELIM_RED,
+                None,
+            );
+            (cr - bar_x - a_w - 18.0).max(160.0)
+        } else {
+            (cr - bar_x).max(160.0)
+        };
+        draw_ultimate_bar_row(
+            mesh,
+            cam,
+            boss,
+            boss_accent,
+            cx,
+            bar_x,
+            ult_y,
+            ult_bar_w,
+            ult_h,
+            1.75,
+            1.65,
+            is_colosseum,
+        );
+    }
+
+    // 2. Centered Bottom Raider Squad Mini-Cards (`y = 930..=1066`, `h = 136`).
+    let r_count = raiders.len().max(1);
+    let gap = 20.0_f32;
+    let card_each_w = if r_count <= 3 { 410.0_f32 } else { 386.0_f32 };
+    let total_strip_w = card_each_w * (r_count as f32) + gap * ((r_count.saturating_sub(1)) as f32);
+    let strip_left = (w - total_strip_w) * 0.5;
+    let strip_top = 932.0_f32;
+    let strip_h = 132.0_f32;
+    for (idx, raider) in raiders.iter().enumerate() {
+        let rx = strip_left + (idx as f32) * (card_each_w + gap);
+        let r_cfg = contestant_map.get(raider.id.as_str()).copied();
+        let r_accent = orb_palettes
+            .get(raider.id.as_str())
+            .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| {
+                if is_colosseum { p.hud } else { p.ring }
+            });
+        draw_raid_raider_mini_card(
+            mesh,
+            cam,
+            raider,
+            r_cfg,
+            r_accent,
+            rx,
+            strip_top,
+            card_each_w,
+            strip_h,
+            is_colosseum,
+            false,
+        );
+    }
+
+    // 3. Optional hook callout & KO victory overlay.
+    if let Some(overlay) = hook_callout {
+        draw_hook_callout_plaque(mesh, cam, theme, overlay, 26.0);
+    }
+    if let Some(banner) = &fx.ko_banner {
+        draw_raid_ko_banner(mesh, cam, contestant_map, snapshot, banner, is_colosseum);
     }
 }
 
@@ -4292,6 +5685,17 @@ fn resolve_winner_callout_line(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
 ) -> Option<String> {
+    if is_raid_layout_map(contestant_map, snapshot)
+        && let Some(winning_team) = snapshot.stats.winning_team
+    {
+        return Some(if winning_team == BOSS_TEAM_ID {
+            String::from("BOSS VICTORY!")
+        } else if winning_team == RAIDER_TEAM_ID {
+            String::from("RAIDERS WIN!")
+        } else {
+            format!("TEAM {winning_team} WINS!")
+        });
+    }
     let winner_id = snapshot.stats.winner_id.as_deref()?;
     let display = contestant_map
         .get(winner_id)
@@ -5035,7 +6439,27 @@ fn build_matchup_title(
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     snapshot: &RenderSnapshot,
 ) -> String {
-    let names: Vec<String> = ordered_hud_bodies(snapshot, contestant_map)
+    let ordered = ordered_hud_bodies(snapshot, contestant_map);
+    if is_raid_layout_map(contestant_map, snapshot) {
+        let boss = ordered
+            .iter()
+            .copied()
+            .find(|b| b.role == FighterRole::RaidBoss || b.team_id == Some(BOSS_TEAM_ID))
+            .or_else(|| ordered.first().copied());
+        if let Some(boss_body) = boss {
+            let boss_name = contestant_map
+                .get(boss_body.id.as_str())
+                .map_or(boss_body.id.as_str(), |c| c.weapon.display_name.as_str())
+                .to_ascii_uppercase();
+            let raider_count = ordered
+                .iter()
+                .filter(|b| b.id != boss_body.id)
+                .count()
+                .max(1);
+            return format!("{boss_name} VS {raider_count} RAIDERS");
+        }
+    }
+    let names: Vec<String> = ordered
         .into_iter()
         .map(|b| {
             contestant_map

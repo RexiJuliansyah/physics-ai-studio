@@ -7,6 +7,30 @@ use sim_core::{ArenaConfig, PIXELS_PER_METER, PrefabKind, chamfered_square_world
 
 use crate::{AspectRatio, RenderConfig};
 
+/// Explicit vertical screen-space HUD clearance band (`top_y..=bottom_y` in pixels, `+Y` down)
+/// used to frame the playable arena cleanly between top and bottom HUD elements (e.g. Boss Raid).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudClearance {
+    /// Lowest Y pixel occupied by top HUD elements (arena top stays strictly below this).
+    pub top_y: f32,
+    /// Highest Y pixel occupied by bottom HUD elements (arena bottom stays strictly above this).
+    pub bottom_y: f32,
+}
+
+/// Vertical arena band for `9:16` Boss Raid Shorts (`1080x1920`), clear of top Boss HP bar
+/// (`y <= 432`) and bottom Raider Squad cards (`y >= 1276`).
+pub const RAID_9X16_CLEARANCE: HudClearance = HudClearance {
+    top_y: 438.0,
+    bottom_y: 1268.0,
+};
+
+/// Vertical arena band for `16:9` Boss Raid Long-Form (`1920x1080`), clear of top Boss HP bar
+/// (`y <= 138`) and bottom Raider Squad cards (`y >= 930`).
+pub const RAID_16X9_CLEARANCE: HudClearance = HudClearance {
+    top_y: 148.0,
+    bottom_y: 922.0,
+};
+
 /// Orthogonal 2D camera mapping `sim-core` world meters to pixel and WGPU NDC spaces.
 #[derive(Debug, Clone, Copy)]
 pub struct Camera2D {
@@ -57,6 +81,46 @@ impl Camera2D {
     #[must_use]
     pub fn fit_arena_with_banner(config: RenderConfig, arena: &ArenaConfig) -> Self {
         Self::fit_arena_inner(config, arena, true)
+    }
+
+    /// Constructs a proportional camera framing `arena` strictly inside `clearance.top_y..=bottom_y`
+    /// with safety margins for hitstop/impact camera shake (used by Boss Raid 16:9 and 9:16 HUDs).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn fit_arena_with_clearance(
+        config: RenderConfig,
+        arena: &ArenaConfig,
+        clearance: HudClearance,
+    ) -> Self {
+        let (w, h) = config.dimensions();
+        let width_px = w as f32;
+        let height_px = h as f32;
+        let (arena_width_m, arena_height_m) = arena_world_span_meters(arena);
+
+        let top = clearance.top_y.clamp(0.0, height_px * 0.5);
+        let bottom = clearance.bottom_y.clamp(top + 120.0, height_px);
+        let band_h = bottom - top;
+        let v_pad = 20.0_f32;
+        let viewport_height_px = (band_h - v_pad * 2.0).max(120.0);
+        let viewport_width_px = match config.aspect {
+            AspectRatio::Widescreen16x9 => width_px * 0.86,
+            AspectRatio::Vertical9x16 => width_px * 0.88,
+        };
+        let screen_center_px = [width_px * 0.5, f32::midpoint(top, bottom)];
+
+        let zoom_x = viewport_width_px / (arena_width_m.max(4.0) * PIXELS_PER_METER);
+        let zoom_y = viewport_height_px / (arena_height_m.max(4.0) * PIXELS_PER_METER);
+        let zoom = zoom_x.min(zoom_y).max(0.1);
+
+        Self {
+            width_px,
+            height_px,
+            screen_center_px,
+            center_meters: [0.0, 0.0],
+            zoom,
+            shake_offset_px: [0.0, 0.0],
+            aspect: config.aspect,
+        }
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -148,6 +212,31 @@ impl Camera2D {
         arena: &ArenaConfig,
         has_top_banner: bool,
     ) {
+        self.apply_impact_camera_with_clearance(
+            tick,
+            shake_intensity,
+            punch_px,
+            zoom_mult,
+            hitstop_active,
+            arena,
+            has_top_banner,
+            None,
+        );
+    }
+
+    /// Same as [`Self::apply_impact_camera`] with an optional custom vertical [`HudClearance`] band.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_impact_camera_with_clearance(
+        &mut self,
+        tick: u64,
+        shake_intensity: f32,
+        punch_px: [f32; 2],
+        zoom_mult: f32,
+        hitstop_active: bool,
+        arena: &ArenaConfig,
+        has_top_banner: bool,
+        clearance: Option<HudClearance>,
+    ) {
         let z = if zoom_mult.is_finite() {
             zoom_mult.clamp(1.0, 1.03)
         } else {
@@ -182,11 +271,15 @@ impl Camera2D {
 
         let (_, arena_h_m) = arena_world_span_meters(arena);
         let half_h_px = arena_h_m * 0.5 * self.effective_ppm();
-        let (top_limit, bottom_limit) = match self.aspect {
-            AspectRatio::Vertical9x16 if has_chamfered_square(arena) => (516.0, 1400.0),
-            AspectRatio::Vertical9x16 => (450.0, 1400.0),
-            AspectRatio::Widescreen16x9 if has_top_banner => (150.0, self.height_px - 48.0),
-            AspectRatio::Widescreen16x9 => (118.0, self.height_px - 48.0),
+        let (top_limit, bottom_limit) = if let Some(c) = clearance {
+            (c.top_y + 4.0, c.bottom_y - 4.0)
+        } else {
+            match self.aspect {
+                AspectRatio::Vertical9x16 if has_chamfered_square(arena) => (516.0, 1400.0),
+                AspectRatio::Vertical9x16 => (450.0, 1400.0),
+                AspectRatio::Widescreen16x9 if has_top_banner => (150.0, self.height_px - 48.0),
+                AspectRatio::Widescreen16x9 => (118.0, self.height_px - 48.0),
+            }
         };
         let min_dy = top_limit - (self.screen_center_px[1] - half_h_px);
         let max_dy = bottom_limit - (self.screen_center_px[1] + half_h_px);

@@ -350,9 +350,9 @@ impl AudioTrack {
             }
         }
 
-        // If a KO blow occurred without a same-frame `Impact` (e.g. hazard/projectile/self-damage),
-        // still drop a tight KO impact punch on frame 0 of the pre-shatter freeze.
-        if tier == HitstopTier::Ko && !punch_emitted {
+        // If a KO or Mini-KO blow occurred without a same-frame `Impact` (e.g. hazard/projectile),
+        // still drop a tight impact punch on frame 0 of the pre-shatter freeze.
+        if matches!(tier, HitstopTier::Ko | HitstopTier::MiniKo) && !punch_emitted {
             let pan = events.first().map_or(0.0, |ev| match ev {
                 SimEvent::Impact { position, .. }
                 | SimEvent::ProjectileHit { position, .. }
@@ -363,16 +363,18 @@ impl AudioTrack {
                 }
                 _ => 0.0,
             });
+            let (pitch, intensity, gain) = if tier == HitstopTier::Ko {
+                (0.94, 1.0, 0.58)
+            } else {
+                (1.0, 0.78, 0.46)
+            };
             let seed = event_seed(self.match_seed, frame_index, 0x4B4F_504E);
             self.play(
                 start,
                 Voice {
                     kind: SfxKind::ImpactPunch,
-                    params: SfxParams {
-                        pitch: 0.94,
-                        intensity: 1.0,
-                    },
-                    gain: 0.58,
+                    params: SfxParams { pitch, intensity },
+                    gain,
                     pan,
                     seed,
                     bus: Bus::Sfx,
@@ -464,6 +466,7 @@ impl AudioTrack {
                 };
                 let (punch_gain, punch_intensity, punch_pitch) = match effective_tier {
                     HitstopTier::Ko => (0.62_f32, 1.0_f32, 0.94_f32),
+                    HitstopTier::MiniKo => (0.50_f32, 0.80_f32, 0.98_f32),
                     HitstopTier::Heavy => (0.48_f32, 0.82_f32, 0.98_f32),
                     _ => (0.28_f32, 0.35_f32, 1.04_f32),
                 };
@@ -524,8 +527,13 @@ impl AudioTrack {
                 position,
                 ..
             } => {
-                if self.allow_event(SfxKind::KoFinish, runner_id, start) {
-                    out.push(sfx(SfxKind::KoFinish, 1.0, pan_of(*position, 0.5)));
+                let (kind, gain) = if tier == HitstopTier::MiniKo {
+                    (SfxKind::MiniKo, 0.85)
+                } else {
+                    (SfxKind::KoFinish, 1.0)
+                };
+                if self.allow_event(kind, runner_id, start) {
+                    out.push(sfx(kind, gain, pan_of(*position, 0.5)));
                 }
             }
             SimEvent::UltimateActivated {
@@ -540,8 +548,23 @@ impl AudioTrack {
                     });
                 }
             }
-            SimEvent::UltimateEnded { .. } | SimEvent::Healed { .. } | SimEvent::Enraged { .. } => {
+            SimEvent::Enraged {
+                runner_id,
+                position,
+                ..
+            } => {
+                let source = format!("{runner_id}#enrage");
+                if self.allow_event(SfxKind::UltimateTrigger, &source, start) {
+                    out.push(Voice {
+                        params: SfxParams {
+                            pitch: 0.86,
+                            intensity: 0.85,
+                        },
+                        ..sfx(SfxKind::UltimateTrigger, 0.65, pan_of(*position, 0.5))
+                    });
+                }
             }
+            SimEvent::UltimateEnded { .. } | SimEvent::Healed { .. } => {}
             SimEvent::ProjectileSpawned {
                 owner_id,
                 projectile_kind,

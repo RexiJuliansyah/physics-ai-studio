@@ -1,0 +1,952 @@
+//! Integration & regression tests for Phase 6C (`sim-render` Champion Boss Raid).
+//!
+//! Covers:
+//! - Mini-KO vs Final Cinematic KO classification, timeline split, FX callouts, and `SfxKind::MiniKo`
+//! - Multi-survivor `WinnerFollowThrough` for 2–4 surviving Raiders
+//! - `glyph_5x7` `>` / `<` rendering, Boss crown & Enrage visuals, and clone palette hue spread
+//! - 1v4 offscreen rendering in `16:9` and `9:16`, including strict `9:16` Shorts safe-zone guards
+//! - 16:9 Raid scenes (`RaidIntro`, `RaidSpotlight`, `RaidTransition`, `RaidFinale`) & concat `ffprobe`
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sim_core::{
+    ArenaPreset, BOSS_TEAM_ID, BodySnapshot, BossRaidConfig, CompiledMatch, ContestantConfig,
+    FighterOverride, FighterRole, MatchConfig, MatchStats, PhysicsProfile, RAIDER_TEAM_ID,
+    RaidCarryOverMode, RaidWaveConfig, RenderSnapshot, SeedHuntParams, SimEvent, SimulationWorld,
+    SurvivalHealMode, build_raid_wave_match, run_boss_raid_with_max_ticks, starter_weapon_catalog,
+};
+use sim_render::hitstop::{
+    HitstopTier, MINI_KO_HITSTOP_FRAMES, build_expanded_timeline, classify_tick_hitstop,
+};
+use sim_render::mesh::MeshBuilder;
+use sim_render::palette::{ON_SURFACE, orb_palette_hue_deg, resolve_contestant_orb_palettes};
+use sim_render::{
+    AnnouncerTrack, ArenaInteriorBounds, AspectRatio, AudioTrack, Camera2D, FxState,
+    OffscreenRenderer, RaidFinaleSceneSpec, RaidIntroSceneSpec, RaidSpotlightSceneSpec,
+    RaidTransitionSceneSpec, RenderConfig, RenderTheme, SceneAudioOptions, SfxKind,
+    WinnerFollowThrough, concat_segments_to_mp4, export_raid_finale_scene_to_mp4_with_frames,
+    export_raid_intro_scene_to_mp4_with_frames, export_raid_spotlight_scene_to_mp4_with_frames,
+    export_raid_transition_scene_to_mp4_with_frames, is_raid_layout, procedural_sfx::synthesize,
+    resolve_raid_spotlight_frames,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "sim_render_boss_raid_{tag}_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn preset_s7_boss_raid_config() -> BossRaidConfig {
+    let boss_overrides = FighterOverride {
+        size_scale: Some(1.30),
+        role_hp_mult: Some(3.60),
+        ult_gain_mult: Some(0.50),
+        passive_scaling_mult: Some(0.55),
+        damage_mult: Some(1.08),
+        enrage_hp_threshold: Some(0.50),
+        enrage_spin_mult: Some(1.10),
+        enrage_ult_gain_mult: Some(1.15),
+        ..FighterOverride::default()
+    };
+    BossRaidConfig {
+        title: String::from("SEASON 2 CHAMPION BOSS RAID"),
+        boss_weapon_id: String::from("executioner_axe"),
+        boss_base_overrides: boss_overrides,
+        raider_base_overrides: FighterOverride::default(),
+        arena: ArenaPreset::ChamferedSquare,
+        physics: PhysicsProfile::Bouncy,
+        ultimates: true,
+        raid_seed: 2026,
+        carry_over: RaidCarryOverMode::Survival {
+            heal_mode: SurvivalHealMode::PctMissingHp { pct: 0.30 },
+            carry_ult_gauge: false,
+            stop_on_boss_defeat: true,
+        },
+        waves: vec![
+            RaidWaveConfig {
+                label: String::from("W1"),
+                raider_weapon_ids: vec![
+                    String::from("colosseum_gladius"),
+                    String::from("primal_spear"),
+                ],
+                arena_scale: Some(1.00),
+                boss_overrides: None,
+                raider_overrides: None,
+            },
+            RaidWaveConfig {
+                label: String::from("W2"),
+                raider_weapon_ids: vec![String::from("demon_katana"), String::from("titan_bow")],
+                arena_scale: Some(1.00),
+                boss_overrides: None,
+                raider_overrides: None,
+            },
+            RaidWaveConfig {
+                label: String::from("W3"),
+                raider_weapon_ids: vec![
+                    String::from("aegis_shield"),
+                    String::from("arcane_wand"),
+                    String::from("dragon_slayer"),
+                ],
+                arena_scale: Some(1.15),
+                boss_overrides: None,
+                raider_overrides: None,
+            },
+            RaidWaveConfig {
+                label: String::from("W4"),
+                raider_weapon_ids: vec![
+                    String::from("demon_katana"),
+                    String::from("aegis_shield"),
+                    String::from("titan_bow"),
+                    String::from("arcane_wand"),
+                ],
+                arena_scale: Some(1.20),
+                boss_overrides: None,
+                raider_overrides: None,
+            },
+        ],
+        seed_overrides: BTreeMap::new(),
+        seed_hunt: SeedHuntParams::default(),
+    }
+}
+
+fn raid_1v4_match_config() -> Result<MatchConfig, Box<dyn std::error::Error>> {
+    let raid = preset_s7_boss_raid_config();
+    Ok(build_raid_wave_match(&raid, 3, 2026, None, None)?)
+}
+
+fn empty_snapshot(tick: u32, bodies: Vec<BodySnapshot>) -> RenderSnapshot {
+    RenderSnapshot {
+        tick: u64::from(tick),
+        elapsed_secs: f32::from(u16::try_from(tick).unwrap_or(0)) / 60.0,
+        hit_stop_ticks: 0,
+        bodies,
+        prefabs: Vec::new(),
+        projectiles: Vec::new(),
+        events: Vec::new(),
+        script_warnings: Vec::new(),
+        stats: MatchStats::default(),
+    }
+}
+
+fn mock_body(id: &str, team: u8, role: FighterRole, pos: [f32; 2], hp: f32) -> BodySnapshot {
+    BodySnapshot {
+        id: id.to_owned(),
+        position: pos,
+        velocity: [3.0, -2.0],
+        rotation_rad: 0.2,
+        angular_velocity: 4.0,
+        hp,
+        max_hp: 200.0,
+        eliminated: hp <= 0.0,
+        weapon_angle: 0.5,
+        weapon_scale: 1.0,
+        current_damage: 14.0,
+        stacks: 0,
+        ultimate_gauge: 40.0,
+        ultimate_active_ticks: 0,
+        ultimate_duration_ticks: 180,
+        ultimate_enabled: true,
+        damage_dealt: 0.0,
+        parry_count: 0,
+        ultimate_activations: 0,
+        team_id: Some(team),
+        role,
+        body_radius: if role == FighterRole::RaidBoss {
+            0.715
+        } else {
+            0.55
+        },
+        enraged: false,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mini_ko_is_separated_from_final_ko_in_hitstop_timeline_and_fx() -> TestResult {
+    let cfg = raid_1v4_match_config()?;
+
+    let s0 = empty_snapshot(
+        0,
+        vec![
+            mock_body(
+                "boss",
+                BOSS_TEAM_ID,
+                FighterRole::RaidBoss,
+                [-2.0, 0.0],
+                900.0,
+            ),
+            mock_body("r1", RAIDER_TEAM_ID, FighterRole::Raider, [2.0, 1.0], 5.0),
+            mock_body(
+                "r2",
+                RAIDER_TEAM_ID,
+                FighterRole::Raider,
+                [2.0, -1.0],
+                180.0,
+            ),
+        ],
+    );
+
+    let mut s1 = s0.clone();
+    s1.tick = 1;
+    s1.bodies[1].hp = 0.0;
+    s1.bodies[1].eliminated = true;
+    s1.stats.is_finished = false;
+    s1.events = vec![
+        SimEvent::Impact {
+            tick: 1,
+            attacker_id: String::from("boss"),
+            defender_id: String::from("r2"),
+            damage: 10.0,
+            position: [2.0, -1.0],
+        },
+        SimEvent::Impact {
+            tick: 1,
+            attacker_id: String::from("boss"),
+            defender_id: String::from("r1"),
+            damage: 28.0,
+            position: [2.0, 1.0],
+        },
+        SimEvent::Eliminated {
+            tick: 1,
+            runner_id: String::from("r1"),
+            killer_id: Some(String::from("boss")),
+            position: [2.0, 1.0],
+        },
+    ];
+
+    let mut s2 = s1.clone();
+    s2.tick = 2;
+    s2.bodies[0].hp = 440.0;
+    s2.bodies[0].enraged = true;
+    s2.events = vec![SimEvent::Enraged {
+        tick: 2,
+        runner_id: String::from("boss"),
+        hp_ratio: 0.48,
+        position: [-2.0, 0.0],
+    }];
+
+    let mut s3 = s2.clone();
+    s3.tick = 3;
+    s3.bodies[2].hp = 0.0;
+    s3.bodies[2].eliminated = true;
+    s3.stats.is_finished = true;
+    s3.stats.winner_id = Some(String::from("boss"));
+    s3.stats.winning_team = Some(BOSS_TEAM_ID);
+    s3.events = vec![
+        SimEvent::Impact {
+            tick: 3,
+            attacker_id: String::from("boss"),
+            defender_id: String::from("r2"),
+            damage: 32.0,
+            position: [2.0, -1.0],
+        },
+        SimEvent::Eliminated {
+            tick: 3,
+            runner_id: String::from("r2"),
+            killer_id: Some(String::from("boss")),
+            position: [2.0, -1.0],
+        },
+    ];
+
+    let trig_mini = classify_tick_hitstop(Some(&s0), &s1);
+    assert_eq!(trig_mini.tier, HitstopTier::MiniKo);
+    assert_eq!(trig_mini.victim_id.as_deref(), Some("r1"));
+    assert!(
+        (trig_mini.damage - 28.0).abs() < 1e-3,
+        "same_tick_impact must match defender_id == runner_id (expected 28.0, got {})",
+        trig_mini.damage
+    );
+
+    let trig_final = classify_tick_hitstop(Some(&s2), &s3);
+    assert_eq!(trig_final.tier, HitstopTier::Ko);
+
+    let timeline = build_expanded_timeline(
+        &[s0.clone(), s1.clone(), s2.clone(), s3.clone()],
+        0,
+        Some(3),
+    );
+    let e1 = timeline.entry_for_sim_index(1).ok_or("missing entry 1")?;
+    assert!(
+        e1.is_mini_ko_split,
+        "tick 1 must be marked is_mini_ko_split"
+    );
+    assert!(
+        !e1.is_ko_split,
+        "tick 1 must NOT be marked final is_ko_split"
+    );
+    assert_eq!(e1.extra_holds, MINI_KO_HITSTOP_FRAMES);
+    assert_eq!(
+        e1.slowmo_frames, 1,
+        "Mini-KO must not trigger slow-mo lead-in"
+    );
+
+    let e3 = timeline.entry_for_sim_index(3).ok_or("missing entry 3")?;
+    assert!(e3.is_ko_split, "tick 3 must be marked final is_ko_split");
+    assert!(!e3.is_mini_ko_split);
+
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&s0, &cfg.contestants);
+    fx.update_with_contestants(&s1, &cfg.contestants);
+    assert!(
+        fx.ko_banner.is_none(),
+        "Mini-KO must never set persistent ko_banner"
+    );
+    assert!(
+        fx.callouts.iter().any(|c| c.text == "1 DOWN!"),
+        "Mini-KO must emit `1 DOWN!` callout, got {:?}",
+        fx.callouts
+    );
+
+    fx.update_with_contestants(&s2, &cfg.contestants);
+    assert!(
+        fx.callouts.iter().any(|c| c.text == "PHASE 2!"),
+        "SimEvent::Enraged must emit `PHASE 2!` callout, got {:?}",
+        fx.callouts
+    );
+
+    fx.update_with_contestants(&s3, &cfg.contestants);
+    assert_eq!(fx.ko_banner.as_deref(), Some("KO!"));
+    Ok(())
+}
+
+#[test]
+fn multi_survivor_follow_through_animates_all_living_raiders() -> TestResult {
+    let cfg = raid_1v4_match_config()?;
+    let mut ko_snap = empty_snapshot(
+        100,
+        vec![
+            mock_body(
+                &cfg.contestants[0].id,
+                BOSS_TEAM_ID,
+                FighterRole::RaidBoss,
+                [-2.0, 0.0],
+                0.0,
+            ),
+            mock_body(
+                &cfg.contestants[1].id,
+                RAIDER_TEAM_ID,
+                FighterRole::Raider,
+                [1.5, 1.5],
+                120.0,
+            ),
+            mock_body(
+                &cfg.contestants[2].id,
+                RAIDER_TEAM_ID,
+                FighterRole::Raider,
+                [1.5, 0.0],
+                95.0,
+            ),
+            mock_body(
+                &cfg.contestants[3].id,
+                RAIDER_TEAM_ID,
+                FighterRole::Raider,
+                [1.5, -1.5],
+                80.0,
+            ),
+        ],
+    );
+    ko_snap.stats.is_finished = true;
+    ko_snap.stats.winner_id = Some(cfg.contestants[1].id.clone());
+    ko_snap.stats.winning_team = Some(RAIDER_TEAM_ID);
+
+    let bounds = ArenaInteriorBounds::from_arena(&cfg.arena, &ko_snap);
+    let mut omegas = BTreeMap::new();
+    omegas.insert(cfg.contestants[1].id.clone(), 12.0_f32);
+    omegas.insert(cfg.contestants[2].id.clone(), -10.0_f32);
+    omegas.insert(cfg.contestants[3].id.clone(), 8.0_f32);
+
+    let mut ft =
+        WinnerFollowThrough::new_multi(&ko_snap, &cfg.contestants, bounds.clone(), &omegas, 60)
+            .ok_or("expected multi-survivor follow-through")?;
+    assert_eq!(ft.survivor_count(), 3);
+
+    let initial_angles: Vec<f32> = ko_snap.bodies[1..].iter().map(|b| b.weapon_angle).collect();
+    let mut display = ko_snap.clone();
+    for _ in 0..10 {
+        ft.apply_frame(&mut display);
+    }
+    for (idx, body) in display.bodies[1..].iter().enumerate() {
+        assert!(
+            (body.weapon_angle - initial_angles[idx]).abs() > 0.05,
+            "survivor {} weapon must rotate during follow-through",
+            body.id
+        );
+        assert!(
+            bounds.contains_circle(body.position, body.body_radius),
+            "survivor {} must remain inside arena interior bounds",
+            body.id
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mini_ko_sfx_recipe_is_distinct_shorter_and_mixed_for_mini_ko_tier() {
+    assert_eq!(SfxKind::MiniKo.duration_ms(), 320);
+    assert!(SfxKind::MiniKo.len_samples() < SfxKind::KoFinish.len_samples());
+    let mono = synthesize(SfxKind::MiniKo, sim_render::SfxParams::default(), 42);
+    assert_eq!(mono.len(), SfxKind::MiniKo.len_samples());
+    let peak = mono.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+    assert!(peak > 0.3, "MiniKo SFX must be audible, peak={peak}");
+
+    let elim = vec![SimEvent::Eliminated {
+        tick: 10,
+        runner_id: String::from("r1"),
+        killer_id: Some(String::from("boss")),
+        position: [0.0, 0.0],
+    }];
+    let mut mini_track = AudioTrack::with_seed(120, 7);
+    mini_track.mix_frame_events_with_tier(10, &elim, 10.0, HitstopTier::MiniKo);
+    let mut final_track = AudioTrack::with_seed(120, 7);
+    final_track.mix_frame_events_with_tier(10, &elim, 10.0, HitstopTier::Ko);
+
+    // At +350..+450 ms after frame 10, MiniKo (320 ms) is strictly silent while KoFinish (950 ms) rings.
+    let probe_start = (8_000 + 16_800) * 2;
+    let probe_end = (8_000 + 21_600) * 2;
+    let mini_tail = mini_track.samples()[probe_start..probe_end]
+        .iter()
+        .copied()
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    let final_tail = final_track.samples()[probe_start..probe_end]
+        .iter()
+        .copied()
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        mini_tail < 1e-4,
+        "MiniKo (320 ms) should be silent at +350..450 ms, got {mini_tail}"
+    );
+    assert!(
+        final_tail > 0.01,
+        "KoFinish (950 ms) should still ring at +350..450 ms, got {final_tail}"
+    );
+}
+
+#[test]
+fn arrow_glyphs_render_non_blank_and_four_clone_hues_stay_widely_separated() -> TestResult {
+    let cam = Camera2D::screen_only(RenderConfig::new(AspectRatio::Widescreen16x9));
+    let mut right_arrow_mesh = MeshBuilder::default();
+    right_arrow_mesh.push_screen_text(cam, ">", 100.0, 100.0, 4.0, ON_SURFACE, None);
+    assert!(
+        right_arrow_mesh.index_count() > 0,
+        "`>` glyph must emit visible triangles for `HP CARRIED: X -> Y`"
+    );
+
+    let mut left_arrow_mesh = MeshBuilder::default();
+    left_arrow_mesh.push_screen_text(cam, "<", 100.0, 100.0, 4.0, ON_SURFACE, None);
+    assert!(
+        left_arrow_mesh.index_count() > 0,
+        "`<` glyph must emit visible triangles"
+    );
+
+    // Verify 4 identical Raider weapons spread evenly (~90 deg apart) without colliding.
+    let katana = starter_weapon_catalog()
+        .into_iter()
+        .find(|w| w.id == "demon_katana")
+        .ok_or("demon_katana missing from catalog")?;
+    let clones: Vec<ContestantConfig> = (1..=4)
+        .map(|i| ContestantConfig {
+            id: format!("clone_{i}"),
+            spawn_node_id: format!("spawn_{i}"),
+            weapon: katana.clone(),
+            ultimate_override: None,
+            team_id: Some(RAIDER_TEAM_ID),
+            role: FighterRole::Raider,
+            overrides: None,
+        })
+        .collect();
+    let cmap: BTreeMap<&str, &ContestantConfig> =
+        clones.iter().map(|c| (c.id.as_str(), c)).collect();
+    let ordered: Vec<&str> = clones.iter().map(|c| c.id.as_str()).collect();
+    let resolved = resolve_contestant_orb_palettes(&ordered, &cmap);
+    let hues: Vec<f32> = ordered
+        .iter()
+        .map(|id| orb_palette_hue_deg(resolved[id]))
+        .collect();
+    for i in 0..hues.len() {
+        for j in (i + 1)..hues.len() {
+            let raw = (hues[i] - hues[j]).abs();
+            let dist = raw.min(360.0 - raw);
+            assert!(
+                dist >= 80.0,
+                "4-clone hues must stay separated by >= 80 deg, got {dist:.1} between {:?} ({:?})",
+                (i, j),
+                hues
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn raid_1v4_offscreen_render_16x9_and_9x16_respects_shorts_safe_zone() -> TestResult {
+    let cfg = raid_1v4_match_config()?;
+    let compiled = CompiledMatch::try_new(&cfg)?;
+    let mut world = SimulationWorld::from_compiled(&compiled, 2026)?;
+    let mut snap = world.snapshot();
+    let mut fx = FxState::default();
+    for _ in 0..12 {
+        snap = world.step_tick();
+        fx.update_with_contestants(&snap, &cfg.contestants);
+    }
+    snap.bodies[0].enraged = true;
+    snap.bodies[1].hp = 0.0;
+    snap.bodies[1].eliminated = true;
+    assert!(is_raid_layout(&cfg.contestants, &snap));
+
+    let mut r16 = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))?;
+    let rgba16 = r16.render_frame_with_banner(
+        &cfg.arena,
+        &cfg.contestants,
+        &snap,
+        &fx,
+        Some("WAVE 4 OF 4"),
+    )?;
+    assert_eq!(rgba16.len(), 1920 * 1080 * 4);
+
+    let mut r9 = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark),
+    )?;
+    let rgba9 = r9.render_frame_with_banner(&cfg.arena, &cfg.contestants, &snap, &fx, None)?;
+    assert_eq!(rgba9.len(), 1080 * 1920 * 4);
+
+    let bg = [rgba9[8], rgba9[9], rgba9[10]];
+    let mut right_margin_leaks = 0_usize;
+    for y in 1270..1498 {
+        for x in 901..1080 {
+            let off = (y * 1080 + x) * 4;
+            let px = [rgba9[off], rgba9[off + 1], rgba9[off + 2]];
+            if px != bg {
+                right_margin_leaks += 1;
+            }
+        }
+    }
+    assert_eq!(
+        right_margin_leaks, 0,
+        "9:16 Raider HUD must have ZERO pixels past x = 900 (YouTube Shorts right button column)"
+    );
+
+    let mut bottom_safe_leaks = 0_usize;
+    for y in 1477..1920 {
+        for x in 0..1080 {
+            let off = (y * 1080 + x) * 4;
+            let px = [rgba9[off], rgba9[off + 1], rgba9[off + 2]];
+            if px != bg {
+                bottom_safe_leaks += 1;
+            }
+        }
+    }
+    assert_eq!(
+        bottom_safe_leaks, 0,
+        "9:16 Raider HUD must have ZERO pixels below y = 1476 (bottom safe zone)"
+    );
+
+    let mut raider_pixels = 0_usize;
+    for y in 1280..1470 {
+        for x in 40..895 {
+            let off = (y * 1080 + x) * 4;
+            let px = [rgba9[off], rgba9[off + 1], rgba9[off + 2]];
+            if px != bg {
+                raider_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        raider_pixels > 50_000,
+        "expected rich Raider Squad mini-cards inside safe strip, got {raider_pixels} pixels"
+    );
+    Ok(())
+}
+
+fn ffprobe_stream_duration(path: &Path, selector: &str) -> Result<f64, Box<dyn std::error::Error>> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            selector,
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "ffprobe failed for {}",
+        path.display()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().parse::<f64>()?)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn raid_16x9_scenes_concat_and_ffprobe_zero_av_drift() -> TestResult {
+    let dir = temp_dir("scenes_concat")?;
+    let raid_cfg = preset_s7_boss_raid_config();
+    let run = run_boss_raid_with_max_ticks(&raid_cfg, Some(180))?;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("workspace root not found")?
+        .to_path_buf();
+    let voice_dir = repo_root.join("assets").join("voice_bank_kuro");
+    let bgm_path = repo_root.join("assets").join("bgm").join("colosseum.mp3");
+    let voice_opt = voice_dir.is_dir().then_some(voice_dir.as_path());
+    let audio = SceneAudioOptions {
+        bgm_path: bgm_path.is_file().then_some(bgm_path),
+        bgm_start_secs: 0.0,
+        ..SceneAudioOptions::default()
+    };
+
+    if let Some(vdir) = voice_opt {
+        let intro_track = AnnouncerTrack::assemble_raid_intro(vdir, 240, "executioner_axe");
+        assert!(
+            intro_track.clips_loaded() >= 2,
+            "expected fallback `<boss> + champion` clips from existing voice_bank_kuro"
+        );
+        let spot_frames =
+            resolve_raid_spotlight_frames(Some(vdir), 0, "executioner_axe", "colosseum_gladius");
+        assert!(spot_frames >= 180);
+    }
+
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Widescreen16x9))?;
+
+    let intro_mp4 = dir.join("01_intro.mp4");
+    let spot_mp4 = dir.join("02_spotlight.mp4");
+    let trans_mp4 = dir.join("03_transition.mp4");
+    let finale_mp4 = dir.join("04_finale.mp4");
+
+    export_raid_intro_scene_to_mp4_with_frames(
+        &mut renderer,
+        &RaidIntroSceneSpec { config: &raid_cfg },
+        30,
+        voice_opt,
+        &audio,
+        &intro_mp4,
+    )?;
+    export_raid_spotlight_scene_to_mp4_with_frames(
+        &mut renderer,
+        &RaidSpotlightSceneSpec {
+            config: &raid_cfg,
+            wave_index: 3,
+            boss_hp_start: 620.0,
+            boss_max_hp: 1110.0,
+        },
+        30,
+        voice_opt,
+        &audio,
+        &spot_mp4,
+    )?;
+    export_raid_transition_scene_to_mp4_with_frames(
+        &mut renderer,
+        &RaidTransitionSceneSpec {
+            config: &raid_cfg,
+            completed_wave_index: 0,
+            boss_hp_before_heal: 540.0,
+            boss_hp_healed: 171.0,
+            boss_hp_after_heal: 711.0,
+            boss_max_hp: 1110.0,
+        },
+        30,
+        voice_opt,
+        &audio,
+        &trans_mp4,
+    )?;
+    export_raid_finale_scene_to_mp4_with_frames(
+        &mut renderer,
+        &RaidFinaleSceneSpec { run: &run },
+        30,
+        voice_opt,
+        &audio,
+        &finale_mp4,
+    )?;
+
+    for seg in [&intro_mp4, &spot_mp4, &trans_mp4, &finale_mp4] {
+        let seg_v = ffprobe_stream_duration(seg, "v:0")?;
+        let seg_a = ffprobe_stream_duration(seg, "a:0")?;
+        let seg_drift_ms = (seg_v - seg_a).abs() * 1000.0;
+        assert!(
+            seg_drift_ms < 0.001,
+            "Raid scene {} must have exact 0.000 ms A/V drift (v={seg_v:.6}s, a={seg_a:.6}s, drift={seg_drift_ms:.4} ms)",
+            seg.display()
+        );
+    }
+
+    let list_path = dir.join("concat.txt");
+    let mut list_content = String::new();
+    for seg in [&intro_mp4, &spot_mp4, &trans_mp4, &finale_mp4] {
+        let _ = writeln!(
+            list_content,
+            "file '{}'",
+            seg.to_string_lossy().replace('\\', "/")
+        );
+    }
+    fs::write(&list_path, list_content)?;
+    let merged_mp4 = dir.join("merged_raid_scenes.mp4");
+    concat_segments_to_mp4(&list_path, &merged_mp4)?;
+
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels,duration",
+            "-of",
+            "compact=p=0:nk=1",
+        ])
+        .arg(&merged_mp4)
+        .output()?;
+    assert!(probe.status.success(), "ffprobe must succeed");
+    let out = String::from_utf8_lossy(&probe.stdout);
+    let mut video_dur = None;
+    let mut audio_dur = None;
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split('|').collect();
+        if cols.contains(&"video") {
+            assert!(line.contains("h264"), "expected h264 video stream: {line}");
+            assert!(line.contains("1920|1080"), "expected 1920x1080: {line}");
+            assert!(line.contains("60/1"), "expected 60 fps: {line}");
+            video_dur = cols.last().and_then(|s| s.parse::<f64>().ok());
+        } else if cols.contains(&"audio") {
+            assert!(line.contains("aac"), "expected aac audio stream: {line}");
+            assert!(line.contains("48000"), "expected 48000 Hz audio: {line}");
+            audio_dur = cols.last().and_then(|s| s.parse::<f64>().ok());
+        }
+    }
+    let vd = video_dur.ok_or("missing video duration")?;
+    let ad = audio_dur.ok_or("missing audio duration")?;
+    assert!(
+        (vd - 2.0).abs() < 0.001,
+        "concatenated 4x30f video must be exact 2.000s, got {vd:.6}s"
+    );
+    let drift_ms = (vd - ad).abs() * 1000.0;
+    assert!(
+        drift_ms <= 25.0,
+        "stream-copy concat A/V drift must stay within 1 AAC frame (<=25ms), got {drift_ms:.3} ms"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn smooth_60fps_feel_eliminates_arena_shake_and_isolates_orb_jitter_in_1v1_and_1v4() -> TestResult {
+    // 1. 1v4 Boss Raid: regular Parry / WeaponImpact / Heavy Impact / ProjectileHit / WallSlam /
+    //    UltimateActivated all return HitstopTier::None, zero global shake/punch, and apply local
+    //    `orb_jitter` strictly to the involved runner(s) while leaving all other orbs at (0, 0).
+    let cfg = raid_1v4_match_config()?;
+    let boss_id = cfg.contestants[0].id.clone();
+    let r1_id = cfg.contestants[1].id.clone();
+    let r2_id = cfg.contestants[2].id.clone();
+    let r3_id = cfg.contestants[3].id.clone();
+    let r4_id = cfg.contestants[4].id.clone();
+
+    let base = empty_snapshot(
+        10,
+        vec![
+            mock_body(
+                &boss_id,
+                BOSS_TEAM_ID,
+                FighterRole::RaidBoss,
+                [-3.0, 0.0],
+                900.0,
+            ),
+            mock_body(
+                &r1_id,
+                RAIDER_TEAM_ID,
+                FighterRole::Raider,
+                [1.5, 2.5],
+                200.0,
+            ),
+            mock_body(
+                &r2_id,
+                RAIDER_TEAM_ID,
+                FighterRole::Raider,
+                [2.2, 0.8],
+                200.0,
+            ),
+            mock_body(
+                &r3_id,
+                RAIDER_TEAM_ID,
+                FighterRole::Raider,
+                [2.2, -1.2],
+                200.0,
+            ),
+            mock_body(
+                &r4_id,
+                RAIDER_TEAM_ID,
+                FighterRole::Raider,
+                [1.5, -2.8],
+                200.0,
+            ),
+        ],
+    );
+
+    // 1a. WeaponImpact on r1 only: r1 jitters locally, boss & r2/r3/r4 stay exactly [0.0, 0.0].
+    let mut s_hit = base.clone();
+    s_hit.tick = 11;
+    s_hit.events = vec![SimEvent::Impact {
+        tick: 11,
+        attacker_id: boss_id.clone(),
+        defender_id: r1_id.clone(),
+        damage: 10.0,
+        position: [1.0, 2.3],
+    }];
+    let trig_hit = classify_tick_hitstop(Some(&base), &s_hit);
+    assert_eq!(trig_hit.tier, HitstopTier::None);
+    let mut fx = FxState::default();
+    fx.update_with_contestants_and_hitstop(&s_hit, &cfg.contestants, trig_hit);
+    assert!(fx.shake_intensity.abs() < 1e-6);
+    assert_eq!(fx.camera_punch_px, [0.0, 0.0]);
+    let norm_amp = fx.orb_jitter_offset_m(&r1_id);
+    assert!(
+        norm_amp[0].hypot(norm_amp[1]) > 0.03,
+        "hit victim must jitter locally: {norm_amp:?}"
+    );
+    for uninvolved in [&boss_id, &r2_id, &r3_id, &r4_id] {
+        assert_eq!(
+            fx.orb_jitter_offset_m(uninvolved),
+            [0.0, 0.0],
+            "uninvolved orb {uninvolved} must have zero orb_jitter"
+        );
+    }
+
+    // 1b. Heavy WallSlam on r2: stronger jitter than normal hit, still zero global shake/hitstop.
+    let mut s_slam = base.clone();
+    s_slam.tick = 20;
+    s_slam.events = vec![SimEvent::WallSlam {
+        tick: 20,
+        attacker_id: boss_id.clone(),
+        defender_id: r2_id.clone(),
+        damage: 22.0,
+        position: [5.0, 0.8],
+    }];
+    let trig_slam = classify_tick_hitstop(Some(&base), &s_slam);
+    assert_eq!(trig_slam.tier, HitstopTier::None);
+    let mut fx_slam = FxState::default();
+    fx_slam.update_with_contestants_and_hitstop(&s_slam, &cfg.contestants, trig_slam);
+    assert!(fx_slam.shake_intensity.abs() < 1e-6);
+    assert_eq!(fx_slam.camera_punch_px, [0.0, 0.0]);
+    let heavy_amp = fx_slam.orb_jitter_offset_m(&r2_id);
+    assert!(
+        heavy_amp[0].hypot(heavy_amp[1]) > norm_amp[0].hypot(norm_amp[1]),
+        "heavy wall-slam orb_jitter ({heavy_amp:?}) must exceed normal hit ({norm_amp:?})"
+    );
+    for uninvolved in [&boss_id, &r1_id, &r3_id, &r4_id] {
+        assert_eq!(fx_slam.orb_jitter_offset_m(uninvolved), [0.0, 0.0]);
+    }
+
+    // 1c. ProjectileHit on boss: boss jitters locally, all 4 raiders stay [0.0, 0.0], zero shake.
+    let mut s_proj = base.clone();
+    s_proj.tick = 21;
+    s_proj.events = vec![SimEvent::ProjectileHit {
+        tick: 21,
+        projectile_id: 1,
+        owner_id: r3_id.clone(),
+        target_id: boss_id.clone(),
+        projectile_kind: sim_core::ProjectileKind::Arrow,
+        damage: 11.0,
+        position: [-2.4, 0.0],
+    }];
+    assert_eq!(
+        classify_tick_hitstop(Some(&base), &s_proj).tier,
+        HitstopTier::None
+    );
+    let mut fx_proj = FxState::default();
+    fx_proj.update_with_contestants(&s_proj, &cfg.contestants);
+    assert!(fx_proj.shake_intensity.abs() < 1e-6);
+    assert!(
+        fx_proj.orb_jitter_offset_m(&boss_id)[0].hypot(fx_proj.orb_jitter_offset_m(&boss_id)[1])
+            > 0.02
+    );
+    for uninvolved in [&r1_id, &r2_id, &r3_id, &r4_id] {
+        assert_eq!(fx_proj.orb_jitter_offset_m(uninvolved), [0.0, 0.0]);
+    }
+
+    // 1d. Parry between boss and r4: ONLY boss & r4 jitter; r1/r2/r3 stay [0.0, 0.0]; zero shake.
+    let mut s_parry = base.clone();
+    s_parry.tick = 22;
+    s_parry.events = vec![SimEvent::Parry {
+        tick: 22,
+        first_id: boss_id.clone(),
+        second_id: r4_id.clone(),
+        position: [-0.8, -1.4],
+        impact_speed: 14.0,
+    }];
+    assert_eq!(
+        classify_tick_hitstop(Some(&base), &s_parry).tier,
+        HitstopTier::None
+    );
+    let mut fx_parry = FxState::default();
+    fx_parry.update_with_contestants(&s_parry, &cfg.contestants);
+    assert!(fx_parry.shake_intensity.abs() < 1e-6);
+    assert!(
+        fx_parry.orb_jitter_offset_m(&boss_id)[0].hypot(fx_parry.orb_jitter_offset_m(&boss_id)[1])
+            > 0.02
+    );
+    assert!(
+        fx_parry.orb_jitter_offset_m(&r4_id)[0].hypot(fx_parry.orb_jitter_offset_m(&r4_id)[1])
+            > 0.02
+    );
+    for uninvolved in [&r1_id, &r2_id, &r3_id] {
+        assert_eq!(fx_parry.orb_jitter_offset_m(uninvolved), [0.0, 0.0]);
+    }
+
+    // 1e. Climax moments (Enraged, MiniKo, FinalKo) retain global shake & climax hitstop.
+    let mut s_enrage = base.clone();
+    s_enrage.tick = 23;
+    s_enrage.events = vec![SimEvent::Enraged {
+        tick: 23,
+        runner_id: boss_id.clone(),
+        hp_ratio: 0.49,
+        position: [-3.0, 0.0],
+    }];
+    let mut fx_enrage = FxState::default();
+    fx_enrage.update_with_contestants(&s_enrage, &cfg.contestants);
+    assert!(
+        fx_enrage.shake_intensity > 0.4,
+        "SimEvent::Enraged must retain firm climax camera shake"
+    );
+
+    let mut s_mini = base.clone();
+    s_mini.tick = 24;
+    s_mini.bodies[1].hp = 0.0;
+    s_mini.bodies[1].eliminated = true;
+    s_mini.stats.is_finished = false;
+    s_mini.events = vec![SimEvent::Eliminated {
+        tick: 24,
+        runner_id: r1_id.clone(),
+        killer_id: Some(boss_id),
+        position: [1.5, 2.5],
+    }];
+    let trig_mini = classify_tick_hitstop(Some(&base), &s_mini);
+    assert_eq!(trig_mini.tier, HitstopTier::MiniKo);
+    assert_eq!(trig_mini.tier.target_frames(), MINI_KO_HITSTOP_FRAMES);
+    assert!((3..=4).contains(&MINI_KO_HITSTOP_FRAMES));
+    let mut fx_mini = FxState::default();
+    fx_mini.update_with_contestants_and_hitstop(&s_mini, &cfg.contestants, trig_mini);
+    assert!(fx_mini.is_hitstop_active());
+    assert!(fx_mini.shake_intensity > 0.4);
+    assert!(fx_mini.camera_punch_px[0].hypot(fx_mini.camera_punch_px[1]) >= 4.0);
+
+    Ok(())
+}

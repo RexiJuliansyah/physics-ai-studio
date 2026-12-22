@@ -16,6 +16,7 @@ pub mod hitstop;
 pub mod mesh;
 pub mod palette;
 pub mod procedural_sfx;
+pub mod raid_scenes;
 pub mod scene;
 pub mod tournament_scenes;
 
@@ -27,7 +28,7 @@ pub use announcer::{
     INTRO_START_SAMPLES, KO_TO_FULL_WINS_GAP_SAMPLES, KO_TO_WINNER_GAP_SAMPLES,
     MatchIntroAnnouncer, MatchKoAnnouncer, SHORT_TAIL_FADE_OUT_SAMPLES,
     SPOTLIGHT_ROUND_GAP_SAMPLES, TAIL_FADE_OUT_SAMPLES, TournamentIntroSpec,
-    WINNER_TO_WINS_GAP_SAMPLES, opening_callout_clip_id, round_clip_fallback,
+    WINNER_TO_WINS_GAP_SAMPLES, opening_callout_clip_id, raid_wave_clip_id, round_clip_fallback,
     schedule_tournament_intro,
 };
 pub use audio::{
@@ -35,7 +36,7 @@ pub use audio::{
     BGM_DUCK_RELEASE_SAMPLES, BgmAutoDucker, HEAVY_CRIT_DAMAGE, SAMPLES_PER_TICK, SfxCue,
     SfxPreview, apply_bgm_auto_ducking, render_sfx_preview,
 };
-pub use camera::Camera2D;
+pub use camera::{Camera2D, HudClearance, RAID_9X16_CLEARANCE, RAID_16X9_CLEARANCE};
 pub use cinematic::{
     ArenaInteriorBounds, BODY_GLIDE_FRAMES, DEFAULT_FOLLOW_THROUGH_FRAMES, SHATTER_RAMP_FRAMES,
     WinnerFollowThrough, interpolate_snapshot, shortest_arc_delta, slowmo_zoom_at,
@@ -49,21 +50,34 @@ pub use export::{
     export_custom_scene_to_mp4, export_match_to_mp4, export_match_to_mp4_with_renderer,
     probe_media_av_duration_secs, probe_media_duration_secs,
 };
-pub use fx::FxState;
+pub use fx::{FxState, OrbJitterState};
 pub use gpu::{OffscreenRenderer, align_to_copy_row};
 pub use hitstop::{
     ExpandedTimeline, HitstopPlanEntry, HitstopStats, HitstopTier, HitstopTrigger,
-    KO_HITSTOP_FRAMES, KO_SLOWMO_FRAMES_PER_TICK, KO_SLOWMO_LEAD_TICKS, KO_SLOWMO_PEAK_ZOOM,
-    build_expanded_timeline, classify_tick_hitstop, plan_match_hitstop,
+    ImpactFeelConfig, KO_HITSTOP_FRAMES, KO_SLOWMO_FRAMES_PER_TICK, KO_SLOWMO_LEAD_TICKS,
+    KO_SLOWMO_PEAK_ZOOM, MINI_KO_HITSTOP_FRAMES, build_expanded_timeline, classify_tick_hitstop,
+    plan_match_hitstop,
 };
 pub use palette::{
     IMPACT_FLASH_IVORY, ORB_CORE_BLACK, OrbPalette, orb_palette_for_weapon, orb_palette_from_hex,
-    resolve_contestant_orb_palettes, resolve_fighter_orb_palette, starter_orb_palette_table,
+    orb_palette_hue_deg, resolve_contestant_orb_palettes, resolve_fighter_orb_palette,
+    starter_orb_palette_table,
 };
 pub use procedural_sfx::{MasterBus, SfxKind, SfxParams};
+pub use raid_scenes::{
+    RAID_FINALE_FRAMES, RAID_INTRO_FRAMES, RAID_SPOTLIGHT_BASE_FRAMES,
+    RAID_SPOTLIGHT_TAIL_PAD_FRAMES, RAID_TRANSITION_FRAMES, RaidFinaleSceneSpec,
+    RaidIntroSceneSpec, RaidSpotlightSceneSpec, RaidTransitionSceneSpec,
+    build_raid_finale_scene_mesh, build_raid_intro_scene_mesh, build_raid_spotlight_scene_mesh,
+    build_raid_transition_scene_mesh, export_raid_finale_scene_to_mp4,
+    export_raid_finale_scene_to_mp4_with_frames, export_raid_intro_scene_to_mp4,
+    export_raid_intro_scene_to_mp4_with_frames, export_raid_spotlight_scene_to_mp4,
+    export_raid_spotlight_scene_to_mp4_with_frames, export_raid_transition_scene_to_mp4,
+    export_raid_transition_scene_to_mp4_with_frames, resolve_raid_spotlight_frames,
+};
 pub use scene::{
     DEFAULT_HOOK_CALLOUT_DURATION_SECS, HOOK_CALLOUT_FADE_OUT_SECS, HookCalloutOverlay,
-    hook_callout_alpha, hook_callout_rect,
+    hook_callout_alpha, hook_callout_rect, is_raid_layout,
 };
 pub use tournament_scenes::{
     BRACKET_INTRO_FRAMES, BRACKET_TRANSITION_FRAMES, BracketSceneMode, BracketSceneSpec,

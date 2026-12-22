@@ -7,8 +7,8 @@ use sim_core::WeaponArchetype;
 use crate::camera::Camera2D;
 use crate::palette::{
     ARENA_BRONZE_GUARD, ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
-    ARENA_IRON_HIGHLIGHT, ARENA_LEATHER_GRIP, IMPACT_FLASH_IVORY, LinearColor, ON_SURFACE, PRIMARY,
-    with_alpha,
+    ARENA_IRON_HIGHLIGHT, ARENA_LEATHER_GRIP, BADGE_ELIM_RED, GOLD_ACCENT, IMPACT_FLASH_IVORY,
+    LinearColor, ON_SURFACE, PRIMARY, TEXT_CREAM_LIGHT, with_alpha,
 };
 
 /// Byte stride of a single vertex (`position: [f32; 2]` + `color: [f32; 4]`).
@@ -2732,6 +2732,176 @@ impl MeshBuilder {
         );
     }
 
+    /// Draws fierce, sharper golden-amber eyes inside an enraged Phase 2 Raid Boss orb.
+    pub fn push_world_kurok_enraged_eyes(
+        &mut self,
+        cam: Camera2D,
+        center_m: [f32; 2],
+        body_radius_m: f32,
+        look_offset_m: [f32; 2],
+    ) {
+        let r = body_radius_m;
+        let ox = center_m[0] + look_offset_m[0];
+        let oy = center_m[1] + look_offset_m[1];
+        let eye_dx = r * 0.29;
+        let eye_y = oy - r * 0.03;
+        let half_w = r * 0.21;
+        let half_h = r * 0.095;
+        let slant = r * 0.14;
+
+        let left_outline = [
+            [ox - eye_dx - half_w - 0.035, eye_y + half_h + slant + 0.035],
+            [ox - eye_dx + half_w + 0.035, eye_y + half_h - slant + 0.035],
+            [ox - eye_dx + half_w * 0.78 + 0.035, eye_y - half_h - 0.035],
+            [
+                ox - eye_dx - half_w * 0.60 - 0.035,
+                eye_y - half_h + slant * 0.50 - 0.035,
+            ],
+        ];
+        let left_fill = [
+            [ox - eye_dx - half_w, eye_y + half_h + slant],
+            [ox - eye_dx + half_w, eye_y + half_h - slant],
+            [ox - eye_dx + half_w * 0.78, eye_y - half_h],
+            [ox - eye_dx - half_w * 0.60, eye_y - half_h + slant * 0.50],
+        ];
+
+        let right_outline = [
+            [ox + eye_dx - half_w - 0.035, eye_y + half_h - slant + 0.035],
+            [ox + eye_dx + half_w + 0.035, eye_y + half_h + slant + 0.035],
+            [
+                ox + eye_dx + half_w * 0.60 + 0.035,
+                eye_y - half_h + slant * 0.50 - 0.035,
+            ],
+            [ox + eye_dx - half_w * 0.78 - 0.035, eye_y - half_h - 0.035],
+        ];
+        let right_fill = [
+            [ox + eye_dx - half_w, eye_y + half_h - slant],
+            [ox + eye_dx + half_w, eye_y + half_h + slant],
+            [ox + eye_dx + half_w * 0.60, eye_y - half_h + slant * 0.50],
+            [ox + eye_dx - half_w * 0.78, eye_y - half_h],
+        ];
+
+        self.push_world_quad_gradient(cam, left_outline, [ARENA_INK_OUTLINE; 4]);
+        self.push_world_quad_gradient(cam, right_outline, [ARENA_INK_OUTLINE; 4]);
+        self.push_world_quad_gradient(
+            cam,
+            left_fill,
+            [
+                ARENA_IMPACT_SPARK,
+                GOLD_ACCENT,
+                GOLD_ACCENT,
+                ARENA_IMPACT_SPARK,
+            ],
+        );
+        self.push_world_quad_gradient(
+            cam,
+            right_fill,
+            [
+                GOLD_ACCENT,
+                ARENA_IMPACT_SPARK,
+                ARENA_IMPACT_SPARK,
+                GOLD_ACCENT,
+            ],
+        );
+    }
+
+    /// Draws an upright 3-spire forged-gold Boss crown anchored cleanly above the top (`+Y`) rim
+    /// of a Raid Boss orb (never rotating with the weapon blade).
+    pub fn push_world_boss_crown(
+        &mut self,
+        cam: Camera2D,
+        center_m: [f32; 2],
+        body_radius_m: f32,
+        enraged: bool,
+    ) {
+        let r = body_radius_m.max(0.2);
+        let cx = center_m[0];
+        let base_y = center_m[1] + r + 0.05;
+        let width = r * 1.10;
+        let hw = width * 0.5;
+        let height = r * 0.62;
+        let top_y = base_y + height;
+        let band_h = height * 0.30;
+        let band_top = base_y + band_h;
+        let pad = 0.045;
+
+        let left_spike = [
+            [cx - hw, band_top],
+            [cx - hw * 0.90, top_y - height * 0.14],
+            [cx - hw * 0.30, band_top + height * 0.24],
+            [cx - hw * 0.30, band_top],
+        ];
+        let center_spike = [
+            [cx - hw * 0.34, band_top],
+            [cx, top_y],
+            [cx + hw * 0.34, band_top],
+            [cx, band_top],
+        ];
+        let right_spike = [
+            [cx + hw * 0.30, band_top],
+            [cx + hw * 0.30, band_top + height * 0.24],
+            [cx + hw * 0.90, top_y - height * 0.14],
+            [cx + hw, band_top],
+        ];
+
+        for spike in [left_spike, center_spike, right_spike] {
+            let out = [
+                [spike[0][0] - pad * 0.5, spike[0][1] - pad],
+                [spike[1][0], spike[1][1] + pad * 1.2],
+                [spike[2][0] + pad * 0.5, spike[2][1] - pad],
+                [spike[3][0], spike[3][1] - pad],
+            ];
+            self.push_world_quad_gradient(cam, out, [ARENA_INK_OUTLINE; 4]);
+            self.push_world_quad_gradient(cam, spike, [GOLD_ACCENT; 4]);
+        }
+
+        // Horizontal forged bronze-gold crown band.
+        self.push_world_oriented_rect(
+            cam,
+            [cx, base_y + band_h * 0.5],
+            hw + pad,
+            band_h * 0.5 + pad,
+            0.0,
+            ARENA_INK_OUTLINE,
+        );
+        self.push_world_oriented_rect(
+            cam,
+            [cx, base_y + band_h * 0.5],
+            hw,
+            band_h * 0.5,
+            0.0,
+            if enraged {
+                GOLD_ACCENT
+            } else {
+                ARENA_IMPACT_SPARK
+            },
+        );
+        self.push_world_oriented_rect(
+            cam,
+            [cx, base_y + band_h * 0.28],
+            hw * 0.92,
+            band_h * 0.16,
+            0.0,
+            ARENA_BRONZE_GUARD,
+        );
+
+        // Tip jewels (warm cream normally, deep crimson when Phase 2 enraged).
+        let jewel_col = if enraged {
+            BADGE_ELIM_RED
+        } else {
+            TEXT_CREAM_LIGHT
+        };
+        let jewel_r = (r * 0.085).clamp(0.04, 0.085);
+        for tip in [
+            [cx - hw * 0.90, top_y - height * 0.14],
+            [cx, top_y],
+            [cx + hw * 0.90, top_y - height * 0.14],
+        ] {
+            self.push_world_circle(cam, tip, jewel_r + 0.03, 10, ARENA_INK_OUTLINE);
+            self.push_world_circle(cam, tip, jewel_r, 10, jewel_col);
+        }
+    }
+
     /// Draws a world-space line segment with a given thickness in meters.
     pub fn push_world_segment(
         &mut self,
@@ -3030,6 +3200,9 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
         '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
         '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         _ => [0x00; 7],

@@ -9,7 +9,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use sim_core::{CompiledMatch, ContestantConfig, FIXED_DT, MatchConfig, SimEvent, SimulationWorld};
+use sim_core::{
+    BOSS_TEAM_ID, CompiledMatch, ContestantConfig, FIXED_DT, FighterRole, MatchConfig,
+    RAIDER_TEAM_ID, SimEvent, SimulationWorld,
+};
 
 use crate::announcer::{
     AnnouncerSpec, AnnouncerTrack, GENTLE_TAIL_FADE_OUT_SAMPLES, MatchIntroAnnouncer,
@@ -29,7 +32,9 @@ use crate::hitstop::{
     build_expanded_timeline_from_records, classify_tick_hitstop,
 };
 use crate::mesh::MeshBuilder;
-use crate::scene::{DEFAULT_HOOK_CALLOUT_DURATION_SECS, HookCalloutOverlay, hud_contestant_order};
+use crate::scene::{
+    DEFAULT_HOOK_CALLOUT_DURATION_SECS, HookCalloutOverlay, hud_contestant_order, is_raid_layout,
+};
 use crate::{AspectRatio, RenderConfig, RenderTheme};
 
 /// Default post-KO tail duration in 60 Hz ticks (`1.5 s`).
@@ -473,26 +478,14 @@ pub fn export_match_to_mp4_with_renderer(
                 output_frame = output_frame.saturating_add(1);
             }
 
-            // Initialize post-KO winner weapon follow-through & wall-safe inertial body glide.
-            let winner_omega = snapshot
-                .stats
-                .winner_id
-                .as_deref()
-                .and_then(|id| last_active_omega.get(id).copied())
-                .or_else(|| {
-                    snapshot
-                        .bodies
-                        .iter()
-                        .find(|b| !b.eliminated)
-                        .and_then(|b| last_active_omega.get(&b.id).copied())
-                });
+            // Initialize post-KO follow-through & wall-safe inertial glide for all surviving winners.
             let available_post_ko_frames = prepared.sim_total_frames.saturating_sub(sim_idx);
             let bounds = ArenaInteriorBounds::from_arena(&config.arena, &snapshot);
-            winner_follow_through = WinnerFollowThrough::new(
+            winner_follow_through = WinnerFollowThrough::new_multi(
                 &snapshot,
                 &config.contestants,
                 bounds,
-                winner_omega,
+                &last_active_omega,
                 available_post_ko_frames,
             );
             if let Some(ft) = &winner_follow_through {
@@ -530,6 +523,74 @@ pub fn export_match_to_mp4_with_renderer(
             output_frame = output_frame.saturating_add(1);
             ko_passed = true;
             active_slowmo_zoom = 1.0;
+        } else if entry.is_mini_ko_split && entry.extra_holds > 0 && !ko_passed {
+            // Non-final mid-raid Mini-KO: brief 5-frame pre-shatter freeze on the eliminated
+            // Raider followed by mini-shatter + `"N DOWN!"` callout without ending combat or
+            // clearing active projectiles.
+            let mini_hold_display = build_ko_hold_snapshot(&prev_snapshot, &snapshot);
+            let (blow_events, elim_events): (Vec<SimEvent>, Vec<SimEvent>) = snapshot
+                .events
+                .iter()
+                .cloned()
+                .partition(|ev| !matches!(ev, SimEvent::Eliminated { .. }));
+
+            fx.update_with_contestants_and_events(
+                &mini_hold_display,
+                &blow_events,
+                &config.contestants,
+                Some(entry.trigger.clone()),
+            );
+            if let Err(err) = pipe_single_frame(
+                renderer,
+                &mut stdin,
+                config,
+                &mini_hold_display,
+                &fx,
+                options,
+                output_frame,
+            ) {
+                pipe_error = Some(err);
+                break 'render_loop;
+            }
+            output_frame = output_frame.saturating_add(1);
+
+            for _ in 1..entry.extra_holds {
+                fx.step_hitstop_hold();
+                if let Err(err) = pipe_single_frame(
+                    renderer,
+                    &mut stdin,
+                    config,
+                    &mini_hold_display,
+                    &fx,
+                    options,
+                    output_frame,
+                ) {
+                    pipe_error = Some(err);
+                    break 'render_loop;
+                }
+                output_frame = output_frame.saturating_add(1);
+            }
+
+            // Mini-shatter frame: hide eliminated Raider, trigger `"N DOWN!"` FX, keep fighting!
+            fx.update_with_contestants_and_events(
+                &snapshot,
+                &elim_events,
+                &config.contestants,
+                None,
+            );
+            if let Err(err) = pipe_single_frame(
+                renderer,
+                &mut stdin,
+                config,
+                &snapshot,
+                &fx,
+                options,
+                output_frame,
+            ) {
+                pipe_error = Some(err);
+                break 'render_loop;
+            }
+            output_frame = output_frame.saturating_add(1);
         } else if ko_passed {
             // Post-KO tail: continue winner weapon follow-through & inertial glide until rest.
             let mut tail_display = snapshot.clone();
@@ -1233,6 +1294,26 @@ fn prepare_timeline_and_audio(
                     half_w,
                     HitstopTier::None,
                 );
+            } else if entry.is_mini_ko_split && entry.extra_holds > 0 {
+                let (blow_events, elim_events): (Vec<SimEvent>, Vec<SimEvent>) = events
+                    .iter()
+                    .cloned()
+                    .partition(|ev| !matches!(ev, SimEvent::Eliminated { .. }));
+                track.mix_frame_events_with_tier(
+                    entry.start_render_frame,
+                    &blow_events,
+                    half_w,
+                    HitstopTier::MiniKo,
+                );
+                let shatter_frame = entry
+                    .start_render_frame
+                    .saturating_add(u64::from(entry.extra_holds));
+                track.mix_frame_events_with_tier(
+                    shatter_frame,
+                    &elim_events,
+                    half_w,
+                    HitstopTier::MiniKo,
+                );
             } else {
                 track.mix_frame_events_with_tier(
                     entry.start_render_frame,
@@ -1253,8 +1334,31 @@ fn prepare_timeline_and_audio(
     };
 
     let announcer_guard = if let Some(voice_bank_dir) = &options.voice_bank_dir {
-        let left_id = ordered_ids.first().cloned();
-        let right_id = ordered_ids.get(1).cloned();
+        let raid_mode = is_raid_layout(&config.contestants, &last_combat_snapshot);
+        let (left_id, right_id) = if raid_mode {
+            let boss_id = config
+                .contestants
+                .iter()
+                .find(|c| c.role == FighterRole::RaidBoss || c.team_id == Some(BOSS_TEAM_ID))
+                .map(|c| c.id.clone())
+                .or_else(|| ordered_ids.first().cloned());
+            let first_raider_id = ordered_ids
+                .iter()
+                .find(|id| Some((*id).as_str()) != boss_id.as_deref())
+                .cloned();
+            (boss_id, first_raider_id)
+        } else {
+            (ordered_ids.first().cloned(), ordered_ids.get(1).cloned())
+        };
+        let raid_winner_clip_id = if raid_mode {
+            match last_combat_snapshot.stats.winning_team {
+                Some(t) if t == BOSS_TEAM_ID => Some(String::from("boss_wins")),
+                Some(t) if t == RAIDER_TEAM_ID => Some(String::from("raiders_win")),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let effective_intro_mode = if options.pre_contact_lead_secs.is_some()
             && options.intro_announcer == MatchIntroAnnouncer::Matchup
         {
@@ -1281,6 +1385,7 @@ fn prepare_timeline_and_audio(
             match_seed: seed,
             ko_tick: output_ko_tick,
             intro_mode: effective_intro_mode,
+            raid_winner_clip_id,
         };
         let (ko_mode, ann_fade_samples) = if options.post_ko_secs.is_some() {
             (MatchKoAnnouncer::FitWindow, GENTLE_TAIL_FADE_OUT_SAMPLES)

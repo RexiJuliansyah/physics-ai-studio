@@ -107,11 +107,14 @@ fn slowmo_timeline_expands_lead_in_skips_double_expansion_on_parry_and_uses_8f_k
         );
     }
 
-    // Tick 8 (Parry) & tick 9 (core_hit_stop_ticks=1) inside lead-in must NOT get slowmo_frames > 1.
+    // Tick 8 (Parry, core_hit_stop_ticks=2) & tick 9 (core_hit_stop_ticks=1) inside lead-in must
+    // NOT get slowmo_frames > 1. Under the smooth 60 FPS standard, Parry produces HitstopTier::None
+    // (0 extra freeze frames) while `core_hit_stop_ticks > 0` still guards against double expansion.
     let parry_entry = timeline
         .entry_for_sim_index(8)
         .ok_or("missing tick 8 entry")?;
-    assert_eq!(parry_entry.trigger.tier, HitstopTier::Parry);
+    assert_eq!(parry_entry.trigger.tier, HitstopTier::None);
+    assert_eq!(parry_entry.extra_holds, 0);
     assert_eq!(parry_entry.slowmo_frames, 1);
     let frozen_entry = timeline
         .entry_for_sim_index(9)

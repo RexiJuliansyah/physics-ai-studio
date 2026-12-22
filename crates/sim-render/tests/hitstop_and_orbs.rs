@@ -174,14 +174,16 @@ fn starter_orb_palette_is_vivid_high_contrast_and_distinct_across_all_pairs()
 #[test]
 fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Tier hierarchy & target ranges.
-    assert!(HitstopTier::Parry.target_frames() >= 2 && HitstopTier::Parry.target_frames() <= 3);
-    assert!(HitstopTier::Normal.target_frames() >= 3 && HitstopTier::Normal.target_frames() <= 4);
-    assert!(HitstopTier::Heavy.target_frames() >= 5 && HitstopTier::Heavy.target_frames() <= 7);
+    // Smooth 60 FPS standard: non-KO tiers add 0 freeze frames; MiniKo = 3..=4f, Ko = 8f.
+    assert_eq!(HitstopTier::Parry.target_frames(), 0);
+    assert_eq!(HitstopTier::Normal.target_frames(), 0);
+    assert_eq!(HitstopTier::Heavy.target_frames(), 0);
+    assert!((3..=4).contains(&HitstopTier::MiniKo.target_frames()));
     assert_eq!(HitstopTier::Ko.target_frames(), 8);
-    assert!(HitstopTier::Parry.target_frames() <= HitstopTier::Normal.target_frames());
-    assert!(HitstopTier::Normal.target_frames() < HitstopTier::Heavy.target_frames());
-    assert!(HitstopTier::Heavy.target_frames() < HitstopTier::Ko.target_frames());
+    assert!(HitstopTier::MiniKo.target_frames() < HitstopTier::Ko.target_frames());
+    assert!((HitstopTier::MiniKo.jitter_amp_px() - 3.0).abs() < 1e-4);
+    assert!((HitstopTier::MiniKo.camera_punch_px() - 4.5).abs() < 1e-4);
+    assert!((HitstopTier::MiniKo.camera_zoom_mult() - 1.012).abs() < 1e-4);
 
     let cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
     let base = SimulationWorld::try_new(&cfg)?.snapshot();
@@ -198,10 +200,11 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
     });
     assert_eq!(
         classify_tick_hitstop(Some(&base), &snap_parry).tier,
-        HitstopTier::Parry
+        HitstopTier::None
     );
 
-    // Normal hit (below heavy damage, no ult, moderate speed).
+    // Normal hit, heavy hit, ult hit, high-speed hit, projectile hit, and wall-slam all classify
+    // as HitstopTier::None (0 freeze frames) for fluid 60 FPS combat.
     let mut snap_norm = base.clone();
     snap_norm.tick = 11;
     snap_norm.hit_stop_ticks = 0;
@@ -214,10 +217,9 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
     });
     assert_eq!(
         classify_tick_hitstop(Some(&base), &snap_norm).tier,
-        HitstopTier::Normal
+        HitstopTier::None
     );
 
-    // Heavy hit via damage, attacker ult, and high relative speed.
     let mut snap_heavy_dmg = snap_norm.clone();
     snap_heavy_dmg.events = vec![SimEvent::Impact {
         tick: 12,
@@ -228,7 +230,7 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
     }];
     assert_eq!(
         classify_tick_hitstop(Some(&base), &snap_heavy_dmg).tier,
-        HitstopTier::Heavy
+        HitstopTier::None
     );
 
     let mut snap_heavy_ult = snap_norm.clone();
@@ -236,11 +238,11 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
         .bodies
         .iter_mut()
         .find(|b| b.id == "demon_katana")
-        .unwrap()
+        .ok_or("missing demon_katana")?
         .ultimate_active_ticks = 30;
     assert_eq!(
         classify_tick_hitstop(Some(&base), &snap_heavy_ult).tier,
-        HitstopTier::Heavy
+        HitstopTier::None
     );
 
     let mut prev_fast = base.clone();
@@ -248,20 +250,20 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
         .bodies
         .iter_mut()
         .find(|b| b.id == "demon_katana")
-        .unwrap()
+        .ok_or("missing demon_katana")?
         .velocity = [HEAVY_HIT_REL_SPEED * 0.6, 0.0];
     prev_fast
         .bodies
         .iter_mut()
         .find(|b| b.id == "dragon_slayer")
-        .unwrap()
+        .ok_or("missing dragon_slayer")?
         .velocity = [-HEAVY_HIT_REL_SPEED * 0.6, 0.0];
     assert_eq!(
         classify_tick_hitstop(Some(&prev_fast), &snap_norm).tier,
-        HitstopTier::Heavy
+        HitstopTier::None
     );
 
-    // Same-tick coalescing: Parry + Normal + Heavy + KO -> KO (max, never summed).
+    // Same-tick coalescing: Parry + Heavy + KO -> KO (max, never summed).
     let mut snap_ko = snap_heavy_dmg.clone();
     snap_ko.tick = 15;
     snap_ko.hit_stop_ticks = 2;
@@ -291,28 +293,25 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
         snap_ko.clone(),
     ];
     let timeline = build_expanded_timeline(&ticks, 0, Some(3));
-    let parry_extra = u64::from(HitstopTier::Parry.target_frames().saturating_sub(2));
-    let norm_extra = u64::from(HitstopTier::Normal.target_frames());
     let ko_extra = u64::from(HitstopTier::Ko.target_frames());
-    // Tick 0 is the only clean active tick inside the KO slow-mo lead-in (ticks 1 and 2 carry
-    // Parry / Normal hitstop triggers, so they stay at slowmo_frames = 1 without double expansion).
-    assert_eq!(timeline.stats.slowmo_lead_ticks, 1);
-    assert_eq!(timeline.stats.slowmo_extra_frames, 2);
-    assert_eq!(
-        timeline.stats.extra_freeze_frames,
-        parry_extra + norm_extra + ko_extra
-    );
+    // Ticks 0 and 2 are clean active physics ticks inside the KO slow-mo lead-in (tick 1 has
+    // `core_hit_stop_ticks = 2`, so it stays at `slowmo_frames = 1` without double expansion).
+    assert_eq!(timeline.stats.slowmo_lead_ticks, 2);
+    assert_eq!(timeline.stats.slowmo_extra_frames, 4);
+    assert_eq!(timeline.stats.extra_freeze_frames, ko_extra);
     assert_eq!(
         timeline.output_frames,
-        4 + parry_extra + norm_extra + ko_extra + timeline.stats.slowmo_extra_frames
+        4 + ko_extra + timeline.stats.slowmo_extra_frames
     );
-    assert_eq!(timeline.stats.parry_events, 1);
-    assert_eq!(timeline.stats.normal_hit_events, 1);
+    assert_eq!(timeline.stats.parry_events, 0);
+    assert_eq!(timeline.stats.normal_hit_events, 0);
     assert_eq!(timeline.stats.heavy_hit_events, 0);
     assert_eq!(timeline.stats.ko_events, 1);
 
     // KO shatter frame must be strictly after `ko_extra` pre-shatter hold frames.
-    let ko_entry = timeline.entry_for_sim_index(3).unwrap();
+    let ko_entry = timeline
+        .entry_for_sim_index(3)
+        .ok_or("missing KO entry 3")?;
     assert!(ko_entry.is_ko_split);
     assert_eq!(ko_entry.extra_holds, HitstopTier::Ko.target_frames());
     assert_eq!(
@@ -354,7 +353,7 @@ fn hitstop_tiers_coalesce_dedup_core_hold_and_split_ko_pre_shatter()
 }
 
 #[test]
-fn victim_jitters_and_flashes_solid_ivory_while_attacker_stays_locked()
+fn victim_jitters_locally_and_flashes_solid_ivory_with_zero_arena_shake_while_attacker_stays_locked()
 -> Result<(), Box<dyn std::error::Error>> {
     let cfg = build_duel_match(48_351, "demon_katana", "dragon_slayer")?;
     let mut snap = SimulationWorld::try_new(&cfg)?.snapshot();
@@ -382,7 +381,8 @@ fn victim_jitters_and_flashes_solid_ivory_while_attacker_stays_locked()
         .render_frame(&cfg.arena, &cfg.contestants, &snap, &fx_idle)?
         .to_vec();
 
-    // Trigger Normal impact on dragon_slayer.
+    // Trigger Normal impact on dragon_slayer: zero global hitstop & zero camera shake,
+    // while victim receives local `orb_jitter` and 2-frame solid ivory impact flash.
     let mut snap_hit = snap.clone();
     snap_hit.events.push(SimEvent::Impact {
         tick: 40,
@@ -392,37 +392,32 @@ fn victim_jitters_and_flashes_solid_ivory_while_attacker_stays_locked()
         position: [1.8, 0.0],
     });
     let trigger = classify_tick_hitstop(Some(&snap), &snap_hit);
-    assert_eq!(trigger.tier, HitstopTier::Normal);
+    assert_eq!(trigger.tier, HitstopTier::None);
 
     let mut fx = FxState::default();
     fx.update_with_contestants(&snap, &cfg.contestants);
     fx.update_with_contestants_and_hitstop(&snap_hit, &cfg.contestants, trigger);
 
-    // Frame 0: solid ivory flash active & jitter non-zero on victim, zero on attacker.
-    assert!(fx.is_hitstop_active());
-    assert_eq!(fx.victim_jitter_px("demon_katana"), [0.0, 0.0]);
-    let j0 = fx.victim_jitter_px("dragon_slayer");
+    assert!(!fx.is_hitstop_active());
     assert!(
-        j0[0].hypot(j0[1]) >= 2.0,
-        "victim must jitter on frame 0: {j0:?}"
+        fx.shake_intensity.abs() < 1e-6,
+        "regular WeaponImpact must produce zero global arena shake (got {})",
+        fx.shake_intensity
+    );
+    assert_eq!(fx.camera_punch_px, [0.0, 0.0]);
+    assert_eq!(fx.orb_jitter_offset_m("demon_katana"), [0.0, 0.0]);
+    let j0 = fx.orb_jitter_offset_m("dragon_slayer");
+    assert!(
+        j0[0].hypot(j0[1]) >= 0.04,
+        "victim must receive local world-meter orb_jitter on frame 0: {j0:?}"
     );
 
     let f0 = renderer
         .render_frame(&cfg.arena, &cfg.contestants, &snap_hit, &fx)?
         .to_vec();
-    let count_ivory = |buf: &[u8], fx_state: &FxState, world_c: [f32; 2], r_m: f32| -> usize {
-        let mut cam_fx = cam;
-        cam_fx.apply_impact_camera(
-            40,
-            fx_state.shake_intensity,
-            fx_state.camera_punch_px,
-            fx_state.camera_zoom_mult,
-            fx_state.is_hitstop_active(),
-            &cfg.arena,
-            false,
-        );
-        let c = cam_fx.world_to_screen_px(world_c);
-        let r = cam_fx.meters_to_px(r_m) as isize;
+    let count_ivory = |buf: &[u8], world_c: [f32; 2], r_m: f32| -> usize {
+        let c = cam.world_to_screen_px(world_c);
+        let r = cam.meters_to_px(r_m) as isize;
         let mut n = 0_usize;
         for dy in -r..=r {
             for dx in -r..=r {
@@ -436,26 +431,16 @@ fn victim_jitters_and_flashes_solid_ivory_while_attacker_stays_locked()
         }
         n
     };
-    let ivory_f0 = count_ivory(&f0, &fx, [2.6, 0.0], 0.65);
+    let ivory_f0 = count_ivory(&f0, [2.6, 0.0], 0.70);
     assert!(
         ivory_f0 > 1_200,
-        "victim ball must flash solid ivory on hitstop frame 0 (found {ivory_f0} px)"
+        "victim ball must flash solid ivory on impact frame 0 (found {ivory_f0} px)"
     );
 
-    // Attacker ball pixels (`[-2.6, 0.0]`) stay strictly locked between hitstop frame 0 and frame 1.
-    let attacker_patch = |buf: &[u8], fx_state: &FxState| -> Vec<u8> {
-        let mut cam_fx = cam;
-        cam_fx.apply_impact_camera(
-            40,
-            fx_state.shake_intensity,
-            fx_state.camera_punch_px,
-            fx_state.camera_zoom_mult,
-            fx_state.is_hitstop_active(),
-            &cfg.arena,
-            false,
-        );
-        let c = cam_fx.world_to_screen_px([-2.6, 0.0]);
-        let r = cam_fx.meters_to_px(0.55) as isize;
+    // Attacker orb pixels (`[-2.6, 0.0]`) stay strictly identical across frames (zero global shake).
+    let attacker_patch = |buf: &[u8]| -> Vec<u8> {
+        let c = cam.world_to_screen_px([-2.6, 0.0]);
+        let r = cam.meters_to_px(0.55) as isize;
         let mut out = Vec::new();
         for dy in -r..=r {
             for dx in -r..=r {
@@ -467,35 +452,51 @@ fn victim_jitters_and_flashes_solid_ivory_while_attacker_stays_locked()
         }
         out
     };
-    let att_f0 = attacker_patch(&f0, &fx);
+    let att_f0 = attacker_patch(&f0);
 
-    // Frame 1 hold: jitter flips/changes deterministically, flash still active, attacker locked.
-    fx.step_hitstop_hold();
-    let j1 = fx.victim_jitter_px("dragon_slayer");
-    assert_ne!(j0, j1, "victim jitter must oscillate across hitstop frames");
+    // Next tick (no new events): local orb_jitter oscillates & decays while flash holds for frame 1.
+    let mut snap_next = snap.clone();
+    snap_next.tick = 41;
+    fx.update_with_contestants(&snap_next, &cfg.contestants);
+    let j1 = fx.orb_jitter_offset_m("dragon_slayer");
+    assert_ne!(j0, j1, "local orb_jitter must oscillate across frames");
+    assert!(
+        j1[0].hypot(j1[1]) < j0[0].hypot(j0[1]),
+        "local orb_jitter must decay quickly (j0={j0:?}, j1={j1:?})"
+    );
     let f1 = renderer
-        .render_frame(&cfg.arena, &cfg.contestants, &snap_hit, &fx)?
+        .render_frame(&cfg.arena, &cfg.contestants, &snap_next, &fx)?
         .to_vec();
-    let ivory_f1 = count_ivory(&f1, &fx, [2.6, 0.0], 0.65);
+    let ivory_f1 = count_ivory(&f1, [2.6, 0.0], 0.70);
     assert!(
         ivory_f1 > 1_200,
-        "victim ball must stay solid ivory on hitstop frame 1 (found {ivory_f1} px)"
+        "victim ball must stay solid ivory on impact frame 1 (found {ivory_f1} px)"
     );
     assert_eq!(
         att_f0,
-        attacker_patch(&f1, &fx),
-        "attacker orb must remain locked during hitstop while victim jitters"
+        attacker_patch(&f1),
+        "attacker orb must remain pixel-locked while victim jitters locally"
     );
 
-    // Frame 2 hold (Normal flash is 2 frames): solid flash ended -> back to vivid ring + black core.
-    fx.step_hitstop_hold();
+    // Frame 2 (Normal flash is 2 frames): solid flash ends; after 5 total frames jitter reaches 0.
+    snap_next.tick = 42;
+    fx.update_with_contestants(&snap_next, &cfg.contestants);
     let f2 = renderer
-        .render_frame(&cfg.arena, &cfg.contestants, &snap_hit, &fx)?
+        .render_frame(&cfg.arena, &cfg.contestants, &snap_next, &fx)?
         .to_vec();
-    let ivory_f2 = count_ivory(&f2, &fx, [2.6, 0.0], 0.65);
+    let ivory_f2 = count_ivory(&f2, [2.6, 0.0], 0.70);
     assert!(
         ivory_f2 < ivory_f0 / 3,
         "solid ivory flash must end by frame 2 for Normal hit (f0={ivory_f0}, f2={ivory_f2})"
+    );
+    for t in 43..48_u64 {
+        snap_next.tick = t;
+        fx.update_with_contestants(&snap_next, &cfg.contestants);
+    }
+    assert_eq!(
+        fx.orb_jitter_offset_m("dragon_slayer"),
+        [0.0, 0.0],
+        "local orb_jitter must expire cleanly within 4-6 frames"
     );
     assert_ne!(f0, f_idle);
 
@@ -689,9 +690,13 @@ fn match_17_hitstop_plan_preserves_golden_hashes_and_reports_stats()
         "b26bc776d56f81c75a66af751439cf7043b0ab6464a1f726e82137f930904fa0"
     );
     assert_eq!(timeline.stats.ko_events, 1);
-    assert!(timeline.stats.parry_events > 0);
-    assert!(timeline.stats.normal_hit_events + timeline.stats.heavy_hit_events > 0);
-    assert!(timeline.stats.extra_freeze_frames > 0);
+    assert_eq!(timeline.stats.parry_events, 0);
+    assert_eq!(timeline.stats.normal_hit_events, 0);
+    assert_eq!(timeline.stats.heavy_hit_events, 0);
+    assert_eq!(
+        timeline.stats.extra_freeze_frames,
+        u64::from(HitstopTier::Ko.target_frames())
+    );
     assert_eq!(
         timeline.stats.expanded_output_frames,
         timeline.stats.base_output_frames
@@ -744,11 +749,23 @@ fn parry_event_omits_floating_text_while_keeping_sparks_sfx_hitstop_and_stats()
     snap.events.clone_from(&parry_events);
 
     let trigger = classify_tick_hitstop(None, &snap);
-    assert_eq!(trigger.tier, HitstopTier::Parry);
-    assert_eq!(trigger.tier.target_frames(), 3);
+    assert_eq!(trigger.tier, HitstopTier::None);
+    assert_eq!(trigger.tier.target_frames(), 0);
 
     let mut fx = FxState::default();
     fx.update_with_contestants_and_hitstop(&snap, &cfg.contestants, trigger);
+    assert!(
+        fx.shake_intensity.abs() < 1e-6,
+        "parry must produce zero global arena shake (got {})",
+        fx.shake_intensity
+    );
+    assert_eq!(fx.camera_punch_px, [0.0, 0.0]);
+    let j_left = fx.orb_jitter_offset_m("demon_katana");
+    let j_right = fx.orb_jitter_offset_m("dragon_slayer");
+    assert!(
+        j_left[0].hypot(j_left[1]) > 0.02 && j_right[0].hypot(j_right[1]) > 0.02,
+        "parry must apply crisp local orb_jitter to both clashing orbs (left={j_left:?}, right={j_right:?})"
+    );
     assert!(
         fx.callouts.is_empty(),
         "parry events must not spawn floating `PARRY!` text, got {:?}",
@@ -854,7 +871,7 @@ fn diegetic_hp_stays_jitter_free_during_hitstop_with_dark_pill_hidden_on_ko()
 
     let mut fx = FxState::default();
     let trigger = sim_render::hitstop::HitstopTrigger {
-        tier: HitstopTier::Heavy,
+        tier: HitstopTier::Ko,
         victim_id: Some(String::from("dragon_slayer")),
         impact_dir: [1.0, 0.0],
         ..Default::default()
@@ -1129,14 +1146,14 @@ fn orb_motion_trail_renders_smoothly_and_skips_duplicates_during_hitstop()
     assert_eq!(trail_before.len(), MAX_ORB_TRAIL_SAMPLES);
     assert_eq!(trail_before.back().copied(), Some([-1.0, 0.0]));
 
-    // Trigger hitstop & step hold frames + a `sim-core` skipped physics tick: zero duplicates.
+    // Trigger climax hitstop & step hold frames + a `sim-core` skipped physics tick: zero duplicates.
     snap.tick = 7;
     snap.hit_stop_ticks = 2;
     fx.update_with_contestants_and_hitstop(
         &snap,
         &cfg.contestants,
         sim_render::hitstop::HitstopTrigger {
-            tier: HitstopTier::Normal,
+            tier: HitstopTier::MiniKo,
             victim_id: None,
             impact_dir: [1.0, 0.0],
             ..Default::default()

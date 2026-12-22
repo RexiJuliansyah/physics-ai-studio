@@ -1,16 +1,14 @@
-//! Deterministic, `sim-render`-only tiered hitstop timeline expansion.
+//! Deterministic, `sim-render`-only climax hitstop timeline expansion & impact feel config.
 //!
 //! Computes on-screen freeze durations from `sim-core` snapshots without modifying simulation
-//! physics, rules, or `final_state_hash`:
-//! - `Parry` / weapon clash: `3` frames (`50 ms`)
-//! - `Normal` hit: `4` frames (`67 ms`)
-//! - `Heavy` / high-speed / Ultimate hit: `6` frames (`100 ms`)
-//! - `Ko` / finishing blow: `8` frames (`~133 ms`) held *before* the victim shatters & `"KNOCKOUT!"` enters
-//! - Cinematic KO slow-mo lead-in: last `7` active simulation ticks before `ko_sim_tick` expanded
-//!   `3x` (`~0.33x` speed; `alpha = 0/3, 1/3, 2/3`) without double-expanding hitstop/frozen ticks.
-//!
-//! For non-KO events, `sim-core`'s built-in `hit_stop_ticks` paused ticks are subtracted so the
-//! perceived on-screen freeze matches the exact target duration instead of double-counting.
+//! physics, rules, or `final_state_hash`, uniformly across all modes (`1v1`, Tournament, Boss Raid):
+//! - `Parry`, `Normal`, `Heavy`, `ProjectileHit`, `WallSlam`, `HazardHit`, `Ultimate`: `0` freeze
+//!   frames (`HitstopTier::None`) for fluid 60 FPS motion — impact weight is conveyed through
+//!   per-entity local `orb_jitter`, solid ivory hit-flash, directional sparks, and procedural SFX.
+//! - `MiniKo` (non-final mid-raid Raider elimination): `4` frames (`~67 ms`) pre-shatter hold
+//!   without slow-mo lead-in.
+//! - `Ko` (final finishing blow ending the match/wave): `8` frames (`~133 ms`) held *before* the
+//!   victim shatters & `"KNOCKOUT!"` enters, preceded by the `3x` cinematic slow-mo lead-in.
 
 use sim_core::{CompiledMatch, MatchConfig, RenderSnapshot, SimEvent, SimulationWorld};
 
@@ -28,12 +26,14 @@ pub const PROJECTILE_HITSTOP_MIN_DAMAGE: f32 = 10.0;
 /// Minimum hazard damage required to trigger a short hitstop freeze.
 pub const HAZARD_HITSTOP_MIN_DAMAGE: f32 = 8.0;
 
-/// Target perceived freeze frames for a weapon-vs-weapon parry (`50 ms` @ 60 FPS).
-pub const PARRY_HITSTOP_FRAMES: u32 = 3;
-/// Target perceived freeze frames for a normal weapon hit (`67 ms` @ 60 FPS).
-pub const NORMAL_HITSTOP_FRAMES: u32 = 4;
-/// Target perceived freeze frames for a heavy, high-speed, or Ultimate hit (`100 ms` @ 60 FPS).
-pub const HEAVY_HITSTOP_FRAMES: u32 = 6;
+/// Target perceived freeze frames for a weapon-vs-weapon parry (`0` in smooth 60 FPS standard).
+pub const PARRY_HITSTOP_FRAMES: u32 = 0;
+/// Target perceived freeze frames for a normal weapon hit (`0` in smooth 60 FPS standard).
+pub const NORMAL_HITSTOP_FRAMES: u32 = 0;
+/// Target perceived freeze frames for a heavy/Ultimate hit (`0` in smooth 60 FPS standard).
+pub const HEAVY_HITSTOP_FRAMES: u32 = 0;
+/// Target pre-shatter freeze frames for a mid-raid Raider Mini-KO (`~67 ms` @ 60 FPS).
+pub const MINI_KO_HITSTOP_FRAMES: u32 = 4;
 /// Target pre-shatter freeze frames for a KO finishing blow (`~133 ms` @ 60 FPS).
 pub const KO_HITSTOP_FRAMES: u32 = 8;
 /// Number of simulation ticks immediately preceding `ko_sim_tick` eligible for slow-mo lead-in.
@@ -43,19 +43,142 @@ pub const KO_SLOWMO_FRAMES_PER_TICK: u32 = 3;
 /// Peak subtle camera micro-zoom multiplier reached at the end of the KO slow-mo lead-in.
 pub const KO_SLOWMO_PEAK_ZOOM: f32 = 1.025;
 
+/// Centralized, UI-ready impact feel configuration controlling climax hitstop, local orb jitter,
+/// and climax-only camera shake/punch uniformly across all modes (`1v1`, Tournament, Boss Raid).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImpactFeelConfig {
+    /// Pre-shatter hold frames for a non-final mid-raid Raider Mini-KO (`4` frames).
+    pub mini_ko_hitstop_frames: u32,
+    /// Pre-shatter hold frames for a Final KO finishing blow (`8` frames).
+    pub ko_hitstop_frames: u32,
+    /// Mini-KO victim micro-jitter amplitude in screen pixels during pre-shatter freeze (`3.0 px`).
+    pub mini_ko_jitter_px: f32,
+    /// Mini-KO directional camera punch in screen pixels (`4.5 px`).
+    pub mini_ko_camera_punch_px: f32,
+    /// Mini-KO subtle camera micro-zoom multiplier (`1.012`).
+    pub mini_ko_camera_zoom: f32,
+    /// Final KO victim micro-jitter amplitude in screen pixels during pre-shatter freeze (`5.0 px`).
+    pub ko_jitter_px: f32,
+    /// Final KO directional camera punch in screen pixels (`8.0 px`).
+    pub ko_camera_punch_px: f32,
+    /// Final KO subtle camera micro-zoom multiplier (`1.025`).
+    pub ko_camera_zoom: f32,
+    /// Global camera shake intensity (`0.0..=1.0`) for `SimEvent::Enraged`.
+    pub enrage_camera_shake: f32,
+    /// Global camera shake intensity (`0.0..=1.0`) for `HitstopTier::MiniKo`.
+    pub mini_ko_camera_shake: f32,
+    /// Global camera shake intensity (`0.0..=1.0`) for `HitstopTier::Ko` (Final KO).
+    pub ko_camera_shake: f32,
+    /// Local world-meter orb jitter amplitude on weapon parries (applied to both orbs).
+    pub parry_orb_jitter_m: f32,
+    /// Local orb jitter duration in 60 Hz frames for weapon parries.
+    pub parry_orb_jitter_frames: u16,
+    /// Local world-meter orb jitter amplitude on projectile / hazard hits.
+    pub projectile_orb_jitter_m: f32,
+    /// Local orb jitter duration in 60 Hz frames for projectile / hazard hits.
+    pub projectile_orb_jitter_frames: u16,
+    /// Local world-meter orb jitter amplitude on normal melee weapon impacts.
+    pub normal_hit_orb_jitter_m: f32,
+    /// Local orb jitter duration in 60 Hz frames for normal melee weapon impacts.
+    pub normal_hit_orb_jitter_frames: u16,
+    /// Local world-meter orb jitter amplitude on heavy impacts, executes, and wall-slams.
+    pub heavy_hit_orb_jitter_m: f32,
+    /// Local orb jitter duration in 60 Hz frames for heavy impacts and wall-slams.
+    pub heavy_hit_orb_jitter_frames: u16,
+}
+
+impl ImpactFeelConfig {
+    /// Default smooth 60 FPS standard used uniformly across 1v1, Tournament, and Boss Raid.
+    pub const SMOOTH_60FPS: Self = Self {
+        mini_ko_hitstop_frames: MINI_KO_HITSTOP_FRAMES,
+        ko_hitstop_frames: KO_HITSTOP_FRAMES,
+        mini_ko_jitter_px: 3.0,
+        mini_ko_camera_punch_px: 4.5,
+        mini_ko_camera_zoom: 1.012,
+        ko_jitter_px: 5.0,
+        ko_camera_punch_px: 8.0,
+        ko_camera_zoom: KO_SLOWMO_PEAK_ZOOM,
+        enrage_camera_shake: 0.65,
+        mini_ko_camera_shake: 0.55,
+        ko_camera_shake: 1.0,
+        parry_orb_jitter_m: 0.050,
+        parry_orb_jitter_frames: 4,
+        projectile_orb_jitter_m: 0.055,
+        projectile_orb_jitter_frames: 4,
+        normal_hit_orb_jitter_m: 0.070,
+        normal_hit_orb_jitter_frames: 5,
+        heavy_hit_orb_jitter_m: 0.115,
+        heavy_hit_orb_jitter_frames: 6,
+    };
+
+    /// Resolves pre-shatter hold frames for `tier`.
+    #[must_use]
+    pub const fn target_frames(self, tier: HitstopTier) -> u32 {
+        match tier {
+            HitstopTier::MiniKo => self.mini_ko_hitstop_frames,
+            HitstopTier::Ko => self.ko_hitstop_frames,
+            HitstopTier::None | HitstopTier::Parry | HitstopTier::Normal | HitstopTier::Heavy => 0,
+        }
+    }
+
+    /// Resolves victim hitstop jitter amplitude in screen pixels for `tier`.
+    #[must_use]
+    pub const fn jitter_amp_px(self, tier: HitstopTier) -> f32 {
+        match tier {
+            HitstopTier::MiniKo => self.mini_ko_jitter_px,
+            HitstopTier::Ko => self.ko_jitter_px,
+            HitstopTier::None | HitstopTier::Parry | HitstopTier::Normal | HitstopTier::Heavy => {
+                0.0
+            }
+        }
+    }
+
+    /// Resolves directional camera punch magnitude in screen pixels for `tier`.
+    #[must_use]
+    pub const fn camera_punch_px(self, tier: HitstopTier) -> f32 {
+        match tier {
+            HitstopTier::MiniKo => self.mini_ko_camera_punch_px,
+            HitstopTier::Ko => self.ko_camera_punch_px,
+            HitstopTier::None | HitstopTier::Parry | HitstopTier::Normal | HitstopTier::Heavy => {
+                0.0
+            }
+        }
+    }
+
+    /// Resolves subtle camera micro-zoom multiplier for `tier`.
+    #[must_use]
+    pub const fn camera_zoom_mult(self, tier: HitstopTier) -> f32 {
+        match tier {
+            HitstopTier::MiniKo => self.mini_ko_camera_zoom,
+            HitstopTier::Ko => self.ko_camera_zoom,
+            HitstopTier::None | HitstopTier::Parry | HitstopTier::Normal | HitstopTier::Heavy => {
+                1.0
+            }
+        }
+    }
+}
+
+impl Default for ImpactFeelConfig {
+    fn default() -> Self {
+        Self::SMOOTH_60FPS
+    }
+}
+
 /// Coalesced impact severity tier for one 60 Hz simulation tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum HitstopTier {
     /// No hitstop triggered on this tick.
     #[default]
     None,
-    /// Quick crisp blade clash / heavy hazard bounce (`3` frames).
+    /// Legacy blade clash tier (`0` freeze frames in smooth 60 FPS standard).
     Parry,
-    /// Standard melee or heavy-projectile hit (`4` frames).
+    /// Legacy standard hit tier (`0` freeze frames in smooth 60 FPS standard; retained for audio helpers).
     Normal,
-    /// High-damage, high-speed, or active-Ultimate hit (`6` frames).
+    /// Legacy heavy hit tier (`0` freeze frames in smooth 60 FPS standard; retained for audio helpers).
     Heavy,
-    /// Finishing blow that eliminates a fighter (`8` pre-shatter hold frames).
+    /// Non-final mid-raid Raider elimination (`4` pre-shatter hold frames, no slow-mo lead-in).
+    MiniKo,
+    /// Finishing blow that ends the match (`8` pre-shatter hold frames).
     Ko,
 }
 
@@ -63,13 +186,7 @@ impl HitstopTier {
     /// Target on-screen freeze length in 60 Hz frames.
     #[must_use]
     pub const fn target_frames(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::Parry => PARRY_HITSTOP_FRAMES,
-            Self::Normal => NORMAL_HITSTOP_FRAMES,
-            Self::Heavy => HEAVY_HITSTOP_FRAMES,
-            Self::Ko => KO_HITSTOP_FRAMES,
-        }
+        ImpactFeelConfig::SMOOTH_60FPS.target_frames(self)
     }
 
     /// Number of initial rendered frames the victim flashes solid ivory (`IMPACT_FLASH_IVORY`).
@@ -77,48 +194,33 @@ impl HitstopTier {
     pub const fn solid_flash_frames(self) -> u16 {
         match self {
             Self::None | Self::Parry => 0,
-            Self::Normal => 2,
+            Self::Normal | Self::MiniKo => 2,
             Self::Heavy | Self::Ko => 3,
         }
     }
 
-    /// Deterministic victim micro-jitter amplitude in screen pixels during hitstop.
+    /// Deterministic victim micro-jitter amplitude in screen pixels during climax hitstop.
     #[must_use]
     pub const fn jitter_amp_px(self) -> f32 {
-        match self {
-            Self::None | Self::Parry => 0.0,
-            Self::Normal => 3.5,
-            Self::Heavy => 4.5,
-            Self::Ko => 5.0,
-        }
+        ImpactFeelConfig::SMOOTH_60FPS.jitter_amp_px(self)
     }
 
     /// Directional camera punch magnitude in screen pixels along the blow vector.
     #[must_use]
     pub const fn camera_punch_px(self) -> f32 {
-        match self {
-            Self::None => 0.0,
-            Self::Parry => 4.0,
-            Self::Normal => 5.5,
-            Self::Heavy => 7.0,
-            Self::Ko => 8.0,
-        }
+        ImpactFeelConfig::SMOOTH_60FPS.camera_punch_px(self)
     }
 
-    /// Subtle camera micro-zoom multiplier (reserved for `Heavy` and `Ko` impacts).
+    /// Subtle camera micro-zoom multiplier (reserved for climax `MiniKo` and `Ko` impacts).
     #[must_use]
     pub const fn camera_zoom_mult(self) -> f32 {
-        match self {
-            Self::None | Self::Parry | Self::Normal => 1.0,
-            Self::Heavy => 1.018,
-            Self::Ko => 1.025,
-        }
+        ImpactFeelConfig::SMOOTH_60FPS.camera_zoom_mult(self)
     }
 
-    /// Returns `true` when this tier represents a damaging hit (`Normal`, `Heavy`, or `Ko`).
+    /// Returns `true` when this tier represents a damaging hit (`Normal`, `Heavy`, `MiniKo`, or `Ko`).
     #[must_use]
     pub const fn is_hit(self) -> bool {
-        matches!(self, Self::Normal | Self::Heavy | Self::Ko)
+        matches!(self, Self::Normal | Self::Heavy | Self::MiniKo | Self::Ko)
     }
 }
 
@@ -173,8 +275,11 @@ pub struct HitstopPlanEntry {
     pub slowmo_frames: u32,
     /// Zero-based frame offset inside the KO slow-mo lead-in sequence (`None` when not slow-mo).
     pub slowmo_frame_offset: Option<u32>,
-    /// When `true`, `extra_holds` pre-shatter freeze frames play *before* the single shatter frame.
+    /// When `true`, `extra_holds` pre-shatter freeze frames play *before* the Final KO shatter frame.
     pub is_ko_split: bool,
+    /// When `true`, `extra_holds` (`4`) pre-shatter freeze frames play *before* a non-final Mini-KO shatter
+    /// frame without entering post-KO tail mode or clearing active projectiles.
+    pub is_mini_ko_split: bool,
     /// Coalesced hitstop trigger for this tick.
     pub trigger: HitstopTrigger,
 }
@@ -188,6 +293,8 @@ pub struct HitstopStats {
     pub normal_hit_events: u32,
     /// Count of coalesced `Heavy`-tier hit ticks inside the rendered window.
     pub heavy_hit_events: u32,
+    /// Count of coalesced `MiniKo`-tier mid-raid elimination ticks inside the rendered window.
+    pub mini_ko_events: u32,
     /// Count of coalesced `Ko`-tier ticks inside the rendered window.
     pub ko_events: u32,
     /// Total extra hold frames inserted by hitstop freezes.
@@ -236,8 +343,15 @@ impl ExpandedTimeline {
 }
 
 /// Classifies all discrete events in `snap` and coalesces them to the single strongest [`HitstopTrigger`].
+///
+/// Under the smooth 60 FPS standard, only eliminations trigger global hitstop freeze frames:
+/// - `SimEvent::Eliminated` with `!snap.stats.is_finished` -> [`HitstopTier::MiniKo`] (`4f`)
+/// - `SimEvent::Eliminated` with `snap.stats.is_finished` -> [`HitstopTier::Ko`] (`8f`)
+///
+/// All regular combat events (`Parry`, `Impact`, `ProjectileHit`, `WallSlam`, `HazardHit`,
+/// `UltimateActivated`) classify as [`HitstopTier::None`] (`0` freeze frames) and convey impact
+/// weight via per-entity local `orb_jitter`, solid ivory flash, particles, and procedural SFX.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn classify_tick_hitstop(
     prev: Option<&RenderSnapshot>,
     snap: &RenderSnapshot,
@@ -247,156 +361,35 @@ pub fn classify_tick_hitstop(
         return best;
     }
 
-    // Track the strongest same-tick Impact or WallSlam attacker & damage in case `Eliminated` also fires.
-    let same_tick_impact = snap.events.iter().find_map(|ev| match ev {
-        SimEvent::Impact {
-            attacker_id,
-            damage,
-            ..
-        }
-        | SimEvent::WallSlam {
-            attacker_id,
-            damage,
-            ..
-        } => Some((attacker_id.as_str(), *damage)),
-        _ => None,
-    });
-
     for event in &snap.events {
-        let candidate = match event {
-            SimEvent::Eliminated {
-                runner_id,
-                killer_id,
-                position,
-                ..
-            } => {
-                let attacker = killer_id
-                    .as_deref()
-                    .or_else(|| same_tick_impact.map(|(a, _)| a));
-                let damage = same_tick_impact.map_or(0.0, |(_, d)| d);
-                let dir =
-                    attacker.map_or([1.0, 0.0], |a| direction_between(prev, snap, a, runner_id));
-                HitstopTrigger {
-                    tier: HitstopTier::Ko,
-                    victim_id: Some(runner_id.clone()),
-                    attacker_id: attacker.map(str::to_owned),
-                    impact_dir: dir,
-                    contact_pos: *position,
-                    damage: sanitize_nonneg(damage),
-                }
-            }
-            SimEvent::Impact {
-                attacker_id,
-                defender_id,
-                damage,
-                position,
-                ..
-            } => {
-                let dmg = sanitize_nonneg(*damage);
-                let att_ult = is_ultimate_active(prev, snap, attacker_id);
-                let rel_speed = relative_speed(prev, snap, attacker_id, defender_id);
-                let tier = if dmg >= HEAVY_HIT_DAMAGE || att_ult || rel_speed >= HEAVY_HIT_REL_SPEED
-                {
-                    HitstopTier::Heavy
-                } else {
-                    HitstopTier::Normal
-                };
-                HitstopTrigger {
-                    tier,
-                    victim_id: Some(defender_id.clone()),
-                    attacker_id: Some(attacker_id.clone()),
-                    impact_dir: direction_between(prev, snap, attacker_id, defender_id),
-                    contact_pos: *position,
-                    damage: dmg,
-                }
-            }
-            SimEvent::ProjectileHit {
-                owner_id,
-                target_id,
-                damage,
-                position,
-                ..
-            } => {
-                let dmg = sanitize_nonneg(*damage);
-                let tier = if dmg >= HEAVY_HIT_DAMAGE {
-                    HitstopTier::Heavy
-                } else if dmg >= PROJECTILE_HITSTOP_MIN_DAMAGE {
-                    HitstopTier::Normal
-                } else {
-                    HitstopTier::None
-                };
-                HitstopTrigger {
-                    tier,
-                    victim_id: (tier != HitstopTier::None).then(|| target_id.clone()),
-                    attacker_id: Some(owner_id.clone()),
-                    impact_dir: direction_between(prev, snap, owner_id, target_id),
-                    contact_pos: *position,
-                    damage: dmg,
-                }
-            }
-            SimEvent::HazardHit {
-                runner_id,
-                damage,
-                position,
-                ..
-            } => {
-                let dmg = sanitize_nonneg(*damage);
-                let tier = if dmg >= HAZARD_HITSTOP_MIN_DAMAGE {
-                    HitstopTier::Parry
-                } else {
-                    HitstopTier::None
-                };
-                HitstopTrigger {
-                    tier,
-                    victim_id: (tier != HitstopTier::None).then(|| runner_id.clone()),
-                    attacker_id: None,
-                    impact_dir: normalize_or_default([position[0], position[1]]),
-                    contact_pos: *position,
-                    damage: dmg,
-                }
-            }
-            SimEvent::Parry {
-                first_id,
-                second_id,
-                position,
-                ..
-            } => HitstopTrigger {
-                tier: HitstopTier::Parry,
-                victim_id: None,
-                attacker_id: None,
-                impact_dir: direction_between(prev, snap, first_id, second_id),
-                contact_pos: *position,
-                damage: 0.0,
-            },
-            SimEvent::WallSlam {
-                attacker_id,
-                defender_id,
-                damage,
-                position,
-                ..
-            } => {
-                let dmg = sanitize_nonneg(*damage);
-                let att_ult = is_ultimate_active(prev, snap, attacker_id);
-                let tier = if dmg >= 12.0 || att_ult {
-                    HitstopTier::Heavy
-                } else {
-                    HitstopTier::Normal
-                };
-                HitstopTrigger {
-                    tier,
-                    victim_id: Some(defender_id.clone()),
-                    attacker_id: Some(attacker_id.clone()),
-                    impact_dir: direction_between(prev, snap, attacker_id, defender_id),
-                    contact_pos: *position,
-                    damage: dmg,
-                }
-            }
-            SimEvent::WallBounce { .. }
-            | SimEvent::UltimateActivated { .. }
-            | SimEvent::UltimateEnded { .. }
-            | SimEvent::ProjectileSpawned { .. }
-            | SimEvent::Healed { .. }
-            | SimEvent::Enraged { .. } => continue,
+        let SimEvent::Eliminated {
+            runner_id,
+            killer_id,
+            position,
+            ..
+        } = event
+        else {
+            continue;
+        };
+
+        let matched_impact = find_same_tick_impact_for_victim(&snap.events, runner_id);
+        let attacker = killer_id
+            .as_deref()
+            .or_else(|| matched_impact.map(|(a, _)| a));
+        let damage = matched_impact.map_or(0.0, |(_, d)| d);
+        let dir = attacker.map_or([1.0, 0.0], |a| direction_between(prev, snap, a, runner_id));
+        let tier = if snap.stats.is_finished {
+            HitstopTier::Ko
+        } else {
+            HitstopTier::MiniKo
+        };
+        let candidate = HitstopTrigger {
+            tier,
+            victim_id: Some(runner_id.clone()),
+            attacker_id: attacker.map(str::to_owned),
+            impact_dir: dir,
+            contact_pos: *position,
+            damage: sanitize_nonneg(damage),
         };
 
         if candidate.tier > best.tier
@@ -429,6 +422,7 @@ pub fn build_expanded_timeline(
     build_expanded_timeline_from_records(&records, start_tick, ko_tick)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build_expanded_timeline_from_records(
     records: &[SimTickRecord],
     start_tick: u64,
@@ -466,8 +460,9 @@ pub(crate) fn build_expanded_timeline_from_records(
     for rec in slice {
         let tier = rec.trigger.tier;
         let is_ko_split = tier == HitstopTier::Ko;
+        let is_mini_ko_split = tier == HitstopTier::MiniKo;
         let target = tier.target_frames();
-        let core_hold = if is_ko_split {
+        let core_hold = if is_ko_split || is_mini_ko_split {
             0
         } else {
             rec.core_hit_stop_ticks
@@ -475,7 +470,7 @@ pub(crate) fn build_expanded_timeline_from_records(
         let extra_holds = target.saturating_sub(core_hold);
 
         // Expand active, non-hitstop simulation ticks inside the slow-mo lead-in window to 3x
-        // interpolated frames. Ticks that carry Parry/Normal/Heavy hitstop or `sim-core` freeze
+        // interpolated frames. Ticks that carry Parry/Normal/Heavy/MiniKo hitstop or `sim-core` freeze
         // ticks stay at `slowmo_frames = 1` so we never double-expand hitstop + slow-mo.
         let in_slowmo_window =
             slowmo_window.is_some_and(|(s, e)| rec.sim_index >= s && rec.sim_index < e);
@@ -504,6 +499,9 @@ pub(crate) fn build_expanded_timeline_from_records(
             HitstopTier::Heavy => {
                 stats.heavy_hit_events = stats.heavy_hit_events.saturating_add(1);
             }
+            HitstopTier::MiniKo => {
+                stats.mini_ko_events = stats.mini_ko_events.saturating_add(1);
+            }
             HitstopTier::Ko => stats.ko_events = stats.ko_events.saturating_add(1),
         }
         stats.total_effective_freeze_frames = stats
@@ -529,6 +527,7 @@ pub(crate) fn build_expanded_timeline_from_records(
             slowmo_frames,
             slowmo_frame_offset,
             is_ko_split,
+            is_mini_ko_split,
             trigger: rec.trigger.clone(),
         });
         cursor = cursor
@@ -645,34 +644,60 @@ pub fn plan_match_hitstop(
     Ok((hash, timeline))
 }
 
+fn find_same_tick_impact_for_victim<'a>(
+    events: &'a [SimEvent],
+    victim_id: &str,
+) -> Option<(&'a str, f32)> {
+    // Prefer an exact same-tick `Impact` or `WallSlam` whose `defender_id == victim_id`
+    // (crucial in multi-fighter Boss Raid ticks where multiple impacts happen simultaneously).
+    let mut best: Option<(&'a str, f32)> = None;
+    for ev in events {
+        let candidate = match ev {
+            SimEvent::Impact {
+                attacker_id,
+                defender_id,
+                damage,
+                ..
+            }
+            | SimEvent::WallSlam {
+                attacker_id,
+                defender_id,
+                damage,
+                ..
+            } if defender_id == victim_id => Some((attacker_id.as_str(), *damage)),
+            SimEvent::ProjectileHit {
+                owner_id,
+                target_id,
+                damage,
+                ..
+            } if target_id == victim_id => Some((owner_id.as_str(), *damage)),
+            _ => None,
+        };
+        if let Some((att, dmg)) = candidate
+            && best.is_none_or(|(_, prev_dmg)| dmg > prev_dmg)
+        {
+            best = Some((att, dmg));
+        }
+    }
+    best.or_else(|| {
+        events.iter().find_map(|ev| match ev {
+            SimEvent::Impact {
+                attacker_id,
+                damage,
+                ..
+            }
+            | SimEvent::WallSlam {
+                attacker_id,
+                damage,
+                ..
+            } => Some((attacker_id.as_str(), *damage)),
+            _ => None,
+        })
+    })
+}
+
 fn find_body<'a>(snap: &'a RenderSnapshot, id: &str) -> Option<&'a sim_core::BodySnapshot> {
     snap.bodies.iter().find(|b| b.id == id)
-}
-
-fn is_ultimate_active(prev: Option<&RenderSnapshot>, snap: &RenderSnapshot, id: &str) -> bool {
-    let now = find_body(snap, id).is_some_and(|b| b.ultimate_active_ticks > 0);
-    let before = prev
-        .and_then(|p| find_body(p, id))
-        .is_some_and(|b| b.ultimate_active_ticks > 0);
-    now || before
-}
-
-fn relative_speed(
-    prev: Option<&RenderSnapshot>,
-    snap: &RenderSnapshot,
-    a_id: &str,
-    b_id: &str,
-) -> f32 {
-    let pair = prev
-        .and_then(|p| Some((find_body(p, a_id)?, find_body(p, b_id)?)))
-        .filter(|(a, b)| !a.eliminated && !b.eliminated)
-        .or_else(|| Some((find_body(snap, a_id)?, find_body(snap, b_id)?)));
-    let Some((a, b)) = pair else {
-        return 0.0;
-    };
-    let dvx = a.velocity[0] - b.velocity[0];
-    let dvy = a.velocity[1] - b.velocity[1];
-    sanitize_nonneg(dvx.hypot(dvy))
 }
 
 fn direction_between(

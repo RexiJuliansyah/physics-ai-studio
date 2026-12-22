@@ -4,10 +4,11 @@
 //! Never mutates or replaces `sim-core` physics or `final_state_hash`; operates strictly on
 //! rendered display snapshots during the slow-mo lead-in and post-KO tail.
 
+use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use sim_core::{
-    ArenaConfig, ContestantConfig, FIXED_DT, PrefabKind, RenderSnapshot,
+    ArenaConfig, BodySnapshot, ContestantConfig, FIXED_DT, PrefabKind, RenderSnapshot,
     chamfered_square_inner_params,
 };
 
@@ -331,7 +332,22 @@ impl ArenaInteriorBounds {
     }
 }
 
-/// Deterministic post-KO visual animation controller for the surviving winner.
+/// Per-survivor post-KO follow-through animation state.
+#[derive(Debug, Clone)]
+struct SurvivorFollowThrough {
+    runner_id: String,
+    body_radius: f32,
+    weapon_angle: f32,
+    rotation_rad: f32,
+    position: [f32; 2],
+    glide_vel: [f32; 2],
+    body_angvel: f32,
+    angle_steps: Vec<f32>,
+    total_arc_deg: f32,
+}
+
+/// Deterministic post-KO visual animation controller for all surviving winners (1 in 1v1, or
+/// 1–4 surviving Raiders in Boss Raid).
 ///
 /// Replaces the static post-KO `sim-core` freeze with:
 /// - Smooth weapon spin completion (`~225°–350°`) in the exact pre-KO `omega` direction with a
@@ -340,17 +356,9 @@ impl ArenaInteriorBounds {
 /// - Clean removal of leftover projectiles once shatter occurs.
 #[derive(Debug, Clone)]
 pub struct WinnerFollowThrough {
-    winner_id: String,
-    body_radius: f32,
+    survivors: Vec<SurvivorFollowThrough>,
     bounds: ArenaInteriorBounds,
-    weapon_angle: f32,
-    rotation_rad: f32,
-    position: [f32; 2],
-    glide_vel: [f32; 2],
-    body_angvel: f32,
-    angle_steps: Vec<f32>,
     glide_frames: u32,
-    total_arc_deg: f32,
     frame_cursor: u32,
 }
 
@@ -360,7 +368,6 @@ impl WinnerFollowThrough {
     /// Returns `None` when there is no surviving winner (e.g., simultaneous double-KO draw) or
     /// `available_post_ko_frames == 0`.
     #[must_use]
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn new(
         ko_snap: &RenderSnapshot,
         contestants: &[ContestantConfig],
@@ -368,41 +375,44 @@ impl WinnerFollowThrough {
         pre_ko_omega: Option<f32>,
         available_post_ko_frames: u64,
     ) -> Option<Self> {
+        let mut omegas = BTreeMap::new();
+        if let Some(w) = pre_ko_omega {
+            let lead_id = ko_snap
+                .stats
+                .winner_id
+                .as_deref()
+                .and_then(|id| ko_snap.bodies.iter().find(|b| b.id == id && !b.eliminated))
+                .or_else(|| ko_snap.bodies.iter().find(|b| !b.eliminated))
+                .map(|b| b.id.clone());
+            if let Some(id) = lead_id {
+                omegas.insert(id, w);
+            }
+        }
+        Self::new_multi(
+            ko_snap,
+            contestants,
+            bounds,
+            &omegas,
+            available_post_ko_frames,
+        )
+    }
+
+    /// Initializes a post-KO follow-through controller covering every surviving fighter in
+    /// `ko_snap` (1 survivor in 1v1; up to 4 surviving Raiders when Raiders win a Boss Raid).
+    ///
+    /// Returns `None` when no living fighter remains or `available_post_ko_frames == 0`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub fn new_multi(
+        ko_snap: &RenderSnapshot,
+        contestants: &[ContestantConfig],
+        bounds: ArenaInteriorBounds,
+        pre_ko_omegas: &BTreeMap<String, f32>,
+        available_post_ko_frames: u64,
+    ) -> Option<Self> {
         if available_post_ko_frames == 0 {
             return None;
         }
-        let winner_body = ko_snap
-            .stats
-            .winner_id
-            .as_deref()
-            .and_then(|id| ko_snap.bodies.iter().find(|b| b.id == id && !b.eliminated))
-            .or_else(|| ko_snap.bodies.iter().find(|b| !b.eliminated))?;
-
-        let cfg = contestants.iter().find(|c| c.id == winner_body.id);
-        let body_radius = cfg.map_or(0.55, |c| c.weapon.body_radius);
-        let fallback_speed = cfg.map_or(FALLBACK_MIN_OMEGA, |c| {
-            c.weapon
-                .initial_angular_velocity
-                .abs()
-                .max(FALLBACK_MIN_OMEGA)
-        });
-
-        let omega = match pre_ko_omega {
-            Some(w) if w.is_finite() && w.abs() >= 0.5 => w,
-            Some(w) if w.is_finite() && w.abs() > 1e-4 => fallback_speed.copysign(w),
-            _ => {
-                let sign = cfg.map_or(1.0_f32, |c| {
-                    if c.weapon.initial_angular_velocity < 0.0 {
-                        -1.0
-                    } else {
-                        1.0
-                    }
-                });
-                fallback_speed * sign
-            }
-        };
-        let sign = if omega < 0.0 { -1.0_f32 } else { 1.0_f32 };
-
         let max_frames = u32::try_from(available_post_ko_frames.min(u64::from(u32::MAX)))
             .unwrap_or(DEFAULT_FOLLOW_THROUGH_FRAMES);
         // Leave a short calm landing beat at the end when the tail is long enough so the weapon
@@ -416,53 +426,109 @@ impl WinnerFollowThrough {
         } else {
             max_frames
         };
-
-        let length_ratio =
-            (follow_frames as f32 / DEFAULT_FOLLOW_THROUGH_FRAMES as f32).clamp(0.15, 1.0);
-        let raw_arc_rad = omega.abs() * (follow_frames as f32 * FIXED_DT) * 0.68;
-        let min_arc_rad = (MIN_FOLLOW_THROUGH_ARC_DEG * length_ratio).to_radians();
-        let max_arc_rad = (MAX_FOLLOW_THROUGH_ARC_DEG * length_ratio).to_radians();
-        let target_arc_rad = raw_arc_rad.clamp(min_arc_rad, max_arc_rad);
-
-        let angle_steps = build_follow_through_angle_steps(follow_frames, target_arc_rad * sign);
         let glide_frames = BODY_GLIDE_FRAMES.min(max_frames);
 
-        // Sanitize & cap initial linear velocity for a weighty, controlled inertial glide.
-        let init_vel = [
-            sanitize_finite(winner_body.velocity[0]),
-            sanitize_finite(winner_body.velocity[1]),
-        ];
-        let speed = init_vel[0].hypot(init_vel[1]);
-        let glide_vel = if speed > MAX_GLIDE_INITIAL_SPEED {
-            let scale = MAX_GLIDE_INITIAL_SPEED / speed;
-            [init_vel[0] * scale, init_vel[1] * scale]
-        } else {
-            init_vel
-        };
+        // Order lead winner first so `total_arc_deg()` / `follow_through_frames()` mirror 1v1.
+        let mut living: Vec<&BodySnapshot> =
+            ko_snap.bodies.iter().filter(|b| !b.eliminated).collect();
+        if living.is_empty() {
+            return None;
+        }
+        if let Some(winner_id) = ko_snap.stats.winner_id.as_deref()
+            && let Some(pos) = living.iter().position(|b| b.id == winner_id)
+            && pos > 0
+        {
+            living.swap(0, pos);
+        }
 
-        let (clamped_pos, clamped_vel) =
-            bounds.clamp_circle(winner_body.position, glide_vel, body_radius);
+        let mut survivors = Vec::with_capacity(living.len());
+        for body in living {
+            let cfg = contestants.iter().find(|c| c.id == body.id);
+            let body_radius = if body.body_radius.is_finite() && body.body_radius > 0.0 {
+                body.body_radius
+            } else {
+                cfg.map_or(0.55, |c| c.weapon.body_radius)
+            };
+            let fallback_speed = cfg.map_or(FALLBACK_MIN_OMEGA, |c| {
+                c.weapon
+                    .initial_angular_velocity
+                    .abs()
+                    .max(FALLBACK_MIN_OMEGA)
+            });
+            let pre_omega = pre_ko_omegas.get(&body.id).copied();
+            let omega = match pre_omega {
+                Some(w) if w.is_finite() && w.abs() >= 0.5 => w,
+                Some(w) if w.is_finite() && w.abs() > 1e-4 => fallback_speed.copysign(w),
+                _ => {
+                    let sign = cfg.map_or(1.0_f32, |c| {
+                        if c.weapon.initial_angular_velocity < 0.0 {
+                            -1.0
+                        } else {
+                            1.0
+                        }
+                    });
+                    fallback_speed * sign
+                }
+            };
+            let sign = if omega < 0.0 { -1.0_f32 } else { 1.0_f32 };
+
+            let length_ratio =
+                (follow_frames as f32 / DEFAULT_FOLLOW_THROUGH_FRAMES as f32).clamp(0.15, 1.0);
+            let raw_arc_rad = omega.abs() * (follow_frames as f32 * FIXED_DT) * 0.68;
+            let min_arc_rad = (MIN_FOLLOW_THROUGH_ARC_DEG * length_ratio).to_radians();
+            let max_arc_rad = (MAX_FOLLOW_THROUGH_ARC_DEG * length_ratio).to_radians();
+            let target_arc_rad = raw_arc_rad.clamp(min_arc_rad, max_arc_rad);
+            let angle_steps =
+                build_follow_through_angle_steps(follow_frames, target_arc_rad * sign);
+
+            let init_vel = [
+                sanitize_finite(body.velocity[0]),
+                sanitize_finite(body.velocity[1]),
+            ];
+            let speed = init_vel[0].hypot(init_vel[1]);
+            let glide_vel = if speed > MAX_GLIDE_INITIAL_SPEED {
+                let scale = MAX_GLIDE_INITIAL_SPEED / speed;
+                [init_vel[0] * scale, init_vel[1] * scale]
+            } else {
+                init_vel
+            };
+            let (clamped_pos, clamped_vel) =
+                bounds.clamp_circle(body.position, glide_vel, body_radius);
+
+            survivors.push(SurvivorFollowThrough {
+                runner_id: body.id.clone(),
+                body_radius,
+                weapon_angle: sanitize_finite(body.weapon_angle),
+                rotation_rad: sanitize_finite(body.rotation_rad),
+                position: clamped_pos,
+                glide_vel: clamped_vel,
+                body_angvel: sanitize_finite(body.angular_velocity).clamp(-12.0, 12.0),
+                angle_steps,
+                total_arc_deg: target_arc_rad.to_degrees(),
+            });
+        }
 
         Some(Self {
-            winner_id: winner_body.id.clone(),
-            body_radius,
+            survivors,
             bounds,
-            weapon_angle: sanitize_finite(winner_body.weapon_angle),
-            rotation_rad: sanitize_finite(winner_body.rotation_rad),
-            position: clamped_pos,
-            glide_vel: clamped_vel,
-            body_angvel: sanitize_finite(winner_body.angular_velocity).clamp(-12.0, 12.0),
-            angle_steps,
             glide_frames,
-            total_arc_deg: target_arc_rad.to_degrees(),
             frame_cursor: 0,
         })
+    }
+
+    /// Number of surviving fighters being animated in this follow-through controller.
+    #[must_use]
+    pub fn survivor_count(&self) -> usize {
+        self.survivors.len()
     }
 
     /// Number of active post-shatter weapon follow-through frames (`0.60–0.80 s` typical).
     #[must_use]
     pub fn follow_through_frames(&self) -> u32 {
-        u32::try_from(self.angle_steps.len()).unwrap_or(0)
+        self.survivors
+            .first()
+            .and_then(|s| u32::try_from(s.angle_steps.len()).ok())
+            .unwrap_or(0)
     }
 
     /// Active weapon follow-through duration in seconds.
@@ -472,58 +538,67 @@ impl WinnerFollowThrough {
         (self.follow_through_frames() as f32) * FIXED_DT
     }
 
-    /// Total angular arc in degrees swept by the winner's weapon during follow-through.
+    /// Total angular arc in degrees swept by the lead surviving winner's weapon during follow-through.
     #[must_use]
-    pub const fn total_arc_deg(&self) -> f32 {
-        self.total_arc_deg
+    pub fn total_arc_deg(&self) -> f32 {
+        self.survivors.first().map_or(0.0, |s| s.total_arc_deg)
     }
 
-    /// Advances the follow-through animation by one 60 Hz frame and writes the updated winner pose
-    /// (and cleared projectiles) into `display_snapshot`.
+    /// Advances the follow-through animation by one 60 Hz frame and writes all updated survivor
+    /// poses (and cleared projectiles) into `display_snapshot`.
     #[allow(clippy::cast_precision_loss)]
     pub fn apply_frame(&mut self, display_snapshot: &mut RenderSnapshot) {
         let k = self.frame_cursor;
         let idx = usize::try_from(k).unwrap_or(usize::MAX);
 
-        if let Some(&da) = self.angle_steps.get(idx) {
-            self.weapon_angle = wrap_angle_signed(self.weapon_angle + da);
-        }
-
-        let current_vel = if k < self.glide_frames && self.glide_frames > 0 {
-            let u = (k as f32 + 0.5) / (self.glide_frames as f32);
-            let ease_vel = 0.55 * (1.0 - u).powi(2);
-            let step_vel = [self.glide_vel[0] * ease_vel, self.glide_vel[1] * ease_vel];
-            let next_pos = [
-                self.position[0] + step_vel[0] * FIXED_DT,
-                self.position[1] + step_vel[1] * FIXED_DT,
-            ];
-            let (clamped_pos, clamped_vel) =
-                self.bounds
-                    .clamp_circle(next_pos, self.glide_vel, self.body_radius);
-            self.position = clamped_pos;
-            self.glide_vel = clamped_vel;
-            self.rotation_rad =
-                wrap_angle_signed(self.rotation_rad + self.body_angvel * ease_vel * FIXED_DT);
-            [self.glide_vel[0] * ease_vel, self.glide_vel[1] * ease_vel]
-        } else {
-            self.glide_vel = [0.0, 0.0];
-            [0.0, 0.0]
-        };
-
         // Clear stale `sim-core` hitstop counter and leftover projectiles at shatter/post-KO so
-        // the winner's slash trail stays alive during follow-through and no projectiles freeze mid-air.
+        // surviving slash trails stay alive during follow-through and no projectiles freeze mid-air.
         display_snapshot.hit_stop_ticks = 0;
         display_snapshot.projectiles.clear();
 
-        if let Some(winner) = display_snapshot
-            .bodies
-            .iter_mut()
-            .find(|b| b.id == self.winner_id && !b.eliminated)
-        {
-            winner.position = self.position;
-            winner.velocity = current_vel;
-            winner.weapon_angle = self.weapon_angle;
-            winner.rotation_rad = self.rotation_rad;
+        for survivor in &mut self.survivors {
+            if let Some(&da) = survivor.angle_steps.get(idx) {
+                survivor.weapon_angle = wrap_angle_signed(survivor.weapon_angle + da);
+            }
+
+            let current_vel = if k < self.glide_frames && self.glide_frames > 0 {
+                let u = (k as f32 + 0.5) / (self.glide_frames as f32);
+                let ease_vel = 0.55 * (1.0 - u).powi(2);
+                let step_vel = [
+                    survivor.glide_vel[0] * ease_vel,
+                    survivor.glide_vel[1] * ease_vel,
+                ];
+                let next_pos = [
+                    survivor.position[0] + step_vel[0] * FIXED_DT,
+                    survivor.position[1] + step_vel[1] * FIXED_DT,
+                ];
+                let (clamped_pos, clamped_vel) =
+                    self.bounds
+                        .clamp_circle(next_pos, survivor.glide_vel, survivor.body_radius);
+                survivor.position = clamped_pos;
+                survivor.glide_vel = clamped_vel;
+                survivor.rotation_rad = wrap_angle_signed(
+                    survivor.rotation_rad + survivor.body_angvel * ease_vel * FIXED_DT,
+                );
+                [
+                    survivor.glide_vel[0] * ease_vel,
+                    survivor.glide_vel[1] * ease_vel,
+                ]
+            } else {
+                survivor.glide_vel = [0.0, 0.0];
+                [0.0, 0.0]
+            };
+
+            if let Some(body) = display_snapshot
+                .bodies
+                .iter_mut()
+                .find(|b| b.id == survivor.runner_id && !b.eliminated)
+            {
+                body.position = survivor.position;
+                body.velocity = current_vel;
+                body.weapon_angle = survivor.weapon_angle;
+                body.rotation_rad = survivor.rotation_rad;
+            }
         }
 
         self.frame_cursor = self.frame_cursor.saturating_add(1);

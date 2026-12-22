@@ -7,9 +7,10 @@ use sim_core::{
     ContestantConfig, FIXED_DT, ProjectileKind, RenderSnapshot, SimEvent, WeaponArchetype,
 };
 
-use crate::hitstop::{HitstopTier, HitstopTrigger};
+use crate::hitstop::{HEAVY_HIT_DAMAGE, HitstopTier, HitstopTrigger, ImpactFeelConfig};
 use crate::palette::{
-    ARENA_IMPACT_SPARK, IMPACT_FLASH_IVORY, LinearColor, resolve_fighter_orb_palette,
+    ARENA_IMPACT_SPARK, BADGE_ELIM_RED, GOLD_ACCENT, IMPACT_FLASH_IVORY, LinearColor,
+    resolve_fighter_orb_palette,
 };
 
 /// Maximum historical weapon samples retained per runner for 2D arc slash trails.
@@ -30,6 +31,54 @@ const JITTER_PATTERN: [(f32, f32); 8] = [
     (-0.74, -0.48),
     (0.76, 0.44),
 ];
+
+/// Deterministic per-entity local impact micro-jitter state in world meters.
+///
+/// Applied exclusively to orbs directly involved in a `Parry`, `Impact`, `ProjectileHit`,
+/// `WallSlam`, `HazardHit`, or `Enraged` event so the arena walls, floor, camera, and
+/// uninvolved fighters remain 100% rock-steady at 60 FPS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbJitterState {
+    /// Normalized world-space impulse direction (`[dx, dy]`, `+Y` up).
+    pub dir: [f32; 2],
+    /// Initial peak jitter amplitude in world meters.
+    pub amplitude_m: f32,
+    /// Current elapsed frame (`0..total_frames`).
+    pub frame: u16,
+    /// Total duration in 60 Hz frames (`4..=6`).
+    pub total_frames: u16,
+}
+
+impl OrbJitterState {
+    /// Evaluates the current deterministic world-space offset `[dx_m, dy_m]` (`+Y` up)
+    /// with crisp quadratic decay over `0..total_frames`.
+    #[must_use]
+    pub fn offset_m(self) -> [f32; 2] {
+        if self.total_frames == 0 || self.frame >= self.total_frames || self.amplitude_m <= 0.0 {
+            return [0.0, 0.0];
+        }
+        let idx = usize::from(self.frame) % JITTER_PATTERN.len();
+        let (along, perp) = JITTER_PATTERN.get(idx).copied().unwrap_or((1.0, 0.0));
+        let t = f32::from(self.frame) / f32::from(self.total_frames);
+        let decay = (1.0 - t) * (1.0 - t);
+        let mag = self.amplitude_m * decay;
+        let d = self.dir;
+        [
+            (d[0] * along - d[1] * perp) * mag,
+            (d[1] * along + d[0] * perp) * mag,
+        ]
+    }
+
+    /// Remaining peak magnitude (used to decide whether a stronger hit overrides an active jitter).
+    #[must_use]
+    pub fn remaining_amplitude_m(self) -> f32 {
+        if self.total_frames == 0 || self.frame >= self.total_frames {
+            return 0.0;
+        }
+        let t = f32::from(self.frame) / f32::from(self.total_frames);
+        self.amplitude_m * (1.0 - t) * (1.0 - t)
+    }
+}
 
 /// Active hitstop freeze FX state tracked across both `extra_holds` and `sim-core`'s paused ticks.
 #[derive(Debug, Clone)]
@@ -133,13 +182,17 @@ pub struct ShockRing {
     pub accent_color: Option<LinearColor>,
 }
 
-/// Visual style category for floating manga callouts (`-18`, `+12`, `KO!`).
+/// Visual style category for floating manga callouts (`-18`, `+12`, `1 DOWN!`, `PHASE 2!`, `KO!`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalloutKind {
     /// Floating damage number (`-18`).
     Damage,
     /// Floating bright-green HP recovery number (`+3`, `+12`).
     Heal,
+    /// Mid-raid Raider elimination callout (`1 DOWN!`, `2 DOWN!`, `3 DOWN!`).
+    MiniKo,
+    /// One-time Boss Phase 2 enrage transition callout (`PHASE 2!`).
+    Enrage,
     /// High-priority knockout callout (`KO!`).
     Ko,
 }
@@ -184,7 +237,11 @@ pub struct FxState {
     pub hit_flash_by_runner: BTreeMap<String, u16>,
     /// Remaining solid-ivory impact flash frames (`2` Normal, `3` Heavy/KO) keyed by contestant ID.
     pub solid_flash_by_runner: BTreeMap<String, u16>,
-    /// Current decaying camera shake intensity (`0.0..=1.0`).
+    /// Per-entity local impact micro-jitter in world meters (`BTreeMap` for determinism).
+    pub orb_jitter: BTreeMap<String, OrbJitterState>,
+    /// Centralized impact feel configuration (hitstop durations, local orb jitter, climax shake).
+    pub feel: ImpactFeelConfig,
+    /// Current decaying camera shake intensity (`0.0..=1.0`, reserved for climax moments).
     pub shake_intensity: f32,
     /// Directional camera punch offset in screen pixels (`+Y` down); pinned during hitstop, snaps back on release.
     pub camera_punch_px: [f32; 2],
@@ -192,6 +249,12 @@ pub struct FxState {
     pub camera_zoom_mult: f32,
     /// Persistent KO banner text once a match finishes (after KO pre-shatter freeze).
     pub ko_banner: Option<String>,
+    /// Running count of mid-raid non-final eliminations (drives `"1 DOWN!"`, `"2 DOWN!"`, ...).
+    pub mini_ko_count: u32,
+    /// Dynamic particle cap (`360` in 1v1, raised to `540` automatically in Raid multi-fighter).
+    particle_cap: usize,
+    /// Dynamic callout cap (`8` in 1v1, raised to `14` automatically in Raid multi-fighter).
+    callout_cap: usize,
     /// Active hitstop freeze window (drives victim jitter and shake lock).
     hitstop: Option<ActiveHitstop>,
     /// Previous simulation tick's `hit_stop_ticks` (detects `sim-core`'s built-in skipped physics ticks).
@@ -213,10 +276,15 @@ impl Default for FxState {
             runner_baselines: BTreeMap::new(),
             hit_flash_by_runner: BTreeMap::new(),
             solid_flash_by_runner: BTreeMap::new(),
+            orb_jitter: BTreeMap::new(),
+            feel: ImpactFeelConfig::default(),
             shake_intensity: 0.0,
             camera_punch_px: [0.0, 0.0],
             camera_zoom_mult: 1.0,
             ko_banner: None,
+            mini_ko_count: 0,
+            particle_cap: MAX_PARTICLES,
+            callout_cap: MAX_CALLOUTS,
             hitstop: None,
             prev_sim_hit_stop_ticks: 0,
             slowmo_head_pushed: false,
@@ -226,7 +294,9 @@ impl Default for FxState {
 
 const MAX_CRACKS: usize = 48;
 const MAX_PARTICLES: usize = 360;
+const MAX_PARTICLES_RAID: usize = 540;
 const MAX_CALLOUTS: usize = 8;
+const MAX_CALLOUTS_RAID: usize = 14;
 const CALLOUT_BOX_MARGIN_M: f32 = 0.14;
 
 /// Resolves the concise uppercase Ultimate HUD effect label for a contestant,
@@ -298,8 +368,45 @@ impl FxState {
         self.hitstop.is_some()
     }
 
+    /// Returns the deterministic local world-space jitter offset (`[dx_m, dy_m]`, `+Y` up)
+    /// for `runner_id`; orbs not currently recoiling from an impact receive `[0.0, 0.0]`.
+    #[must_use]
+    pub fn orb_jitter_offset_m(&self, runner_id: &str) -> [f32; 2] {
+        self.orb_jitter
+            .get(runner_id)
+            .copied()
+            .map_or([0.0, 0.0], OrbJitterState::offset_m)
+    }
+
+    /// Triggers or refreshes per-entity local orb jitter on `runner_id` in world meters.
+    pub fn trigger_orb_jitter(
+        &mut self,
+        runner_id: &str,
+        dir: [f32; 2],
+        amplitude_m: f32,
+        total_frames: u16,
+    ) {
+        if !amplitude_m.is_finite() || amplitude_m <= 0.0 || total_frames == 0 {
+            return;
+        }
+        let norm_dir = normalize_dir_or(dir, [1.0, 0.0]);
+        let next = OrbJitterState {
+            dir: norm_dir,
+            amplitude_m,
+            frame: 0,
+            total_frames,
+        };
+        match self.orb_jitter.get_mut(runner_id) {
+            Some(existing) if existing.remaining_amplitude_m() > amplitude_m => {}
+            Some(existing) => *existing = next,
+            None => {
+                self.orb_jitter.insert(runner_id.to_owned(), next);
+            }
+        }
+    }
+
     /// Returns the deterministic screen-space micro-jitter offset (`[dx, dy]`, `+Y` down) for
-    /// `runner_id` during active hitstop; non-victims (attacker, arena) always receive `[0.0, 0.0]`.
+    /// `runner_id` during active climax hitstop; non-victims (attacker, arena) always receive `[0.0, 0.0]`.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn victim_jitter_px(&self, runner_id: &str) -> [f32; 2] {
@@ -309,7 +416,7 @@ impl FxState {
         if hs.victim_id.as_deref() != Some(runner_id) {
             return [0.0, 0.0];
         }
-        let amp = hs.tier.jitter_amp_px();
+        let amp = self.feel.jitter_amp_px(hs.tier);
         if amp <= 0.0 {
             return [0.0, 0.0];
         }
@@ -448,6 +555,13 @@ impl FxState {
         contestants: &[ContestantConfig],
         trigger: Option<HitstopTrigger>,
     ) {
+        // Raise particle & callout budgets automatically when rendering multi-fighter Boss Raids
+        // while keeping 1v1 budgets completely unchanged.
+        if contestants.len() > 2 || snapshot.bodies.len() > 2 {
+            self.particle_cap = MAX_PARTICLES_RAID;
+            self.callout_cap = MAX_CALLOUTS_RAID;
+        }
+
         // Once the match is finished (`stats.is_finished == true`), `sim-core` leaves its final
         // `hit_stop_ticks` value frozen on every post-KO snapshot; ignore that stale flag so the
         // winner's post-KO follow-through slash trail updates smoothly and fades naturally to rest.
@@ -457,8 +571,14 @@ impl FxState {
         self.decay_flashes();
         self.advance_hitstop_one_frame();
 
-        // Decay floating callouts only when motion is not held by a hitstop frame.
+        // Decay floating callouts, local orb jitter, and climax camera FX when not held by hitstop.
         if !self.is_hitstop_active() {
+            for state in self.orb_jitter.values_mut() {
+                state.frame = state.frame.saturating_add(1);
+            }
+            self.orb_jitter
+                .retain(|_, state| state.frame < state.total_frames);
+
             for callout in &mut self.callouts {
                 callout.pos[1] += 0.9 * FIXED_DT;
                 callout.ttl = callout.ttl.saturating_sub(1);
@@ -544,6 +664,7 @@ impl FxState {
             if body.eliminated {
                 self.weapon_trails.remove(&body.id);
                 self.orb_trails.remove(&body.id);
+                self.orb_jitter.remove(&body.id);
                 continue;
             }
             let trail = self.weapon_trails.entry(body.id.clone()).or_default();
@@ -597,16 +718,21 @@ impl FxState {
             );
         }
 
-        // Activate hitstop freeze window, camera punch, micro-zoom, and solid ivory flash.
+        // Activate climax hitstop freeze window, camera punch, micro-zoom, and solid ivory flash.
         if let Some(trig) = trigger
             && trig.tier != HitstopTier::None
         {
-            let punch_mag = trig.tier.camera_punch_px();
-            self.camera_punch_px = [
-                trig.impact_dir[0] * punch_mag,
-                -trig.impact_dir[1] * punch_mag,
-            ];
-            self.camera_zoom_mult = self.camera_zoom_mult.max(trig.tier.camera_zoom_mult());
+            let target_frames = self.feel.target_frames(trig.tier);
+            let punch_mag = self.feel.camera_punch_px(trig.tier);
+            if punch_mag > 0.0 {
+                self.camera_punch_px = [
+                    trig.impact_dir[0] * punch_mag,
+                    -trig.impact_dir[1] * punch_mag,
+                ];
+            }
+            self.camera_zoom_mult = self
+                .camera_zoom_mult
+                .max(self.feel.camera_zoom_mult(trig.tier));
             if let Some(ref vid) = trig.victim_id {
                 let flash = trig.tier.solid_flash_frames();
                 if flash > 0 {
@@ -625,13 +751,15 @@ impl FxState {
                     .and_modify(|v| *v = (*v).max(pop_ticks))
                     .or_insert(pop_ticks);
             }
-            self.hitstop = Some(ActiveHitstop {
-                tier: trig.tier,
-                victim_id: trig.victim_id,
-                impact_dir: trig.impact_dir,
-                frame_index: 0,
-                total_frames: trig.tier.target_frames(),
-            });
+            if target_frames > 0 {
+                self.hitstop = Some(ActiveHitstop {
+                    tier: trig.tier,
+                    victim_id: trig.victim_id,
+                    impact_dir: trig.impact_dir,
+                    frame_index: 0,
+                    total_frames: target_frames,
+                });
+            }
         }
 
         self.prev_sim_hit_stop_ticks = snapshot.hit_stop_ticks;
@@ -697,7 +825,22 @@ impl FxState {
                 position,
                 ..
             } => {
-                self.shake_intensity = self.shake_intensity.max(0.45);
+                // Zero global camera shake on parry; apply crisp opposing local orb jitter to
+                // both parrying fighters so the arena and uninvolved orbs stay 100% steady.
+                let clash_dir = trigger_dir
+                    .unwrap_or_else(|| body_dir_or(snapshot, first_id, second_id, [1.0, 0.0]));
+                self.trigger_orb_jitter(
+                    first_id,
+                    [-clash_dir[0], -clash_dir[1]],
+                    self.feel.parry_orb_jitter_m,
+                    self.feel.parry_orb_jitter_frames,
+                );
+                self.trigger_orb_jitter(
+                    second_id,
+                    clash_dir,
+                    self.feel.parry_orb_jitter_m,
+                    self.feel.parry_orb_jitter_frames,
+                );
                 self.spawn_burst(
                     *position,
                     8,
@@ -707,8 +850,6 @@ impl FxState {
                     ParticleKind::ParrySpark,
                     seed_phase,
                 );
-                let clash_dir = trigger_dir
-                    .unwrap_or_else(|| body_dir_or(snapshot, first_id, second_id, [1.0, 0.0]));
                 let perp = [-clash_dir[1], clash_dir[0]];
                 self.spawn_directional_sparks(
                     *position,
@@ -750,11 +891,31 @@ impl FxState {
                 position,
                 ..
             } => {
-                let is_heavy = active_tier >= HitstopTier::Heavy || *damage >= 18.0;
+                let att_ult = snapshot
+                    .bodies
+                    .iter()
+                    .find(|b| b.id == *attacker_id)
+                    .is_some_and(|b| b.ultimate_active_ticks > 0);
+                let is_heavy =
+                    active_tier >= HitstopTier::Heavy || *damage >= HEAVY_HIT_DAMAGE || att_ult;
                 let heavy = (*damage / 25.0).clamp(0.38, 0.92);
-                self.shake_intensity =
-                    self.shake_intensity
-                        .max(if is_heavy { heavy.max(0.75) } else { heavy });
+                let dir = trigger_dir
+                    .unwrap_or_else(|| body_dir_or(snapshot, attacker_id, defender_id, [1.0, 0.0]));
+
+                // Zero global camera shake on weapon impacts; convey blow weight via local victim
+                // orb jitter + solid ivory hit-flash + directional sparks + shock rings.
+                let (jitter_amp, jitter_frames) = if is_heavy {
+                    (
+                        self.feel.heavy_hit_orb_jitter_m,
+                        self.feel.heavy_hit_orb_jitter_frames,
+                    )
+                } else {
+                    (
+                        self.feel.normal_hit_orb_jitter_m,
+                        self.feel.normal_hit_orb_jitter_frames,
+                    )
+                };
+                self.trigger_orb_jitter(defender_id, dir, jitter_amp, jitter_frames);
                 self.hit_flash_by_runner
                     .insert(defender_id.clone(), if is_heavy { 10 } else { 8 });
                 let flash_len = if is_heavy { 3 } else { 2 };
@@ -769,8 +930,6 @@ impl FxState {
                         .iter()
                         .find(|c| c.id == *attacker_id)
                         .is_some_and(|c| c.weapon.archetype == WeaponArchetype::Spear);
-                let dir = trigger_dir
-                    .unwrap_or_else(|| body_dir_or(snapshot, attacker_id, defender_id, [1.0, 0.0]));
 
                 self.spawn_burst(
                     *position,
@@ -870,7 +1029,13 @@ impl FxState {
                 position,
                 ..
             } => {
-                self.shake_intensity = self.shake_intensity.max(0.55);
+                let recoil_dir = normalize_dir_or(*position, [1.0, 0.0]);
+                self.trigger_orb_jitter(
+                    runner_id,
+                    recoil_dir,
+                    self.feel.projectile_orb_jitter_m,
+                    self.feel.projectile_orb_jitter_frames,
+                );
                 self.hit_flash_by_runner.insert(runner_id.clone(), 6);
                 self.solid_flash_by_runner.insert(runner_id.clone(), 1);
                 self.spawn_burst(
@@ -884,57 +1049,119 @@ impl FxState {
                 );
             }
             SimEvent::Eliminated { position, .. } => {
-                self.shake_intensity = 1.0;
-                self.spawn_burst(
-                    *position,
-                    22,
-                    11.5,
-                    0.24,
-                    38,
-                    ParticleKind::ParrySpark,
-                    seed_phase,
-                );
-                self.spawn_burst(
-                    *position,
-                    14,
-                    6.0,
-                    0.34,
-                    36,
-                    ParticleKind::DustPuff,
-                    seed_phase + 0.5,
-                );
-                self.spawn_directional_sparks(
-                    *position,
-                    [1.0, 0.0],
-                    PI,
-                    16,
-                    19.0,
-                    0.08,
-                    18,
-                    IMPACT_FLASH_IVORY,
-                    seed_phase + 0.3,
-                );
-                self.rings.push(ShockRing {
-                    pos: *position,
-                    radius: 0.45,
-                    thickness: 0.11,
-                    expand_speed: 11.5,
-                    ttl: 24,
-                    max_ttl: 24,
-                    is_gold: true,
-                    accent_color: None,
-                });
-                self.rings.push(ShockRing {
-                    pos: *position,
-                    radius: 0.25,
-                    thickness: 0.075,
-                    expand_speed: 16.0,
-                    ttl: 16,
-                    max_ttl: 16,
-                    is_gold: false,
-                    accent_color: Some(IMPACT_FLASH_IVORY),
-                });
-                self.ko_banner = Some(String::from("KO!"));
+                if snapshot.stats.is_finished {
+                    self.shake_intensity = self.shake_intensity.max(self.feel.ko_camera_shake);
+                    self.spawn_burst(
+                        *position,
+                        22,
+                        11.5,
+                        0.24,
+                        38,
+                        ParticleKind::ParrySpark,
+                        seed_phase,
+                    );
+                    self.spawn_burst(
+                        *position,
+                        14,
+                        6.0,
+                        0.34,
+                        36,
+                        ParticleKind::DustPuff,
+                        seed_phase + 0.5,
+                    );
+                    self.spawn_directional_sparks(
+                        *position,
+                        [1.0, 0.0],
+                        PI,
+                        16,
+                        19.0,
+                        0.08,
+                        18,
+                        IMPACT_FLASH_IVORY,
+                        seed_phase + 0.3,
+                    );
+                    self.rings.push(ShockRing {
+                        pos: *position,
+                        radius: 0.45,
+                        thickness: 0.11,
+                        expand_speed: 11.5,
+                        ttl: 24,
+                        max_ttl: 24,
+                        is_gold: true,
+                        accent_color: None,
+                    });
+                    self.rings.push(ShockRing {
+                        pos: *position,
+                        radius: 0.25,
+                        thickness: 0.075,
+                        expand_speed: 16.0,
+                        ttl: 16,
+                        max_ttl: 16,
+                        is_gold: false,
+                        accent_color: Some(IMPACT_FLASH_IVORY),
+                    });
+                    self.ko_banner = Some(String::from("KO!"));
+                } else {
+                    // Mid-raid Mini-KO: lighter mini-shatter + transient `"N DOWN!"` callout
+                    // without setting `ko_banner` so the remaining wave plays cleanly.
+                    self.mini_ko_count = self.mini_ko_count.saturating_add(1);
+                    self.shake_intensity = self.shake_intensity.max(self.feel.mini_ko_camera_shake);
+                    self.spawn_burst(
+                        *position,
+                        11,
+                        10.0,
+                        0.20,
+                        26,
+                        ParticleKind::ParrySpark,
+                        seed_phase,
+                    );
+                    self.spawn_burst(
+                        *position,
+                        7,
+                        5.2,
+                        0.28,
+                        24,
+                        ParticleKind::DustPuff,
+                        seed_phase + 0.5,
+                    );
+                    self.spawn_directional_sparks(
+                        *position,
+                        [1.0, 0.0],
+                        PI,
+                        8,
+                        15.5,
+                        0.07,
+                        14,
+                        IMPACT_FLASH_IVORY,
+                        seed_phase + 0.3,
+                    );
+                    self.rings.push(ShockRing {
+                        pos: *position,
+                        radius: 0.38,
+                        thickness: 0.09,
+                        expand_speed: 10.5,
+                        ttl: 18,
+                        max_ttl: 18,
+                        is_gold: true,
+                        accent_color: None,
+                    });
+                    self.rings.push(ShockRing {
+                        pos: *position,
+                        radius: 0.22,
+                        thickness: 0.06,
+                        expand_speed: 14.0,
+                        ttl: 12,
+                        max_ttl: 12,
+                        is_gold: false,
+                        accent_color: Some(IMPACT_FLASH_IVORY),
+                    });
+                    self.push_callout_non_overlapping(
+                        format!("{} DOWN!", self.mini_ko_count),
+                        [position[0], position[1] + 0.85],
+                        46,
+                        CalloutKind::MiniKo,
+                    );
+                }
             }
             SimEvent::UltimateActivated {
                 runner_id,
@@ -942,7 +1169,8 @@ impl FxState {
                 ..
             } => {
                 let accent = resolve_fighter_orb_palette(contestants, runner_id).ring;
-                self.shake_intensity = self.shake_intensity.max(0.75);
+                // Keep arena rock-steady on Ultimate activation; communicate activation via
+                // dual shock rings, sparks, aura, and HUD banner.
                 self.spawn_burst(
                     *position,
                     16,
@@ -1002,10 +1230,23 @@ impl FxState {
                 position,
                 ..
             } => {
-                self.shake_intensity = self.shake_intensity.max(0.32);
-                self.hit_flash_by_runner.insert(target_id.clone(), 6);
-                self.solid_flash_by_runner.insert(target_id.clone(), 1);
                 let dir = body_dir_or(snapshot, owner_id, target_id, [1.0, 0.0]);
+                let is_heavy_proj = *damage >= HEAVY_HIT_DAMAGE;
+                let (jitter_amp, jitter_frames) = if is_heavy_proj {
+                    (
+                        self.feel.heavy_hit_orb_jitter_m,
+                        self.feel.heavy_hit_orb_jitter_frames,
+                    )
+                } else {
+                    (
+                        self.feel.projectile_orb_jitter_m,
+                        self.feel.projectile_orb_jitter_frames,
+                    )
+                };
+                self.trigger_orb_jitter(target_id, dir, jitter_amp, jitter_frames);
+                self.hit_flash_by_runner.insert(target_id.clone(), 6);
+                self.solid_flash_by_runner
+                    .insert(target_id.clone(), if is_heavy_proj { 2 } else { 1 });
                 self.spawn_directional_sparks(
                     *position,
                     dir,
@@ -1052,8 +1293,20 @@ impl FxState {
                 position,
                 ..
             } => {
-                let is_heavy = active_tier >= HitstopTier::Heavy || *damage >= 12.0;
-                self.shake_intensity = self.shake_intensity.max(if is_heavy { 0.88 } else { 0.68 });
+                let att_ult = snapshot
+                    .bodies
+                    .iter()
+                    .find(|b| b.id == *attacker_id)
+                    .is_some_and(|b| b.ultimate_active_ticks > 0);
+                let is_heavy = active_tier >= HitstopTier::Heavy || *damage >= 12.0 || att_ult;
+                let inward = normalize_dir_or([-position[0], -position[1]], [1.0, 0.0]);
+                // Zero global camera shake on wall-slam; deliver firm victim recoil jitter instead.
+                self.trigger_orb_jitter(
+                    defender_id,
+                    inward,
+                    self.feel.heavy_hit_orb_jitter_m,
+                    self.feel.heavy_hit_orb_jitter_frames,
+                );
                 self.hit_flash_by_runner
                     .insert(defender_id.clone(), if is_heavy { 10 } else { 8 });
                 let flash_len = if is_heavy { 3 } else { 2 };
@@ -1063,10 +1316,6 @@ impl FxState {
                     .or_insert(flash_len);
 
                 let att_pal = resolve_fighter_orb_palette(contestants, attacker_id);
-                let inward = [
-                    -position[0] / position[0].hypot(position[1]).max(1e-3),
-                    -position[1] / position[0].hypot(position[1]).max(1e-3),
-                ];
                 self.spawn_burst(
                     *position,
                     12,
@@ -1131,7 +1380,54 @@ impl FxState {
                     CalloutKind::Damage,
                 );
             }
-            SimEvent::Enraged { .. } => {}
+            SimEvent::Enraged {
+                runner_id,
+                position,
+                ..
+            } => {
+                self.shake_intensity = self.shake_intensity.max(self.feel.enrage_camera_shake);
+                self.trigger_orb_jitter(
+                    runner_id,
+                    [0.0, 1.0],
+                    self.feel.heavy_hit_orb_jitter_m,
+                    self.feel.heavy_hit_orb_jitter_frames,
+                );
+                self.spawn_burst(
+                    *position,
+                    14,
+                    9.5,
+                    0.19,
+                    26,
+                    ParticleKind::ParrySpark,
+                    seed_phase,
+                );
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.52,
+                    thickness: 0.11,
+                    expand_speed: 9.5,
+                    ttl: 22,
+                    max_ttl: 22,
+                    is_gold: false,
+                    accent_color: Some(BADGE_ELIM_RED),
+                });
+                self.rings.push(ShockRing {
+                    pos: *position,
+                    radius: 0.34,
+                    thickness: 0.08,
+                    expand_speed: 12.0,
+                    ttl: 18,
+                    max_ttl: 18,
+                    is_gold: false,
+                    accent_color: Some(GOLD_ACCENT),
+                });
+                self.push_callout_non_overlapping(
+                    String::from("PHASE 2!"),
+                    [position[0], position[1] + 1.05],
+                    54,
+                    CalloutKind::Enrage,
+                );
+            }
         }
     }
 
@@ -1146,7 +1442,7 @@ impl FxState {
         kind: ParticleKind,
         phase: f32,
     ) {
-        let available = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let available = self.particle_cap.saturating_sub(self.particles.len());
         let to_spawn = count.min(available);
         for i in 0..to_spawn {
             let frac = (i as f32) / (count.max(1) as f32);
@@ -1177,7 +1473,7 @@ impl FxState {
         color: LinearColor,
         phase: f32,
     ) {
-        let available = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let available = self.particle_cap.saturating_sub(self.particles.len());
         let to_spawn = count.min(available);
         let base_angle = dir[1].atan2(dir[0]);
         let denom = count.saturating_sub(1).max(1) as f32;
@@ -1211,7 +1507,7 @@ impl FxState {
         ttl: u16,
         kind: CalloutKind,
     ) {
-        if self.callouts.len() >= MAX_CALLOUTS {
+        if self.callouts.len() >= self.callout_cap {
             self.callouts.remove(0);
         }
 
@@ -1262,6 +1558,15 @@ impl FxState {
     }
 }
 
+fn normalize_dir_or(v: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
+    let len = v[0].hypot(v[1]);
+    if len.is_finite() && len > 1e-4 {
+        [v[0] / len, v[1] / len]
+    } else {
+        fallback
+    }
+}
+
 fn body_dir_or(snap: &RenderSnapshot, from_id: &str, to_id: &str, fallback: [f32; 2]) -> [f32; 2] {
     let Some(a) = snap.bodies.iter().find(|b| b.id == from_id) else {
         return fallback;
@@ -1284,6 +1589,7 @@ fn estimate_callout_half_extents(text: &str, kind: CalloutKind) -> [f32; 2] {
     let chars = text.chars().count() as f32;
     match kind {
         CalloutKind::Damage | CalloutKind::Heal => [(chars * 0.13 + 0.20).clamp(0.55, 1.3), 0.38],
+        CalloutKind::MiniKo | CalloutKind::Enrage => [(chars * 0.18 + 0.30).clamp(1.15, 2.2), 0.52],
         CalloutKind::Ko => [1.25, 0.58],
     }
 }
