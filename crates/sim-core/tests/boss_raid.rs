@@ -7,9 +7,10 @@ use std::thread;
 
 use sim_core::{
     ArenaPreset, BOSS_TEAM_ID, BossRaidConfig, CompiledMatch, DEFAULT_BOSS_SIZE_SCALE,
-    DEFAULT_HP_SIZE_ALPHA, FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE,
-    MIN_FIGHTER_SIZE_SCALE, PhysicsProfile, RAIDER_TEAM_ID, RaidCarryOverMode, RaidProgressEvent,
-    RaidWaveConfig, SeedHuntParams, SimEvent, SimulationWorld, SurvivalHealMode, arena_for_raid,
+    DEFAULT_HP_SIZE_ALPHA, FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE, MAX_RAID_WAVES,
+    MAX_RAIDERS_PER_WAVE, MIN_FIGHTER_SIZE_SCALE, MIN_RAID_WAVES, MIN_RAIDERS_PER_WAVE,
+    PhysicsProfile, RAIDER_TEAM_ID, RaidCarryOverMode, RaidProgressEvent, RaidWaveConfig,
+    SeedHuntParams, SimEvent, SimulationWorld, SurvivalHealMode, arena_for_raid,
     arena_for_raid_with_radii, boss_raid_config_schema, build_duel_match, build_raid_wave_match,
     default_raider_override_for_squad, default_raider_size_scale, evaluate_raid_wave_seed,
     run_boss_raid_with_max_ticks, run_boss_raid_with_progress, starter_weapon_catalog,
@@ -43,6 +44,7 @@ fn baseline_four_wave_raid(carry_over: RaidCarryOverMode, role_hp_mult: f32) -> 
                 arena_scale: Some(1.0),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..RaidWaveConfig::default()
             },
             RaidWaveConfig {
                 label: "W2".to_owned(),
@@ -50,6 +52,7 @@ fn baseline_four_wave_raid(carry_over: RaidCarryOverMode, role_hp_mult: f32) -> 
                 arena_scale: Some(1.0),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..RaidWaveConfig::default()
             },
             RaidWaveConfig {
                 label: "W3".to_owned(),
@@ -61,6 +64,7 @@ fn baseline_four_wave_raid(carry_over: RaidCarryOverMode, role_hp_mult: f32) -> 
                 arena_scale: Some(1.15),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..RaidWaveConfig::default()
             },
             RaidWaveConfig {
                 label: "W4".to_owned(),
@@ -73,6 +77,7 @@ fn baseline_four_wave_raid(carry_over: RaidCarryOverMode, role_hp_mult: f32) -> 
                 arena_scale: Some(1.20),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..RaidWaveConfig::default()
             },
         ],
         seed_hunt: SeedHuntParams {
@@ -673,4 +678,253 @@ fn arena_for_raid_at_fixed_scale_1_00_supports_boss_up_to_1_80_vs_swarm_raiders(
             });
         }
     }
+}
+
+#[test]
+fn dynamic_raid_limits_swarm_scales_and_ui_ready_wave_fields_validate() {
+    assert_eq!(MIN_RAID_WAVES, 1);
+    assert_eq!(MAX_RAID_WAVES, 12);
+    assert_eq!(MIN_RAIDERS_PER_WAVE, 1);
+    assert_eq!(MAX_RAIDERS_PER_WAVE, 8);
+
+    // Swarm scale progression 1..=8 (preserving Option B 0.85/0.82/0.78 for 2..=4).
+    let expected_scales = [
+        (1_usize, 0.95_f32),
+        (2, 0.85),
+        (3, 0.82),
+        (4, 0.78),
+        (5, 0.75),
+        (6, 0.75),
+        (7, 0.72),
+        (8, 0.72),
+    ];
+    for (count, expected) in expected_scales {
+        assert!(
+            (default_raider_size_scale(count) - expected).abs() < 1e-6,
+            "default_raider_size_scale({count}) expected {expected}, got {}",
+            default_raider_size_scale(count)
+        );
+    }
+
+    // Default effective_arena_scale when arena_scale == None: 1..=4 => 1.00, 5..=6 => 1.12, 7..=8 => 1.22.
+    let expected_arena_scales = [
+        (1_usize, 1.00_f32),
+        (2, 1.00),
+        (3, 1.00),
+        (4, 1.00),
+        (5, 1.12),
+        (6, 1.12),
+        (7, 1.22),
+        (8, 1.22),
+    ];
+    for (count, expected) in expected_arena_scales {
+        let wave = RaidWaveConfig {
+            label: format!("W{count}"),
+            raider_weapon_ids: vec!["demon_katana".to_owned(); count],
+            arena_scale: None,
+            boss_overrides: None,
+            raider_overrides: Some(default_raider_override_for_squad(count)),
+            wave_label: Some(format!("Custom Wave {count}")),
+            squad_color_override: Some("#2A6D7A".to_owned()),
+        };
+        assert!(
+            (wave.effective_arena_scale() - expected).abs() < 1e-6,
+            "effective_arena_scale for {count} raiders expected {expected}, got {}",
+            wave.effective_arena_scale()
+        );
+        assert_eq!(
+            wave.display_wave_label(count - 1),
+            format!("Custom Wave {count}")
+        );
+    }
+
+    // Build a valid 12-wave config covering 1..=8 Raiders and UI-ready optional fields.
+    let mut cfg = baseline_four_wave_raid(RaidCarryOverMode::ResetPerWave, 3.0);
+    cfg.boss_base_overrides.size_scale = Some(DEFAULT_BOSS_SIZE_SCALE);
+    cfg.waves = (0..12)
+        .map(|idx| {
+            let count = (idx % 8) + 1;
+            RaidWaveConfig {
+                label: format!("W{}", idx + 1),
+                raider_weapon_ids: vec!["demon_katana".to_owned(); count],
+                arena_scale: None,
+                boss_overrides: None,
+                raider_overrides: Some(default_raider_override_for_squad(count)),
+                wave_label: (idx == 0).then(|| "Opening Duel".to_owned()),
+                squad_color_override: (idx == 1).then(|| "#3B7DD8".to_owned()),
+            }
+        })
+        .collect();
+    cfg.validate()
+        .expect("12-wave config with 1..=8 raiders must validate");
+
+    // 13 waves must fail cleanly.
+    let mut too_many_waves = cfg.clone();
+    too_many_waves.waves.push(RaidWaveConfig {
+        label: "W13".to_owned(),
+        raider_weapon_ids: vec!["demon_katana".to_owned()],
+        arena_scale: None,
+        boss_overrides: None,
+        raider_overrides: None,
+        wave_label: None,
+        squad_color_override: None,
+    });
+    assert!(
+        too_many_waves.validate().is_err(),
+        "13 waves must be rejected"
+    );
+
+    // 9 raiders in one wave must fail cleanly.
+    let mut too_many_raiders = cfg.clone();
+    too_many_raiders.waves[0].raider_weapon_ids = vec!["demon_katana".to_owned(); 9];
+    assert!(
+        too_many_raiders.validate().is_err(),
+        "9 raiders must be rejected"
+    );
+
+    // Invalid hex in squad_color_override must fail cleanly.
+    let mut bad_hex = cfg.clone();
+    bad_hex.waves[0].squad_color_override = Some("not_a_hex".to_owned());
+    assert!(
+        bad_hex.validate().is_err(),
+        "invalid squad_color_override hex must be rejected"
+    );
+}
+
+#[test]
+fn arena_for_raid_with_radii_validates_1_to_8_raiders_and_boss_up_to_1_80_both_presets() {
+    let max_boss_r = 0.66_f32 * MAX_FIGHTER_SIZE_SCALE; // Aegis Shield @ 1.80x = 1.188 m
+    for preset in [ArenaPreset::ChamferedSquare, ArenaPreset::Decagon] {
+        for raider_count in 1..=8_usize {
+            let raider_scale = default_raider_size_scale(raider_count);
+            let max_raider_r = 0.66_f32 * raider_scale;
+            let default_scale = match raider_count {
+                1..=4 => 1.00_f32,
+                5..=6 => 1.12_f32,
+                _ => 1.22_f32,
+            };
+            for scale in [default_scale, 1.00_f32] {
+                let arena =
+                    arena_for_raid_with_radii(preset, scale, raider_count, max_boss_r, max_raider_r)
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "arena_for_raid_with_radii failed for {preset} 1v{raider_count} scale={scale}: {err}"
+                            )
+                        });
+                let compiled = sim_core::validate_and_compile_arena(&arena).unwrap_or_else(|err| {
+                    panic!(
+                        "validate_and_compile_arena failed for {preset} 1v{raider_count} scale={scale}: {err}"
+                    )
+                });
+                // Verify all spawn pits exist and satisfy effective_body_radius <= spawn_pit.radius.
+                for idx in 0..raider_count {
+                    let pit = compiled
+                        .prefabs
+                        .get(&format!("spawn_raider_{idx}"))
+                        .expect("raider spawn pit");
+                    let sim_core::PrefabKind::StoneSpawnPit { radius, .. } = pit.prefab else {
+                        panic!("expected StoneSpawnPit");
+                    };
+                    assert!(
+                        max_raider_r <= radius + 1e-4,
+                        "raider radius {max_raider_r} exceeded pit radius {radius}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn duplicate_raider_weapons_are_deterministic_and_isolate_per_runner_state() {
+    // 1. Twin Demon Katanas (1v2): verify distinct runner_ids, deterministic hash, and independent state.
+    let mut katana_cfg = baseline_four_wave_raid(RaidCarryOverMode::ResetPerWave, 2.5);
+    katana_cfg.waves = vec![RaidWaveConfig {
+        label: "W1".to_owned(),
+        raider_weapon_ids: vec!["demon_katana".to_owned(), "demon_katana".to_owned()],
+        arena_scale: None,
+        boss_overrides: None,
+        raider_overrides: Some(default_raider_override_for_squad(2)),
+        wave_label: Some("Twin Blades".to_owned()),
+        squad_color_override: None,
+    }];
+    katana_cfg.validate().expect("twin katana config valid");
+
+    let m_katana = build_raid_wave_match(&katana_cfg, 0, 42_101, None, None).expect("build wave");
+    assert_eq!(m_katana.contestants[1].id, "raider_1_demon_katana");
+    assert_eq!(m_katana.contestants[2].id, "raider_2_demon_katana");
+    // Opposite initial angular velocities so clones clash naturally.
+    assert!(
+        m_katana.contestants[1].weapon.initial_angular_velocity
+            * m_katana.contestants[2].weapon.initial_angular_velocity
+            < 0.0
+    );
+
+    let comp_a = CompiledMatch::try_new(&m_katana).expect("compile a");
+    let comp_b = CompiledMatch::try_new(&m_katana).expect("compile b");
+    let eval_a = evaluate_raid_wave_seed(&comp_a, 42_101, 1800, 22.0, 42.0).expect("eval a");
+    let eval_b = evaluate_raid_wave_seed(&comp_b, 42_101, 1800, 22.0, 42.0).expect("eval b");
+    assert_eq!(eval_a.final_state_hash, eval_b.final_state_hash);
+    assert!(!eval_a.had_script_fault);
+
+    // Run step-by-step and verify the two clones diverge in HP/stacks/ult/damage (isolated state).
+    let mut w_katana = SimulationWorld::from_compiled(&comp_a, 42_101).expect("world");
+    let mut saw_divergent_clone_state = false;
+    for _ in 0..900 {
+        let snap = w_katana.step_tick();
+        let r1 = snap.bodies.iter().find(|b| b.id == "raider_1_demon_katana");
+        let r2 = snap.bodies.iter().find(|b| b.id == "raider_2_demon_katana");
+        if let (Some(a), Some(b)) = (r1, r2)
+            && ((a.hp - b.hp).abs() > 0.5
+                || a.stacks != b.stacks
+                || (a.ultimate_gauge - b.ultimate_gauge).abs() > 0.5)
+        {
+            saw_divergent_clone_state = true;
+            break;
+        }
+        if snap.stats.is_finished {
+            break;
+        }
+    }
+    assert!(
+        saw_divergent_clone_state,
+        "duplicate demon_katana runners must track isolated HP/stacks/ult state per runner_id"
+    );
+
+    // 2. Triple Titan Bows (1v3): verify each clone owns its own projectiles keyed by runner_id.
+    let mut bow_cfg = baseline_four_wave_raid(RaidCarryOverMode::ResetPerWave, 2.5);
+    bow_cfg.waves = vec![RaidWaveConfig {
+        label: "W1".to_owned(),
+        raider_weapon_ids: vec![
+            "titan_bow".to_owned(),
+            "titan_bow".to_owned(),
+            "titan_bow".to_owned(),
+        ],
+        arena_scale: None,
+        boss_overrides: None,
+        raider_overrides: Some(default_raider_override_for_squad(3)),
+        wave_label: Some("Triple Volley".to_owned()),
+        squad_color_override: None,
+    }];
+    bow_cfg.validate().expect("triple bow config valid");
+    let m_bow = build_raid_wave_match(&bow_cfg, 0, 55_303, None, None).expect("build bow");
+    let mut w_bow = SimulationWorld::try_new(&m_bow).expect("world bow");
+    let mut arrow_owners: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..360 {
+        let snap = w_bow.step_tick();
+        for ev in &snap.events {
+            if let SimEvent::ProjectileSpawned { owner_id, .. } = ev {
+                arrow_owners.insert(owner_id.clone());
+            }
+        }
+        if snap.stats.is_finished {
+            break;
+        }
+    }
+    assert!(
+        arrow_owners.contains("raider_1_titan_bow")
+            && arrow_owners.contains("raider_2_titan_bow")
+            && arrow_owners.contains("raider_3_titan_bow"),
+        "all three duplicate titan_bow runners must spawn arrows with distinct runner_id owners, got {arrow_owners:?}"
+    );
 }

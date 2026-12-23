@@ -7,12 +7,13 @@
 
 #![allow(clippy::cast_precision_loss)]
 
+use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_4, FRAC_PI_8, PI};
 use std::path::Path;
 
 use sim_core::{
     BossRaidConfig, BossRaidRun, DEFAULT_HP_SIZE_ALPHA, FighterOverride, RaidCarryOverMode,
-    compute_boss_wave_max_hp,
+    RaidWaveConfig, compute_boss_wave_max_hp,
 };
 
 use crate::announcer::{AnnouncerTrack, INTRO_START_SAMPLES};
@@ -27,7 +28,8 @@ use crate::palette::{
     BG_SANDSTONE_DARK, BRONZE_BORDER, GOLD_ACCENT, HUD_HP_AMBER_HIGHLIGHT, HUD_HP_HIGHLIGHT,
     HUD_HP_RED_HIGHLIGHT, HUD_PASSIVE_BG, HUD_TRACK_STONE, HUD_TRACK_STONE_SHADE, LinearColor,
     OrbPalette, PARCHMENT_CREAM_TINT, PARCHMENT_IVORY, PARCHMENT_SHADOW, TEXT_CREAM_LIGHT,
-    TEXT_DARK_CHARCOAL, orb_palette_for_weapon, raider_squad_palette_for_boss, with_alpha,
+    TEXT_DARK_CHARCOAL, orb_palette_for_weapon, raider_squad_palette_for_boss_with_override,
+    with_alpha,
 };
 use crate::tournament_scenes::{
     archetype_label, draw_card_corner_brackets, draw_champion_particles, draw_framed_box,
@@ -325,6 +327,91 @@ pub fn export_raid_finale_scene_to_mp4_with_frames(
 }
 
 // ============================================================================
+// Shared Duplicate-Weapon Labeling Helpers
+// ============================================================================
+
+/// Builds individual uppercase Raider display labels for HUD mini-cards and `RaidSpotlightScene`.
+///
+/// Whenever a `weapon_id` appears more than once in the same wave, each instance receives a
+/// deterministic `#1`, `#2`, ... suffix (e.g. `"DEMON KATANA #1"`, `"DEMON KATANA #2"`).
+/// Unique weapons keep their clean uppercase name (e.g. `"AEGIS SHIELD"`).
+#[must_use]
+pub fn format_raider_individual_labels(
+    weapon_ids: &[String],
+    display_names: &[String],
+) -> Vec<String> {
+    let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+    for wid in weapon_ids {
+        *totals.entry(wid.as_str()).or_insert(0) += 1;
+    }
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    weapon_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, wid)| {
+            let base = display_names
+                .get(idx)
+                .map_or(wid.as_str(), String::as_str)
+                .to_ascii_uppercase();
+            let total = totals.get(wid.as_str()).copied().unwrap_or(1);
+            if total > 1 {
+                let slot = seen.entry(wid.as_str()).or_insert(0);
+                *slot += 1;
+                format!("{base} #{slot}")
+            } else {
+                base
+            }
+        })
+        .collect()
+}
+
+/// Groups duplicate Raider weapons in deterministic first-appearance order into
+/// `(weapon_id, count, uppercase_grouped_label)` entries (e.g. `("demon_katana", 2, "2× DEMON KATANA")`).
+#[must_use]
+pub fn format_raider_grouped_entries(
+    weapon_ids: &[String],
+    display_names: &[String],
+) -> Vec<(String, usize, String)> {
+    let mut order: Vec<(String, String, usize)> = Vec::new();
+    for (idx, wid) in weapon_ids.iter().enumerate() {
+        if let Some(existing) = order.iter_mut().find(|(id, _, _)| id == wid) {
+            existing.2 += 1;
+        } else {
+            let base = display_names
+                .get(idx)
+                .map_or(wid.as_str(), String::as_str)
+                .to_ascii_uppercase();
+            order.push((wid.clone(), base, 1));
+        }
+    }
+    order
+        .into_iter()
+        .map(|(wid, base, count)| {
+            let label = if count > 1 {
+                format!("{count}\u{00D7} {base}")
+            } else {
+                base
+            };
+            (wid, count, label)
+        })
+        .collect()
+}
+
+/// Formats grouped Raider weapon names into crisp wrapped roster lines for `RaidIntroScene`
+/// and `RaidTransitionScene` (e.g. `["2× DEMON KATANA"]` or `["2× TITAN BOW  •  AEGIS SHIELD"]`).
+#[must_use]
+pub fn format_raider_grouped_roster_lines(
+    weapon_ids: &[String],
+    display_names: &[String],
+) -> Vec<String> {
+    let grouped: Vec<String> = format_raider_grouped_entries(weapon_ids, display_names)
+        .into_iter()
+        .map(|(_, _, label)| label)
+        .collect();
+    wrap_raider_roster_lines(&grouped)
+}
+
+// ============================================================================
 // 1. RaidIntroScene (`4.0 s`)
 // ============================================================================
 
@@ -454,12 +541,16 @@ pub fn build_raid_intro_view_model(config: &BossRaidConfig) -> RaidIntroViewMode
     let wave_count = config.waves.len();
     let first_r = config
         .waves
-        .first()
-        .map_or(2, |wv| wv.raider_weapon_ids.len().max(1));
+        .iter()
+        .map(|wv| wv.raider_weapon_ids.len().max(1))
+        .min()
+        .unwrap_or(2);
     let last_r = config
         .waves
-        .last()
-        .map_or(first_r, |wv| wv.raider_weapon_ids.len().max(1));
+        .iter()
+        .map(|wv| wv.raider_weapon_ids.len().max(1))
+        .max()
+        .unwrap_or(first_r);
     let gauntlet_range_chip = if first_r == last_r {
         format!("1V{first_r}")
     } else {
@@ -470,39 +561,7 @@ pub fn build_raid_intro_view_model(config: &BossRaidConfig) -> RaidIntroViewMode
         .waves
         .iter()
         .enumerate()
-        .map(|(idx, wave)| {
-            let r_count = wave.raider_weapon_ids.len().max(1);
-            let raider_ov = config.effective_raider_overrides_for_wave(idx);
-            let raider_scale = raider_ov.effective_size_scale();
-            let squad_total_hp: f32 = wave
-                .raider_weapon_ids
-                .iter()
-                .map(|rid| {
-                    let base_hp = catalog.get(rid).map_or(200.0, |cfg| cfg.base_hp);
-                    compute_fighter_effective_hp(base_hp, &raider_ov)
-                })
-                .sum();
-            let squad_palette = raid_wave_raider_palette(catalog, boss_id, r_count);
-            let names: Vec<String> = wave
-                .raider_weapon_ids
-                .iter()
-                .map(|id| weapon_display_name(catalog, id).to_ascii_uppercase())
-                .collect();
-            let roster_lines = wrap_raider_roster_lines(&names);
-            let raider_noun = if r_count == 1 { "RAIDER" } else { "RAIDERS" };
-
-            RaidIntroWaveLayout {
-                wave_number: idx + 1,
-                wave_badge: format!("WAVE {}", idx + 1),
-                format_badge: format!("1V{r_count}"),
-                squad_palette,
-                total_hp_label: format!("TOTAL {:.0} HP", squad_total_hp.round()),
-                swarm_meta_label: format!("{r_count} {raider_noun}  \u{2022}  {raider_scale:.2}X"),
-                is_final_wave: wave_count > 1 && idx + 1 == wave_count,
-                raider_weapon_ids: wave.raider_weapon_ids.clone(),
-                roster_lines,
-            }
-        })
+        .map(|(idx, wave)| build_intro_wave_layout(config, catalog, boss_id, idx, wave, wave_count))
         .collect();
 
     RaidIntroViewModel {
@@ -526,6 +585,47 @@ pub fn build_raid_intro_view_model(config: &BossRaidConfig) -> RaidIntroViewMode
     }
 }
 
+fn build_intro_wave_layout(
+    config: &BossRaidConfig,
+    catalog: &BTreeMap<String, sim_core::WeaponConfig>,
+    boss_id: &str,
+    idx: usize,
+    wave: &RaidWaveConfig,
+    wave_count: usize,
+) -> RaidIntroWaveLayout {
+    let r_count = wave.raider_weapon_ids.len().max(1);
+    let raider_ov = config.effective_raider_overrides_for_wave(idx);
+    let raider_scale = raider_ov.effective_size_scale();
+    let squad_total_hp: f32 = wave
+        .raider_weapon_ids
+        .iter()
+        .map(|rid| {
+            let base_hp = catalog.get(rid).map_or(200.0, |cfg| cfg.base_hp);
+            compute_fighter_effective_hp(base_hp, &raider_ov)
+        })
+        .sum();
+    let squad_palette = raid_wave_raider_palette_for_wave(catalog, boss_id, wave);
+    let names: Vec<String> = wave
+        .raider_weapon_ids
+        .iter()
+        .map(|id| weapon_display_name(catalog, id).to_ascii_uppercase())
+        .collect();
+    let roster_lines = format_raider_grouped_roster_lines(&wave.raider_weapon_ids, &names);
+    let raider_noun = if r_count == 1 { "RAIDER" } else { "RAIDERS" };
+
+    RaidIntroWaveLayout {
+        wave_number: idx + 1,
+        wave_badge: wave.display_wave_label(idx).to_ascii_uppercase(),
+        format_badge: format!("1V{r_count}"),
+        squad_palette,
+        total_hp_label: format!("TOTAL {:.0} HP", squad_total_hp.round()),
+        swarm_meta_label: format!("{r_count} {raider_noun}  \u{2022}  {raider_scale:.2}X"),
+        is_final_wave: wave_count > 1 && idx + 1 == wave_count,
+        raider_weapon_ids: wave.raider_weapon_ids.clone(),
+        roster_lines,
+    }
+}
+
 fn wrap_raider_roster_lines(names: &[String]) -> Vec<String> {
     if names.is_empty() {
         return Vec::new();
@@ -533,9 +633,10 @@ fn wrap_raider_roster_lines(names: &[String]) -> Vec<String> {
     if names.len() <= 2 {
         return vec![names.join("  \u{2022}  ")];
     }
+    let chunk_size = if names.len() <= 5 { 2 } else { 3 };
     names
-        .chunks(2)
-        .map(|pair| pair.join("  \u{2022}  "))
+        .chunks(chunk_size)
+        .map(|chunk| chunk.join("  \u{2022}  "))
         .collect()
 }
 
@@ -979,44 +1080,520 @@ fn draw_intro_gauntlet_panel(
         BRONZE_BORDER,
     );
 
-    // 2. Staggered 4-Wave Cards + Vertical Escalation Connectors (`W1 ↓ W2 ↓ W3 ↓ W4`).
+    // 2. Adaptive Wave Roadmap:
+    //    - 1..=4 waves: single-column broadcast layout (100% preserved)
+    //    - 5..=8 waves: 2-column escalating grid (W1..W_mid left, W_mid+1..W_n right)
+    //    - 9..=12 waves: 2x3 primary grid (W1..W6) + Colosseum summary banner for remaining waves
     let wave_count = vm.waves.len().max(1);
     let list_top = ry + 84.0; // y = 266.0 (clear of top corner brackets)
     let list_h = rh - 108.0; // 736.0 px
-    let card_gap = if wave_count <= 4 { 28.0_f32 } else { 18.0_f32 };
-    let row_h = ((list_h - card_gap * (wave_count.saturating_sub(1) as f32)) / (wave_count as f32))
-        .max(96.0);
-    let wx = rx + 28.0;
-    let ww = rw - 56.0;
 
-    let reveal_base = 0.22 * time_scale;
-    let reveal_step = 0.24 * time_scale;
-    let reveal_dur = (0.30 * time_scale).max(1e-3);
+    if wave_count <= 4 {
+        let card_gap = 28.0_f32;
+        let row_h = ((list_h - card_gap * (wave_count.saturating_sub(1) as f32))
+            / (wave_count as f32))
+            .max(96.0);
+        let wx = rx + 28.0;
+        let ww = rw - 56.0;
 
-    for (idx, wave) in vm.waves.iter().enumerate() {
-        let start_s = reveal_base + (idx as f32) * reveal_step;
-        let reveal_t = ease_out_cubic(((t_secs - start_s) / reveal_dur).clamp(0.0, 1.0));
-        let base_wy = list_top + (idx as f32) * (row_h + card_gap);
-        let wy = base_wy + (1.0 - reveal_t) * 14.0;
+        let reveal_base = 0.22 * time_scale;
+        let reveal_step = 0.24 * time_scale;
+        let reveal_dur = (0.30 * time_scale).max(1e-3);
 
-        draw_intro_wave_card(mesh, cam, catalog, wave, [wx, wy, ww, row_h], reveal_t);
+        for (idx, wave) in vm.waves.iter().enumerate() {
+            let start_s = reveal_base + (idx as f32) * reveal_step;
+            let reveal_t = ease_out_cubic(((t_secs - start_s) / reveal_dur).clamp(0.0, 1.0));
+            let base_wy = list_top + (idx as f32) * (row_h + card_gap);
+            let wy = base_wy + (1.0 - reveal_t) * 14.0;
 
-        if idx + 1 < wave_count {
-            let conn_start = start_s + reveal_step * 0.55;
-            let conn_dur = (0.18 * time_scale).max(1e-3);
-            let conn_t = ease_out_cubic(((t_secs - conn_start) / conn_dur).clamp(0.0, 1.0));
-            if conn_t > 0.05 {
-                draw_wave_escalation_connector(
-                    mesh,
-                    cam,
-                    wx + ww * 0.5,
-                    base_wy + row_h,
-                    card_gap,
-                    conn_t,
-                );
+            draw_intro_wave_card(mesh, cam, catalog, wave, [wx, wy, ww, row_h], reveal_t);
+
+            if idx + 1 < wave_count {
+                let conn_start = start_s + reveal_step * 0.55;
+                let conn_dur = (0.18 * time_scale).max(1e-3);
+                let conn_t = ease_out_cubic(((t_secs - conn_start) / conn_dur).clamp(0.0, 1.0));
+                if conn_t > 0.05 {
+                    draw_wave_escalation_connector(
+                        mesh,
+                        cam,
+                        wx + ww * 0.5,
+                        base_wy + row_h,
+                        card_gap,
+                        conn_t,
+                    );
+                }
             }
         }
+    } else {
+        let has_overflow = wave_count > 8;
+        let visible_waves = if has_overflow { 6 } else { wave_count };
+        let left_count = visible_waves.div_ceil(2);
+        let right_count = visible_waves - left_count;
+        let overflow_banner_h = if has_overflow { 70.0_f32 } else { 0.0 };
+        let grid_h = list_h - overflow_banner_h - if has_overflow { 16.0 } else { 0.0 };
+        let row_gap = if left_count <= 3 { 24.0_f32 } else { 16.0_f32 };
+        let row_h = ((grid_h - row_gap * (left_count.saturating_sub(1) as f32))
+            / (left_count as f32))
+            .max(120.0);
+        let col_gap = 26.0_f32;
+        let pad_x = 26.0_f32;
+        let col_w = (rw - pad_x * 2.0 - col_gap) * 0.5;
+        let left_x = rx + pad_x;
+        let right_x = left_x + col_w + col_gap;
+
+        let reveal_base = 0.20 * time_scale;
+        let reveal_step = (1.15 / (visible_waves as f32)).min(0.20) * time_scale;
+        let reveal_dur = (0.28 * time_scale).max(1e-3);
+
+        for (idx, wave) in vm.waves.iter().take(visible_waves).enumerate() {
+            let (col_x, row_idx, col_len) = if idx < left_count {
+                (left_x, idx, left_count)
+            } else {
+                (right_x, idx - left_count, right_count)
+            };
+            let start_s = reveal_base + (idx as f32) * reveal_step;
+            let reveal_t = ease_out_cubic(((t_secs - start_s) / reveal_dur).clamp(0.0, 1.0));
+            let base_wy = list_top + (row_idx as f32) * (row_h + row_gap);
+            let wy = base_wy + (1.0 - reveal_t) * 14.0;
+
+            draw_intro_wave_card_compact(
+                mesh,
+                cam,
+                catalog,
+                wave,
+                [col_x, wy, col_w, row_h],
+                reveal_t,
+            );
+
+            if row_idx + 1 < col_len {
+                let conn_start = start_s + reveal_step * 0.55;
+                let conn_dur = (0.16 * time_scale).max(1e-3);
+                let conn_t = ease_out_cubic(((t_secs - conn_start) / conn_dur).clamp(0.0, 1.0));
+                if conn_t > 0.05 {
+                    draw_wave_escalation_connector(
+                        mesh,
+                        cam,
+                        col_x + col_w * 0.5,
+                        base_wy + row_h,
+                        row_gap,
+                        conn_t,
+                    );
+                }
+            }
+        }
+
+        // Column-bridge chevron centered in the vertical gutter between Left and Right columns.
+        let bridge_start = reveal_base + (left_count as f32) * reveal_step * 0.85;
+        let bridge_t = ease_out_cubic(
+            ((t_secs - bridge_start) / (0.22 * time_scale).max(1e-3)).clamp(0.0, 1.0),
+        );
+        if bridge_t > 0.05 {
+            draw_column_bridge_chevron(
+                mesh,
+                cam,
+                left_x + col_w + col_gap * 0.5,
+                list_top + grid_h * 0.5,
+                bridge_t,
+            );
+        }
+
+        if has_overflow {
+            let remaining = wave_count - visible_waves;
+            let max_r = vm
+                .waves
+                .iter()
+                .skip(visible_waves)
+                .map(|w| w.raider_weapon_ids.len())
+                .max()
+                .unwrap_or(4);
+            let banner_y = list_top + grid_h + 16.0;
+            let banner_x = rx + pad_x;
+            let banner_w = rw - pad_x * 2.0;
+            draw_framed_box(
+                mesh,
+                cam,
+                banner_x,
+                banner_y,
+                banner_w,
+                overflow_banner_h,
+                2.5,
+                GOLD_ACCENT,
+                BG_SANDSTONE_DARK,
+            );
+            let summary = format!(
+                "+ {remaining} MORE ESCALATING WAVES  \u{2022}  WAVE {} -> WAVE {wave_count}  (UP TO 1V{max_r})",
+                visible_waves + 1
+            );
+            let s_px = MeshBuilder::fit_screen_text_size(&summary, banner_w - 36.0, 2.25);
+            mesh.push_screen_text_centered(
+                cam,
+                &summary,
+                banner_x + banner_w * 0.5,
+                banner_y + (overflow_banner_h - s_px * 7.0) * 0.5,
+                s_px,
+                GOLD_ACCENT,
+                Some(ARENA_INK_OUTLINE),
+            );
+        }
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_intro_wave_card_compact(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    catalog: &std::collections::BTreeMap<String, sim_core::WeaponConfig>,
+    wave: &RaidIntroWaveLayout,
+    rect: [f32; 4],
+    reveal_t: f32,
+) {
+    let [wx, wy, ww, row_h] = rect;
+    let squad_acc = wave.squad_palette.hud;
+    let squad_hi = wave.squad_palette.highlight;
+    let border_col = if wave.is_final_wave {
+        GOLD_ACCENT
+    } else {
+        squad_acc
+    };
+    let border_w = if wave.is_final_wave { 3.0 } else { 2.5 };
+
+    draw_parchment_card(
+        mesh,
+        cam,
+        wx,
+        wy,
+        ww,
+        row_h,
+        border_w,
+        border_col,
+        PARCHMENT_CREAM_TINT,
+        5.0,
+        reveal_t,
+    );
+    if reveal_t <= 0.05 {
+        return;
+    }
+
+    let inner_x = wx + border_w;
+    let inner_y = wy + border_w;
+    let inner_w = (ww - border_w * 2.0).max(20.0);
+    let inner_h = (row_h - border_w * 2.0).max(20.0);
+    let stripe_w = 8.0_f32;
+    let header_h = if row_h >= 195.0 { 40.0_f32 } else { 34.0_f32 };
+
+    // Left inset faction accent stripe + header wash.
+    mesh.push_screen_rect(cam, inner_x, inner_y, stripe_w, inner_h, squad_acc);
+    mesh.push_screen_rect(
+        cam,
+        inner_x + stripe_w - 2.0,
+        inner_y,
+        2.0,
+        inner_h,
+        with_alpha(squad_hi, 0.42),
+    );
+    mesh.push_screen_rect(
+        cam,
+        inner_x + stripe_w,
+        inner_y,
+        inner_w - stripe_w,
+        header_h,
+        with_alpha(squad_acc, 0.12),
+    );
+    mesh.push_screen_rect(
+        cam,
+        inner_x + stripe_w,
+        inner_y + header_h,
+        inner_w - stripe_w,
+        1.5,
+        with_alpha(squad_acc, 0.35),
+    );
+
+    // Header strip: `WAVE N` + `1VK` on left, `TOTAL HP` + optional `FINAL WAVE` on right.
+    let pill_h = (header_h - 10.0).clamp(22.0, 28.0);
+    let pill_y = inner_y + (header_h - pill_h) * 0.5;
+    let wave_pill_x = inner_x + stripe_w + 10.0;
+    let wave_pill_w = 96.0_f32;
+    draw_framed_box(
+        mesh,
+        cam,
+        wave_pill_x,
+        pill_y,
+        wave_pill_w,
+        pill_h,
+        1.8,
+        if wave.is_final_wave {
+            GOLD_ACCENT
+        } else {
+            ARENA_INK_OUTLINE
+        },
+        BG_SANDSTONE_DARK,
+    );
+    let wp_px = MeshBuilder::fit_screen_text_size(&wave.wave_badge, wave_pill_w - 12.0, 1.85);
+    mesh.push_screen_text_centered(
+        cam,
+        &wave.wave_badge,
+        wave_pill_x + wave_pill_w * 0.5,
+        pill_y + (pill_h - wp_px * 7.0) * 0.5,
+        wp_px,
+        TEXT_CREAM_LIGHT,
+        None,
+    );
+
+    let fmt_pill_x = wave_pill_x + wave_pill_w + 6.0;
+    let fmt_pill_w = 56.0_f32;
+    draw_framed_box(
+        mesh,
+        cam,
+        fmt_pill_x,
+        pill_y,
+        fmt_pill_w,
+        pill_h,
+        1.8,
+        ARENA_INK_OUTLINE,
+        squad_acc,
+    );
+    let fp_px = MeshBuilder::fit_screen_text_size(&wave.format_badge, fmt_pill_w - 10.0, 1.85);
+    mesh.push_screen_text_centered(
+        cam,
+        &wave.format_badge,
+        fmt_pill_x + fmt_pill_w * 0.5,
+        pill_y + (pill_h - fp_px * 7.0) * 0.5,
+        fp_px,
+        TEXT_CREAM_LIGHT,
+        Some(ARENA_INK_OUTLINE),
+    );
+
+    let mut right_cursor = wx + ww - 12.0;
+    if wave.is_final_wave {
+        let final_w = 112.0_f32;
+        let final_x = right_cursor - final_w;
+        draw_framed_box(
+            mesh,
+            cam,
+            final_x,
+            pill_y,
+            final_w,
+            pill_h,
+            1.8,
+            GOLD_ACCENT,
+            BADGE_ELIM_RED,
+        );
+        let badge_font_px = MeshBuilder::fit_screen_text_size("FINAL WAVE", final_w - 12.0, 1.6);
+        mesh.push_screen_text_centered(
+            cam,
+            "FINAL WAVE",
+            final_x + final_w * 0.5,
+            pill_y + (pill_h - badge_font_px * 7.0) * 0.5,
+            badge_font_px,
+            TEXT_CREAM_LIGHT,
+            Some(ARENA_INK_OUTLINE),
+        );
+        right_cursor = final_x - 6.0;
+    }
+
+    let hp_pill_w = if wave.is_final_wave {
+        126.0_f32
+    } else {
+        148.0_f32
+    };
+    let hp_pill_x = right_cursor - hp_pill_w;
+    draw_framed_box(
+        mesh,
+        cam,
+        hp_pill_x,
+        pill_y,
+        hp_pill_w,
+        pill_h,
+        1.8,
+        squad_acc,
+        BG_SANDSTONE_DARK,
+    );
+    let hp_px = MeshBuilder::fit_screen_text_size(&wave.total_hp_label, hp_pill_w - 12.0, 1.65);
+    mesh.push_screen_text_centered(
+        cam,
+        &wave.total_hp_label,
+        hp_pill_x + hp_pill_w * 0.5,
+        pill_y + (pill_h - hp_px * 7.0) * 0.5,
+        hp_px,
+        TEXT_CREAM_LIGHT,
+        None,
+    );
+
+    // Body: Top horizontal weapon medallion row + Bottom crisp grouped roster lines.
+    let body_x = inner_x + stripe_w + 12.0;
+    let body_w = (wx + ww - 14.0 - body_x).max(120.0);
+    let body_top = inner_y + header_h + 4.0;
+    let body_h = (inner_h - header_h - 6.0).max(56.0);
+
+    let icon_row_h = (body_h * 0.44).clamp(40.0, 62.0);
+    let icon_cy = body_top + icon_row_h * 0.5 + 2.0;
+    let med_r = (icon_row_h * 0.36).clamp(14.5, 21.0);
+    let outer_r = med_r + 4.5;
+
+    // Show all individual medallions up to 5 fighters; for 6..=8 group duplicates with ×N badges.
+    let display_icons: Vec<(String, usize)> = if wave.raider_weapon_ids.len() <= 5 {
+        wave.raider_weapon_ids
+            .iter()
+            .map(|id| (id.clone(), 1))
+            .collect()
+    } else {
+        let names: Vec<String> = wave
+            .raider_weapon_ids
+            .iter()
+            .map(|id| weapon_display_name(catalog, id).to_ascii_uppercase())
+            .collect();
+        format_raider_grouped_entries(&wave.raider_weapon_ids, &names)
+            .into_iter()
+            .take(5)
+            .map(|(wid, cnt, _)| (wid, cnt))
+            .collect()
+    };
+
+    let icon_count = display_icons.len().max(1);
+    let max_pitch = outer_r * 2.0 + 12.0;
+    let pitch = if icon_count > 1 {
+        ((body_w - outer_r * 2.0) / ((icon_count - 1) as f32)).min(max_pitch)
+    } else {
+        0.0
+    };
+    let icons_total_w = outer_r * 2.0 + pitch * (icon_count.saturating_sub(1) as f32);
+    let icons_start_x = body_x + (body_w - icons_total_w) * 0.5 + outer_r;
+
+    for (ri, (rid, badge_cnt)) in display_icons.iter().enumerate() {
+        let icx = icons_start_x + (ri as f32) * pitch;
+        let r_arch = weapon_archetype(catalog, rid);
+        draw_mini_squad_octagon_icon(
+            mesh,
+            cam,
+            [icx, icon_cy],
+            med_r,
+            r_arch,
+            squad_acc,
+            squad_hi,
+        );
+        if *badge_cnt > 1 {
+            let b_txt = format!("\u{00D7}{badge_cnt}");
+            let bw = 24.0_f32;
+            let bh = 16.0_f32;
+            let bx = icx + med_r - bw * 0.55;
+            let by = icon_cy + med_r - bh * 0.65;
+            draw_framed_box(
+                mesh,
+                cam,
+                bx,
+                by,
+                bw,
+                bh,
+                1.5,
+                GOLD_ACCENT,
+                BG_SANDSTONE_DARK,
+            );
+            mesh.push_screen_text_centered(
+                cam,
+                &b_txt,
+                bx + bw * 0.5,
+                by + 3.0,
+                1.35,
+                GOLD_ACCENT,
+                None,
+            );
+        }
+    }
+
+    // Subtle divider between icons and wrapped roster lines.
+    let div_y = body_top + icon_row_h + 6.0;
+    mesh.push_screen_rect(
+        cam,
+        body_x + 12.0,
+        div_y,
+        body_w - 24.0,
+        1.2,
+        with_alpha(BRONZE_BORDER, 0.35),
+    );
+
+    let text_top = div_y + 6.0;
+    let text_avail_h = (inner_y + inner_h - 6.0 - text_top).max(24.0);
+    if !wave.roster_lines.is_empty() {
+        let line_count = wave.roster_lines.len();
+        let max_px = match line_count {
+            1 => 2.35_f32,
+            2 => 2.05_f32,
+            _ => 1.80_f32,
+        };
+        let line_gap = if line_count <= 2 { 10.0_f32 } else { 7.0_f32 };
+        let h_cap_px = ((text_avail_h - line_gap * ((line_count - 1) as f32))
+            / ((line_count as f32) * 7.0))
+            .clamp(1.25, max_px);
+        let font_px = wave
+            .roster_lines
+            .iter()
+            .map(|line| MeshBuilder::fit_screen_text_size(line, body_w - 10.0, h_cap_px))
+            .fold(h_cap_px, f32::min);
+        let line_h = font_px * 7.0;
+        let block_h = (line_count as f32) * line_h + ((line_count - 1) as f32) * line_gap;
+        let start_y = text_top + (text_avail_h - block_h) * 0.5;
+        let cx = body_x + body_w * 0.5;
+        for (li, line) in wave.roster_lines.iter().enumerate() {
+            let ly = start_y + (li as f32) * (line_h + line_gap);
+            mesh.push_screen_text_centered(cam, line, cx, ly, font_px, TEXT_DARK_CHARCOAL, None);
+        }
+    }
+}
+
+fn draw_column_bridge_chevron(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    cx: f32,
+    cy: f32,
+    reveal_t: f32,
+) {
+    let alpha = reveal_t.clamp(0.0, 1.0);
+    // Subtle vertical divider rail + rightward gold chevron showing left -> right progression.
+    mesh.push_screen_rect(
+        cam,
+        cx - 1.0,
+        cy - 180.0,
+        2.0,
+        150.0,
+        with_alpha(BRONZE_BORDER, 0.32 * alpha),
+    );
+    mesh.push_screen_rect(
+        cam,
+        cx - 1.0,
+        cy + 30.0,
+        2.0,
+        150.0,
+        with_alpha(BRONZE_BORDER, 0.32 * alpha),
+    );
+    let r = 11.0 * alpha;
+    let o0 = mesh.push_ndc_vertex(
+        cam.screen_px_to_ndc([cx - r * 0.65, cy - r]),
+        with_alpha(ARENA_INK_OUTLINE, alpha),
+    );
+    let o1 = mesh.push_ndc_vertex(
+        cam.screen_px_to_ndc([cx - r * 0.65, cy + r]),
+        with_alpha(ARENA_INK_OUTLINE, alpha),
+    );
+    let o2 = mesh.push_ndc_vertex(
+        cam.screen_px_to_ndc([cx + r * 0.85, cy]),
+        with_alpha(ARENA_INK_OUTLINE, alpha),
+    );
+    mesh.push_triangle(o0, o1, o2);
+
+    let ir = 7.5 * alpha;
+    let i0 = mesh.push_ndc_vertex(
+        cam.screen_px_to_ndc([cx - ir * 0.55, cy - ir]),
+        with_alpha(GOLD_ACCENT, alpha),
+    );
+    let i1 = mesh.push_ndc_vertex(
+        cam.screen_px_to_ndc([cx - ir * 0.55, cy + ir]),
+        with_alpha(GOLD_ACCENT, alpha),
+    );
+    let i2 = mesh.push_ndc_vertex(
+        cam.screen_px_to_ndc([cx + ir * 0.75, cy]),
+        with_alpha(GOLD_ACCENT, alpha),
+    );
+    mesh.push_triangle(i0, i1, i2);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1519,7 +2096,7 @@ pub fn build_raid_spotlight_scene_mesh(
     );
 
     // 3. Right Panel: Raider Squad card with uniform faction palette & per-fighter stat strips.
-    let squad_pal = raid_wave_raider_palette(catalog, &spec.config.boss_weapon_id, r_count);
+    let squad_pal = raid_wave_raider_palette_for_wave(catalog, &spec.config.boss_weapon_id, wave);
     draw_spotlight_raider_squad_panel(
         mesh,
         cam,
@@ -2251,7 +2828,8 @@ fn draw_spotlight_raider_squad_panel(
     mesh.push_screen_rect(cam, rx, ry + banner_h, rw, 4.0, GOLD_ACCENT);
     mesh.push_screen_rect(cam, rx, ry + banner_h + 4.0, rw, 2.0, PARCHMENT_SHADOW);
 
-    let squad_title = format!("RAIDER SQUAD  \u{2022}  {r_count} FIGHTERS");
+    let fighter_noun = if r_count == 1 { "FIGHTER" } else { "FIGHTERS" };
+    let squad_title = format!("RAIDER SQUAD  \u{2022}  {r_count} {fighter_noun}");
     let title_px = MeshBuilder::fit_screen_text_size(&squad_title, rw - 250.0, 2.45);
     mesh.push_screen_text(
         cam,
@@ -2291,28 +2869,40 @@ fn draw_spotlight_raider_squad_panel(
         None,
     );
 
-    // 2. Adaptive Raider Sub-Cards (`1v2`: 1x2; `1v3`: 2 top + 1 centered bottom; `1v4`: 2x2).
+    // 2. Adaptive Raider Sub-Cards (`1`: 1x1; `2`: 1x2; `3..=4`: 2x2; `5..=6`: 2x3; `7..=8`: 2x4).
+    let raw_names: Vec<String> = raider_ids
+        .iter()
+        .map(|rid| weapon_display_name(catalog, rid).to_ascii_uppercase())
+        .collect();
+    let display_labels = format_raider_individual_labels(raider_ids, &raw_names);
+
     let cols = if r_count <= 2 { 1 } else { 2 };
     let rows = r_count.div_ceil(cols);
     let pad_x = 26.0_f32;
-    let pad_top = banner_h + 24.0;
-    let pad_bot = 24.0_f32;
-    let gap = 20.0_f32;
+    let pad_top = banner_h + if rows >= 4 { 18.0 } else { 22.0 };
+    let pad_bot = if rows >= 4 { 18.0 } else { 22.0 };
+    let gap = match rows {
+        1..=2 => 20.0_f32,
+        3 => 16.0_f32,
+        _ => 12.0_f32,
+    };
     let cell_w = (rw - pad_x * 2.0 - gap * ((cols - 1) as f32)) / (cols as f32);
     let cell_h = (rh - pad_top - pad_bot - gap * ((rows - 1) as f32)) / (rows as f32);
+    let horizontal_cell = rows >= 4;
 
     for (idx, rid) in raider_ids.iter().enumerate() {
         let col = idx % cols;
         let row = idx / cols;
-        // Center the lone 3rd fighter nicely on the bottom row for 1v3 squads.
-        let cx = if r_count == 3 && idx == 2 {
+        // Center any lone final fighter cleanly on the bottom row for odd 2-column squads (3, 5, 7).
+        let is_lone_bottom = cols == 2 && r_count % 2 == 1 && idx + 1 == r_count;
+        let cx = if is_lone_bottom {
             rx + (rw - cell_w) * 0.5
         } else {
             rx + pad_x + (col as f32) * (cell_w + gap)
         };
         let cy = ry + pad_top + (row as f32) * (cell_h + gap);
         let r_arch = weapon_archetype(catalog, rid);
-        let r_name = weapon_display_name(catalog, rid).to_ascii_uppercase();
+        let r_name = display_labels.get(idx).map_or(rid.as_str(), String::as_str);
         let r_hp = raider_hps.get(idx).copied().unwrap_or(200.0);
 
         draw_parchment_card(
@@ -2329,107 +2919,219 @@ fn draw_spotlight_raider_squad_panel(
             enter,
         );
 
-        // Top squad accent ribbon (7 px) + soft tinted header wash.
-        let top_ribbon_h = 7.0_f32;
+        let top_ribbon_h = if horizontal_cell { 6.0_f32 } else { 7.0_f32 };
         mesh.push_screen_rect(cam, cx, cy, cell_w, top_ribbon_h, squad_acc);
         mesh.push_screen_rect(cam, cx, cy, cell_w, 2.0, with_alpha(squad_hi, 0.35));
-        mesh.push_screen_rect(
-            cam,
-            cx,
-            cy + top_ribbon_h,
-            cell_w,
-            58.0,
-            with_alpha(squad_acc, 0.09),
-        );
 
-        // Octagon medallion framed by an outer squad-colored faction ring.
-        let med_r = if cols == 1 { 62.0_f32 } else { 54.0_f32 };
-        let med_center = [cx + cell_w * 0.5, cy + top_ribbon_h + med_r + 36.0];
-        mesh.push_screen_polygon(
-            cam,
-            med_center,
-            med_r + 10.0,
-            8,
-            FRAC_PI_8,
-            ARENA_INK_OUTLINE,
-        );
-        mesh.push_screen_polygon(cam, med_center, med_r + 8.0, 8, FRAC_PI_8, squad_acc);
-        mesh.push_screen_polygon(cam, med_center, med_r + 4.5, 8, FRAC_PI_8, squad_hi);
-        draw_octagonal_stone_medallion(mesh, cam, med_center, med_r, r_arch, squad_acc, true);
+        if horizontal_cell {
+            // 7..=8 Raiders (`2x4`, ~334 x 174 px): horizontal split so medallion, #1/#2 name,
+            // passive, and HP/scale pill remain crisp with generous padding.
+            let body_cy = cy + top_ribbon_h + (cell_h - top_ribbon_h) * 0.5;
+            let med_r = 36.0_f32;
+            let med_center = [cx + 58.0, body_cy];
+            mesh.push_screen_polygon(
+                cam,
+                med_center,
+                med_r + 8.0,
+                8,
+                FRAC_PI_8,
+                ARENA_INK_OUTLINE,
+            );
+            mesh.push_screen_polygon(cam, med_center, med_r + 6.5, 8, FRAC_PI_8, squad_acc);
+            mesh.push_screen_polygon(cam, med_center, med_r + 3.5, 8, FRAC_PI_8, squad_hi);
+            draw_octagonal_stone_medallion(mesh, cam, med_center, med_r, r_arch, squad_acc, true);
 
-        // Weapon name + passive text with generous >= 16 px horizontal padding.
-        let text_max_w = (cell_w - 34.0).max(80.0);
-        let name_y = med_center[1] + med_r + 22.0;
-        let name_px = MeshBuilder::fit_screen_text_size(
-            &r_name,
-            text_max_w,
-            if cols == 1 { 3.2 } else { 2.8 },
-        );
-        mesh.push_screen_text_centered(
-            cam,
-            &r_name,
-            cx + cell_w * 0.5,
-            name_y,
-            name_px,
-            TEXT_DARK_CHARCOAL,
-            None,
-        );
+            let tx = cx + 112.0;
+            let tw = (cx + cell_w - 14.0 - tx).max(100.0);
+            let name_px = MeshBuilder::fit_screen_text_size(r_name, tw, 2.35);
+            mesh.push_screen_text(
+                cam,
+                r_name,
+                tx,
+                cy + 24.0,
+                name_px,
+                TEXT_DARK_CHARCOAL,
+                None,
+            );
 
-        let passive_text = passive_description(r_arch);
-        let passive_y = name_y + 34.0;
-        let passive_px = MeshBuilder::fit_screen_text_size(
-            passive_text,
-            text_max_w,
-            if cols == 1 { 2.0 } else { 1.65 },
-        );
-        mesh.push_screen_text_centered(
-            cam,
-            passive_text,
-            cx + cell_w * 0.5,
-            passive_y,
-            passive_px,
-            BRONZE_BORDER,
-            None,
-        );
+            let passive_text = passive_description(r_arch);
+            let passive_px = MeshBuilder::fit_screen_text_size(passive_text, tw, 1.45);
+            mesh.push_screen_text(
+                cam,
+                passive_text,
+                tx,
+                cy + 58.0,
+                passive_px,
+                BRONZE_BORDER,
+                None,
+            );
 
-        // Subtle divider above footer stat strip.
-        let strip_h = 42.0_f32;
-        let strip_y = cy + cell_h - strip_h - 14.0;
-        let div_y = f32::midpoint(passive_y + passive_px * 7.0, strip_y);
-        mesh.push_screen_rect(
-            cam,
-            cx + 28.0,
-            div_y,
-            cell_w - 56.0,
-            1.5,
-            with_alpha(BRONZE_BORDER, 0.38),
-        );
+            let strip_h = 34.0_f32;
+            let strip_y = cy + cell_h - strip_h - 16.0;
+            draw_framed_box(
+                mesh,
+                cam,
+                tx,
+                strip_y,
+                tw,
+                strip_h,
+                1.8,
+                squad_acc,
+                BG_SANDSTONE_DARK,
+            );
+            let stat_line = format!("{:.0} HP  \u{2022}  {raider_scale:.2}X", r_hp.round());
+            let stat_px = MeshBuilder::fit_screen_text_size(&stat_line, tw - 16.0, 1.9);
+            mesh.push_screen_text_centered(
+                cam,
+                &stat_line,
+                tx + tw * 0.5,
+                strip_y + (strip_h - stat_px * 7.0) * 0.5,
+                stat_px,
+                TEXT_CREAM_LIGHT,
+                None,
+            );
+        } else {
+            let is_three_row = rows == 3;
+            mesh.push_screen_rect(
+                cam,
+                cx,
+                cy + top_ribbon_h,
+                cell_w,
+                if is_three_row { 42.0 } else { 58.0 },
+                with_alpha(squad_acc, 0.09),
+            );
 
-        // Bottom stat footer strip: `{hp} HP  •  {size:.2}X`.
-        let strip_x = cx + 16.0;
-        let strip_w = cell_w - 32.0;
-        draw_framed_box(
-            mesh,
-            cam,
-            strip_x,
-            strip_y,
-            strip_w,
-            strip_h,
-            2.0,
-            squad_acc,
-            BG_SANDSTONE_DARK,
-        );
-        let stat_line = format!("{:.0} HP  \u{2022}  {raider_scale:.2}X", r_hp.round());
-        let stat_px = MeshBuilder::fit_screen_text_size(&stat_line, strip_w - 20.0, 2.25);
-        mesh.push_screen_text_centered(
-            cam,
-            &stat_line,
-            cx + cell_w * 0.5,
-            strip_y + (strip_h - stat_px * 7.0) * 0.5,
-            stat_px,
-            TEXT_CREAM_LIGHT,
-            None,
-        );
+            let med_r = if r_count == 1 {
+                84.0_f32
+            } else if cols == 1 {
+                62.0_f32
+            } else if is_three_row {
+                36.0_f32
+            } else {
+                54.0_f32
+            };
+            let med_top_pad = if is_three_row {
+                18.0_f32
+            } else if r_count == 1 {
+                80.0_f32
+            } else {
+                36.0_f32
+            };
+            let med_center = [cx + cell_w * 0.5, cy + top_ribbon_h + med_r + med_top_pad];
+            let rim_out = if is_three_row { 8.0_f32 } else { 10.0_f32 };
+            mesh.push_screen_polygon(
+                cam,
+                med_center,
+                med_r + rim_out,
+                8,
+                FRAC_PI_8,
+                ARENA_INK_OUTLINE,
+            );
+            mesh.push_screen_polygon(
+                cam,
+                med_center,
+                med_r + rim_out - 2.0,
+                8,
+                FRAC_PI_8,
+                squad_acc,
+            );
+            mesh.push_screen_polygon(
+                cam,
+                med_center,
+                med_r + rim_out - 5.0,
+                8,
+                FRAC_PI_8,
+                squad_hi,
+            );
+            draw_octagonal_stone_medallion(mesh, cam, med_center, med_r, r_arch, squad_acc, true);
+
+            let text_max_w = (cell_w - 30.0).max(80.0);
+            let name_y = med_center[1] + med_r + if is_three_row { 14.0 } else { 22.0 };
+            let name_px = MeshBuilder::fit_screen_text_size(
+                r_name,
+                text_max_w,
+                if cols == 1 {
+                    3.2
+                } else if is_three_row {
+                    2.4
+                } else {
+                    2.8
+                },
+            );
+            mesh.push_screen_text_centered(
+                cam,
+                r_name,
+                cx + cell_w * 0.5,
+                name_y,
+                name_px,
+                TEXT_DARK_CHARCOAL,
+                None,
+            );
+
+            let passive_text = passive_description(r_arch);
+            let passive_y = name_y + if is_three_row { 24.0 } else { 34.0 };
+            let passive_px = MeshBuilder::fit_screen_text_size(
+                passive_text,
+                text_max_w,
+                if cols == 1 {
+                    2.0
+                } else if is_three_row {
+                    1.45
+                } else {
+                    1.65
+                },
+            );
+            mesh.push_screen_text_centered(
+                cam,
+                passive_text,
+                cx + cell_w * 0.5,
+                passive_y,
+                passive_px,
+                BRONZE_BORDER,
+                None,
+            );
+
+            let strip_h = if is_three_row { 34.0_f32 } else { 42.0_f32 };
+            let strip_y = cy + cell_h - strip_h - if is_three_row { 12.0 } else { 14.0 };
+            let div_y = f32::midpoint(passive_y + passive_px * 7.0, strip_y);
+            mesh.push_screen_rect(
+                cam,
+                cx + 28.0,
+                div_y,
+                cell_w - 56.0,
+                1.5,
+                with_alpha(BRONZE_BORDER, 0.38),
+            );
+
+            let strip_x = cx + 16.0;
+            let strip_w = cell_w - 32.0;
+            draw_framed_box(
+                mesh,
+                cam,
+                strip_x,
+                strip_y,
+                strip_w,
+                strip_h,
+                2.0,
+                squad_acc,
+                BG_SANDSTONE_DARK,
+            );
+            let stat_line = format!("{:.0} HP  \u{2022}  {raider_scale:.2}X", r_hp.round());
+            let stat_px = MeshBuilder::fit_screen_text_size(
+                &stat_line,
+                strip_w - 20.0,
+                if is_three_row { 1.95 } else { 2.25 },
+            );
+            mesh.push_screen_text_centered(
+                cam,
+                &stat_line,
+                cx + cell_w * 0.5,
+                strip_y + (strip_h - stat_px * 7.0) * 0.5,
+                stat_px,
+                TEXT_CREAM_LIGHT,
+                None,
+            );
+        }
     }
 }
 
@@ -2455,16 +3157,20 @@ fn compute_fighter_effective_hp(base_hp: f32, ov: &FighterOverride) -> f32 {
     }
 }
 
-fn raid_wave_raider_palette(
+fn raid_wave_raider_palette_for_wave(
     catalog: &std::collections::BTreeMap<String, sim_core::WeaponConfig>,
     boss_weapon_id: &str,
-    raider_count: usize,
+    wave: &RaidWaveConfig,
 ) -> OrbPalette {
     let boss_hex = catalog
         .get(boss_weapon_id)
         .map_or("#C25B3E", |w| w.color_hex.as_str());
     let boss_pal = orb_palette_for_weapon(boss_weapon_id, boss_hex);
-    raider_squad_palette_for_boss(raider_count, boss_pal)
+    raider_squad_palette_for_boss_with_override(
+        wave.raider_weapon_ids.len().max(1),
+        boss_pal,
+        wave.squad_color_override.as_deref(),
+    )
 }
 
 // ============================================================================
@@ -2498,25 +3204,45 @@ pub fn build_raid_transition_scene_mesh(
         &display_title,
     );
 
-    // 1. 4-Wave Stepper Bar (`y = 186..=292`).
+    // 1. Dynamic 1..=12 Wave Stepper Bar (`y = 192..=284`, strictly inside `x = 80..=1840`).
     let step_y = 192.0_f32;
     let step_h = 92.0_f32;
-    let step_gap = 28.0_f32;
-    let step_w = 340.0_f32;
+    let max_stepper_w = w - 160.0;
+    let step_gap = match total_waves {
+        1..=4 => 28.0_f32,
+        5..=8 => 14.0_f32,
+        _ => 8.0_f32,
+    };
+    let step_w = ((max_stepper_w - step_gap * ((total_waves.saturating_sub(1)) as f32))
+        / (total_waves as f32))
+        .min(340.0);
     let total_step_w =
         step_w * (total_waves as f32) + step_gap * ((total_waves.saturating_sub(1)) as f32);
     let step_start_x = (w - total_step_w) * 0.5;
+    let compact_nodes = total_waves > 8;
 
     for idx in 0..total_waves {
         let sx = step_start_x + (idx as f32) * (step_w + step_gap);
         let is_done = idx <= spec.completed_wave_index;
         let is_next = idx == spec.completed_wave_index.saturating_add(1);
         let (border, fill, status) = if is_done {
-            (BADGE_WIN_GREEN, PARCHMENT_IVORY, "CLEARED")
+            (
+                BADGE_WIN_GREEN,
+                PARCHMENT_IVORY,
+                if compact_nodes { "CLEAR" } else { "CLEARED" },
+            )
         } else if is_next {
-            (GOLD_ACCENT, PARCHMENT_IVORY, "UP NEXT")
+            (
+                GOLD_ACCENT,
+                PARCHMENT_IVORY,
+                if compact_nodes { "NEXT" } else { "UP NEXT" },
+            )
         } else {
-            (BRONZE_BORDER, PARCHMENT_CREAM_TINT, "LOCKED")
+            (
+                BRONZE_BORDER,
+                PARCHMENT_CREAM_TINT,
+                if compact_nodes { "..." } else { "LOCKED" },
+            )
         };
         draw_parchment_card(
             mesh, cam, sx, step_y, step_w, step_h, 3.0, border, fill, 5.0, 1.0,
@@ -2526,13 +3252,18 @@ pub fn build_raid_transition_scene_mesh(
             .waves
             .get(idx)
             .map_or(2, |wv| wv.raider_weapon_ids.len());
-        let label = format!("WAVE {} (1V{r_cnt})", idx + 1);
+        let label = if compact_nodes {
+            format!("W{} 1V{r_cnt}", idx + 1)
+        } else {
+            format!("WAVE {} (1V{r_cnt})", idx + 1)
+        };
+        let label_px = MeshBuilder::fit_screen_text_size(&label, step_w - 16.0, 2.4);
         mesh.push_screen_text_centered(
             cam,
             &label,
             sx + step_w * 0.5,
             step_y + 18.0,
-            2.4,
+            label_px,
             TEXT_DARK_CHARCOAL,
             None,
         );
@@ -2543,12 +3274,13 @@ pub fn build_raid_transition_scene_mesh(
         } else {
             BRONZE_BORDER
         };
+        let status_px = MeshBuilder::fit_screen_text_size(status, step_w - 16.0, 2.1);
         mesh.push_screen_text_centered(
             cam,
             status,
             sx + step_w * 0.5,
             step_y + 54.0,
-            2.1,
+            status_px,
             status_col,
             None,
         );
@@ -2711,33 +3443,74 @@ pub fn build_raid_transition_scene_mesh(
             6.0,
             1.0,
         );
+        let next_raw_names: Vec<String> = next_wave
+            .raider_weapon_ids
+            .iter()
+            .map(|id| weapon_display_name(catalog, id).to_ascii_uppercase())
+            .collect();
+        let next_grouped =
+            format_raider_grouped_entries(&next_wave.raider_weapon_ids, &next_raw_names);
+        let grouped_summary = next_grouped
+            .iter()
+            .map(|(_, _, lbl)| lbl.as_str())
+            .collect::<Vec<_>>()
+            .join("  \u{2022}  ");
         let up_next = format!(
-            "UP NEXT: WAVE {}  (1V{}  |  ARENA {:.2}X)",
+            "UP NEXT: WAVE {}  (1V{})",
             next_idx + 1,
             next_wave.raider_weapon_ids.len(),
-            next_wave.effective_arena_scale()
         );
         mesh.push_screen_text_centered(
             cam,
             &up_next,
             w * 0.5,
-            ny + 26.0,
-            3.2,
+            ny + 18.0,
+            3.0,
             BADGE_ELIM_RED,
+            None,
+        );
+        let summary_px = MeshBuilder::fit_screen_text_size(&grouped_summary, nw - 80.0, 1.85);
+        mesh.push_screen_text_centered(
+            cam,
+            &grouped_summary,
+            w * 0.5,
+            ny + 52.0,
+            summary_px,
+            BRONZE_BORDER,
             None,
         );
 
         let r_cnt = next_wave.raider_weapon_ids.len().max(1);
-        let next_squad_acc =
-            raid_wave_raider_accent(catalog, boss_id, next_wave.raider_weapon_ids.len());
-        let card_gap = 20.0_f32;
-        let card_w = ((nw - 80.0) - card_gap * ((r_cnt - 1) as f32)) / (r_cnt as f32);
+        let next_squad_acc = raid_wave_raider_palette_for_wave(catalog, boss_id, next_wave).hud;
+        let next_labels =
+            format_raider_individual_labels(&next_wave.raider_weapon_ids, &next_raw_names);
+        let rows = if r_cnt <= 4 { 1_usize } else { 2_usize };
+        let top_cols = if rows == 1 { r_cnt } else { r_cnt.div_ceil(2) };
+        let bot_cols = r_cnt.saturating_sub(top_cols);
+        let row_gap = 12.0_f32;
+        let avail_h = 166.0_f32;
+        let rh = if rows == 1 {
+            150.0_f32
+        } else {
+            (avail_h - row_gap) * 0.5
+        };
+        let card_gap = if top_cols <= 4 { 16.0_f32 } else { 12.0_f32 };
+
         for (idx, rid) in next_wave.raider_weapon_ids.iter().enumerate() {
-            let rx = nx + 40.0 + (idx as f32) * (card_w + card_gap);
-            let ry = ny + 84.0;
-            let rh = 150.0_f32;
+            let (row_idx, col_idx, row_cols) = if idx < top_cols {
+                (0_usize, idx, top_cols)
+            } else {
+                (1_usize, idx - top_cols, bot_cols.max(1))
+            };
+            let card_w = ((nw - 80.0) - card_gap * ((top_cols.saturating_sub(1)) as f32))
+                / (top_cols as f32);
+            let row_total_w =
+                card_w * (row_cols as f32) + card_gap * ((row_cols.saturating_sub(1)) as f32);
+            let row_start_x = nx + (nw - row_total_w) * 0.5;
+            let rx = row_start_x + (col_idx as f32) * (card_w + card_gap);
+            let ry = ny + 84.0 + (row_idx as f32) * (rh + row_gap);
             let r_arch = weapon_archetype(catalog, rid);
-            let r_name = weapon_display_name(catalog, rid).to_ascii_uppercase();
+            let r_name = next_labels.get(idx).map_or(rid.as_str(), String::as_str);
             draw_parchment_card(
                 mesh,
                 cam,
@@ -2751,8 +3524,8 @@ pub fn build_raid_transition_scene_mesh(
                 3.0,
                 1.0,
             );
-            let ic_s = 68.0_f32;
-            let ic_x = rx + 20.0;
+            let ic_s = if rows == 1 { 64.0_f32 } else { 46.0_f32 };
+            let ic_x = rx + 14.0;
             let ic_y = ry + (rh - ic_s) * 0.5;
             draw_framed_box(
                 mesh,
@@ -2766,25 +3539,29 @@ pub fn build_raid_transition_scene_mesh(
                 BG_SANDSTONE_DARK,
             );
             mesh.push_weapon_icon_badge(cam, ic_x, ic_y, ic_s, r_arch, next_squad_acc, true);
-            let tx = ic_x + ic_s + 18.0;
-            let tw = (rx + card_w - 16.0 - tx).max(40.0);
-            let name_font_px = MeshBuilder::fit_screen_text_size(&r_name, tw, 2.5);
+            let tx = ic_x + ic_s + 14.0;
+            let tw = (rx + card_w - 14.0 - tx).max(40.0);
+            let name_font_px =
+                MeshBuilder::fit_screen_text_size(r_name, tw, if rows == 1 { 2.4 } else { 1.95 });
             mesh.push_screen_text(
                 cam,
-                &r_name,
+                r_name,
                 tx,
-                ry + 42.0,
+                ry + if rows == 1 { 40.0 } else { 14.0 },
                 name_font_px,
                 TEXT_DARK_CHARCOAL,
                 None,
             );
-            let passive_font_px =
-                MeshBuilder::fit_screen_text_size(passive_description(r_arch), tw, 1.65);
+            let passive_font_px = MeshBuilder::fit_screen_text_size(
+                passive_description(r_arch),
+                tw,
+                if rows == 1 { 1.65 } else { 1.3 },
+            );
             mesh.push_screen_text(
                 cam,
                 passive_description(r_arch),
                 tx,
-                ry + 86.0,
+                ry + if rows == 1 { 84.0 } else { 44.0 },
                 passive_font_px,
                 BRONZE_BORDER,
                 None,
@@ -2973,18 +3750,6 @@ pub fn build_raid_finale_scene_mesh(
 // ============================================================================
 // Internal Shared Scene Helpers
 // ============================================================================
-
-fn raid_wave_raider_accent(
-    catalog: &std::collections::BTreeMap<String, sim_core::WeaponConfig>,
-    boss_weapon_id: &str,
-    raider_count: usize,
-) -> LinearColor {
-    let boss_hex = catalog
-        .get(boss_weapon_id)
-        .map_or("#C25B3E", |w| w.color_hex.as_str());
-    let boss_pal = orb_palette_for_weapon(boss_weapon_id, boss_hex);
-    raider_squad_palette_for_boss(raider_count, boss_pal).hud
-}
 
 fn draw_raid_header_plaque(mesh: &mut MeshBuilder, cam: Camera2D, title: &str, subtitle: &str) {
     let w = cam.width_px;

@@ -337,6 +337,14 @@ fn clone_hue_shift_deg(clone_idx: u32, total_clones: u32) -> f32 {
 /// uniform Raider Squad faction color (`50°`).
 pub const BOSS_HUE_CONTRAST_MIN_DEG: f32 = 50.0;
 
+/// Uniform grounded Colosseum Raider Squad palette for `1v1` Boss Raids (**Iron Steel**, `#6C829B`).
+pub const RAIDER_SQUAD_1V1_IRON_STEEL: OrbPalette = OrbPalette::from_srgb(
+    [0x6C, 0x82, 0x9B],
+    [0x4D, 0x62, 0x7A],
+    [0xB4, 0xC5, 0xD9],
+    "#6C829B",
+);
+
 /// Uniform grounded Colosseum Raider Squad palette for `1v2` waves (**Cobalt Steel Blue**, `#3B7DD8`).
 pub const RAIDER_SQUAD_1V2_COBALT: OrbPalette = OrbPalette::from_srgb(
     [0x3B, 0x7D, 0xD8],
@@ -353,12 +361,28 @@ pub const RAIDER_SQUAD_1V3_EMERALD: OrbPalette = OrbPalette::from_srgb(
     "#32B374",
 );
 
-/// Uniform grounded Colosseum Raider Squad palette for `1v4+` waves (**Royal Amethyst**, `#8A4FC7`).
+/// Uniform grounded Colosseum Raider Squad palette for `1v4` waves (**Royal Amethyst**, `#8A4FC7`).
 pub const RAIDER_SQUAD_1V4_AMETHYST: OrbPalette = OrbPalette::from_srgb(
     [0x8A, 0x4F, 0xC7],
     [0x69, 0x36, 0xA0],
     [0xCB, 0xA3, 0xF0],
     "#8A4FC7",
+);
+
+/// Uniform grounded Colosseum Raider Squad palette for `1v5` waves (**Burnished Ochre**, `#C98A2E`).
+pub const RAIDER_SQUAD_1V5_OCHRE: OrbPalette = OrbPalette::from_srgb(
+    [0xC9, 0x8A, 0x2E],
+    [0x9E, 0x69, 0x1E],
+    [0xF0, 0xC6, 0x7F],
+    "#C98A2E",
+);
+
+/// Uniform grounded Colosseum Raider Squad palette for `1v6+` waves (**Crimson Slate**, `#B83E4A`).
+pub const RAIDER_SQUAD_1V6_CRIMSON_SLATE: OrbPalette = OrbPalette::from_srgb(
+    [0xB8, 0x3E, 0x4A],
+    [0x8E, 0x2C, 0x36],
+    [0xE8, 0x96, 0x9E],
+    "#B83E4A",
 );
 
 /// Grounded Colosseum Boss-Hue Guard fallback #1 (**Deep Teal**, `#248F99`).
@@ -370,19 +394,17 @@ pub const RAIDER_SQUAD_FALLBACK_TEAL: OrbPalette = OrbPalette::from_srgb(
 );
 
 /// Grounded Colosseum Boss-Hue Guard fallback #2 (**Burnished Ochre/Amber**, `#C98A2E`).
-pub const RAIDER_SQUAD_FALLBACK_OCHRE: OrbPalette = OrbPalette::from_srgb(
-    [0xC9, 0x8A, 0x2E],
-    [0x9E, 0x69, 0x1E],
-    [0xF0, 0xC6, 0x7F],
-    "#C98A2E",
-);
+pub const RAIDER_SQUAD_FALLBACK_OCHRE: OrbPalette = RAIDER_SQUAD_1V5_OCHRE;
 
 /// Grounded Colosseum Boss-Hue Guard fallback #3 (**Crimson Slate**, `#B83E4A`).
-pub const RAIDER_SQUAD_FALLBACK_CRIMSON: OrbPalette = OrbPalette::from_srgb(
-    [0xB8, 0x3E, 0x4A],
-    [0x8E, 0x2C, 0x36],
-    [0xE8, 0x96, 0x9E],
-    "#B83E4A",
+pub const RAIDER_SQUAD_FALLBACK_CRIMSON: OrbPalette = RAIDER_SQUAD_1V6_CRIMSON_SLATE;
+
+/// Grounded Colosseum Boss-Hue Guard fallback #4 (**Bronze Olive**, `#6E8F34`).
+pub const RAIDER_SQUAD_FALLBACK_OLIVE: OrbPalette = OrbPalette::from_srgb(
+    [0x6E, 0x8F, 0x34],
+    [0x53, 0x6E, 0x24],
+    [0xB8, 0xCF, 0x88],
+    "#6E8F34",
 );
 
 /// Returns the shortest circular distance in degrees (`0.0..=180.0`) between two HSV hues.
@@ -479,15 +501,129 @@ pub fn raider_squad_palettes_for_boss(boss_palette: OrbPalette) -> [OrbPalette; 
 }
 
 /// Returns the uniform grounded Colosseum Raider Squad [`OrbPalette`] for a wave with
-/// `raider_count` Raiders (`2` -> Cobalt, `3` -> Emerald, `4+` -> Amethyst, guarded vs `boss_palette`).
+/// `raider_count` Raiders (`1` -> Iron Steel, `2` -> Cobalt, `3` -> Emerald, `4` -> Amethyst,
+/// `5` -> Burnished Ochre, `6+` -> Crimson Slate), enforcing `>= 50°` Boss-Hue Contrast Guard.
 #[must_use]
 pub fn raider_squad_palette_for_boss(raider_count: usize, boss_palette: OrbPalette) -> OrbPalette {
     let [p2, p3, p4] = raider_squad_palettes_for_boss(boss_palette);
     match raider_count {
-        0..=2 => p2,
+        2 => p2,
         3 => p3,
-        _ => p4,
+        4 => p4,
+        0..=1 => guard_single_squad_tier(
+            RAIDER_SQUAD_1V1_IRON_STEEL,
+            boss_palette,
+            &[p2, p3, p4],
+            &[
+                RAIDER_SQUAD_FALLBACK_TEAL,
+                RAIDER_SQUAD_FALLBACK_OLIVE,
+                RAIDER_SQUAD_1V5_OCHRE,
+                RAIDER_SQUAD_1V6_CRIMSON_SLATE,
+            ],
+        ),
+        5 => guard_single_squad_tier(
+            RAIDER_SQUAD_1V5_OCHRE,
+            boss_palette,
+            &[p2, p3, p4],
+            &[
+                RAIDER_SQUAD_FALLBACK_TEAL,
+                RAIDER_SQUAD_FALLBACK_OLIVE,
+                RAIDER_SQUAD_1V6_CRIMSON_SLATE,
+                RAIDER_SQUAD_1V1_IRON_STEEL,
+            ],
+        ),
+        _ => guard_single_squad_tier(
+            RAIDER_SQUAD_1V6_CRIMSON_SLATE,
+            boss_palette,
+            &[p2, p3, p4, RAIDER_SQUAD_1V5_OCHRE],
+            &[
+                RAIDER_SQUAD_FALLBACK_TEAL,
+                RAIDER_SQUAD_FALLBACK_OLIVE,
+                RAIDER_SQUAD_1V1_IRON_STEEL,
+                RAIDER_SQUAD_1V5_OCHRE,
+            ],
+        ),
     }
+}
+
+/// Resolves the Raider Squad [`OrbPalette`] with an optional UI-supplied `#RRGGBB` override.
+///
+/// When `override_hex` is a valid `#RRGGBB` hex string whose hue satisfies the `>= 50°`
+/// Boss-Hue Contrast Guard, derives a grounded Colosseum [`OrbPalette`] directly from it;
+/// if the override clashes within `< 50°` of `boss_palette` or is absent/invalid, falls back
+/// cleanly to [`raider_squad_palette_for_boss`].
+#[must_use]
+pub fn raider_squad_palette_for_boss_with_override(
+    raider_count: usize,
+    boss_palette: OrbPalette,
+    override_hex: Option<&str>,
+) -> OrbPalette {
+    if let Some(hex) = override_hex
+        && let Some(custom) = orb_palette_from_squad_override_hex(hex)
+        && hue_distance_deg(
+            orb_palette_hue_deg(custom),
+            orb_palette_hue_deg(boss_palette),
+        ) >= BOSS_HUE_CONTRAST_MIN_DEG
+    {
+        return custom;
+    }
+    raider_squad_palette_for_boss(raider_count, boss_palette)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn orb_palette_from_squad_override_hex(hex: &str) -> Option<OrbPalette> {
+    let [r, g, b] = parse_hex_rgb(hex)?;
+    let hud = [
+        (f32::from(r) * 0.78).round().clamp(0.0, 255.0) as u8,
+        (f32::from(g) * 0.78).round().clamp(0.0, 255.0) as u8,
+        (f32::from(b) * 0.78).round().clamp(0.0, 255.0) as u8,
+    ];
+    let highlight = [
+        (f32::from(r) + (255.0 - f32::from(r)) * 0.52).round() as u8,
+        (f32::from(g) + (255.0 - f32::from(g)) * 0.52).round() as u8,
+        (f32::from(b) + (255.0 - f32::from(b)) * 0.52).round() as u8,
+    ];
+    Some(OrbPalette::from_srgb(
+        [r, g, b],
+        hud,
+        highlight,
+        "#OVERRIDE",
+    ))
+}
+
+fn guard_single_squad_tier(
+    primary: OrbPalette,
+    boss_palette: OrbPalette,
+    peers: &[OrbPalette],
+    fallbacks: &[OrbPalette],
+) -> OrbPalette {
+    let boss_hue = orb_palette_hue_deg(boss_palette);
+    if hue_distance_deg(orb_palette_hue_deg(primary), boss_hue) >= BOSS_HUE_CONTRAST_MIN_DEG {
+        return primary;
+    }
+    let mut best = primary;
+    let mut best_score = (-1.0_f32, -1.0_f32);
+    for &cand in fallbacks {
+        let cand_hue = orb_palette_hue_deg(cand);
+        let boss_dist = hue_distance_deg(cand_hue, boss_hue);
+        let min_peer_dist = peers
+            .iter()
+            .map(|p| hue_distance_deg(cand_hue, orb_palette_hue_deg(*p)))
+            .fold(180.0_f32, f32::min);
+        let tier_bonus = if boss_dist >= BOSS_HUE_CONTRAST_MIN_DEG {
+            1000.0
+        } else {
+            0.0
+        };
+        let score = (tier_bonus + boss_dist, min_peer_dist);
+        if score.0 > best_score.0 + 1e-4
+            || ((score.0 - best_score.0).abs() <= 1e-4 && score.1 > best_score.1 + 1e-4)
+        {
+            best = cand;
+            best_score = score;
+        }
+    }
+    best
 }
 
 fn is_boss_contestant(cfg: &ContestantConfig) -> bool {
@@ -526,7 +662,7 @@ pub fn resolve_contestant_orb_palettes<'a>(
             || orb_palette_for_weapon("executioner_axe", "#C25B3E"),
             |cfg| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex),
         );
-        let squad_pal = raider_squad_palette_for_boss(raider_count.max(2), boss_pal);
+        let squad_pal = raider_squad_palette_for_boss(raider_count.max(1), boss_pal);
         let mut out: BTreeMap<&'a str, OrbPalette> = BTreeMap::new();
         for &id in ordered_ids {
             let Some(cfg) = contestant_map.get(id) else {
@@ -593,7 +729,7 @@ pub fn resolve_fighter_orb_palette(
             || orb_palette_for_weapon("executioner_axe", "#C25B3E"),
             |cfg| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex),
         );
-        let squad_pal = raider_squad_palette_for_boss(raider_count.max(2), boss_pal);
+        let squad_pal = raider_squad_palette_for_boss(raider_count.max(1), boss_pal);
         if let Some(cfg) = contestants.iter().find(|c| c.id == runner_id) {
             return if is_boss_contestant(cfg) {
                 orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex)

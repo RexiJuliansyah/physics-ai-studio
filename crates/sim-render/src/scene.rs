@@ -3374,6 +3374,31 @@ fn split_raid_bodies<'a>(
     Some((boss, raiders))
 }
 
+/// Builds individual uppercase HUD labels for `raiders`, adding `#1`/`#2` suffixes whenever a
+/// `weapon.id` appears more than once in the same wave.
+fn compute_hud_raider_labels(
+    raiders: &[&BodySnapshot],
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+) -> Vec<String> {
+    let weapon_ids: Vec<String> = raiders
+        .iter()
+        .map(|r| {
+            contestant_map
+                .get(r.id.as_str())
+                .map_or_else(|| r.id.clone(), |c| c.weapon.id.clone())
+        })
+        .collect();
+    let display_names: Vec<String> = raiders
+        .iter()
+        .map(|r| {
+            contestant_map
+                .get(r.id.as_str())
+                .map_or_else(|| r.id.clone(), |c| c.weapon.display_name.clone())
+        })
+        .collect();
+    crate::raid_scenes::format_raider_individual_labels(&weapon_ids, &display_names)
+}
+
 /// Small upright screen-space crown emblem placed above the Raid Boss HUD weapon badge.
 fn draw_mini_screen_crown(
     mesh: &mut MeshBuilder,
@@ -3441,6 +3466,11 @@ fn draw_mini_screen_crown(
 
 /// Draws a single compact Raider Squad mini-card strictly contained inside `[x, x + w] x [y, y + h]`.
 ///
+/// Supports three adaptive densities:
+/// - Standard 9:16 vertical card (`compact_vertical && h >= 130.0`, for `1..=4` Raiders)
+/// - Compact 2-row 9:16 card (`compact_vertical && h < 130.0`, for `5..=8` Raiders inside safe-zone)
+/// - Standard or compact 16:9 horizontal card (`!compact_vertical`, 1 row for `1..=6`, 2 rows for `7..=8`)
+///
 /// When `body.eliminated` is `true`, automatically dims the card and stamps a bold dark-red `KO` seal.
 #[allow(
     clippy::too_many_arguments,
@@ -3452,6 +3482,7 @@ fn draw_raid_raider_mini_card(
     cam: Camera2D,
     body: &BodySnapshot,
     cfg: Option<&ContestantConfig>,
+    display_label: &str,
     accent: LinearColor,
     x: f32,
     y: f32,
@@ -3462,11 +3493,13 @@ fn draw_raid_raider_mini_card(
 ) {
     // Keep outer ink, trim, and shadow strictly inside the caller's `[x..x+w, y..y+h]` bounds
     // so 9:16 cards never bleed past `x = 900` or `y = 1476`.
-    let pad = 4.0_f32;
+    let pad = if h < 110.0 { 3.5_f32 } else { 4.0_f32 };
     let ix = x + pad;
     let iy = y + pad;
     let iw = (w - pad * 2.0 - 2.0).max(40.0);
-    let ih = (h - pad * 2.0 - 2.0).max(40.0);
+    let ih = (h - pad * 2.0 - 2.0).max(36.0);
+    let rivet_arm = if h < 110.0 { 6.0_f32 } else { 9.0_f32 };
+    let shadow_off = if h < 110.0 { [2.0, 2.0] } else { [2.5, 2.5] };
 
     if is_colosseum {
         draw_parchment_card_frame(
@@ -3479,15 +3512,15 @@ fn draw_raid_raider_mini_card(
                 h: ih,
                 outer_ink: 1.5,
                 gold_rim_w: 0.0,
-                trim: 2.5,
-                outer_side_trim: 5.0,
+                trim: 2.0,
+                outer_side_trim: 4.5,
                 outer_side_right: false,
                 inner_ink: 1.0,
                 rule_inset: 0.0,
-                rivet_arm: 9.0,
-                rivet_thick: 3.5,
+                rivet_arm,
+                rivet_thick: 3.0,
                 rivet_overhang: 0.0,
-                shadow_offset: [2.5, 2.5],
+                shadow_offset: shadow_off,
                 trim_color: if body.eliminated {
                     BADGE_ELIM_RED
                 } else {
@@ -3510,8 +3543,8 @@ fn draw_raid_raider_mini_card(
         );
     }
 
-    // Crisp top squad faction accent header stripe inside card bounds so 1v2/1v3/1v4 uniform
-    // Raider faction colors read immediately alongside each Raider's distinct weapon badge.
+    // Crisp top squad faction accent header stripe inside card bounds so uniform Raider faction
+    // colors read immediately alongside each Raider's distinct weapon badge.
     let header_col = if body.eliminated {
         if is_colosseum { BADGE_ELIM_RED } else { ERROR }
     } else {
@@ -3519,16 +3552,14 @@ fn draw_raid_raider_mini_card(
     };
     mesh.push_screen_rect(
         cam,
-        ix + 5.0,
-        iy + 2.5,
-        (iw - 7.5).max(8.0),
-        4.0,
+        ix + 4.5,
+        iy + 2.0,
+        (iw - 6.5).max(8.0),
+        3.5,
         header_col,
     );
 
-    let label = cfg
-        .map_or(body.id.as_str(), |c| c.weapon.display_name.as_str())
-        .to_ascii_uppercase();
+    let label = display_label;
     let archetype = cfg.map_or(WeaponArchetype::ChargeParry, |c| c.weapon.archetype);
     let is_ult_ready_or_active = !body.eliminated
         && body.ultimate_enabled
@@ -3555,8 +3586,126 @@ fn draw_raid_raider_mini_card(
     };
     let hp_str = format!("{cur_hp:.0}/{max_hp:.0}");
 
-    if compact_vertical {
-        // 9:16 narrow vertical card (180..410 px wide x 180 px tall).
+    if compact_vertical && h < 130.0 {
+        // 9:16 2-row compact mini-card (`200..280 px` wide x `97 px` tall, strictly inside safe-zone).
+        let badge_s = if iw < 220.0 { 28.0_f32 } else { 32.0_f32 };
+        let bx = ix + 9.0;
+        let by = iy + 9.0;
+        draw_weapon_icon_badge_framed(
+            mesh,
+            cam,
+            bx,
+            by,
+            badge_s,
+            archetype,
+            accent,
+            is_ult_ready_or_active,
+            false,
+            is_colosseum,
+        );
+        let nx = bx + badge_s + 8.0;
+        let nw = (ix + iw - 8.0 - nx).max(30.0);
+        let name_px = MeshBuilder::fit_screen_text_size(label, nw, 1.75).clamp(1.05, 1.75);
+        mesh.push_screen_text(cam, label, nx, by + 2.0, name_px, text_col, None);
+        let dmg_str = format!("DMG {:.0}", body.current_damage.round().max(0.0));
+        let dmg_px = MeshBuilder::fit_screen_text_size(&dmg_str, nw, 1.35).clamp(1.0, 1.35);
+        mesh.push_screen_text(
+            cam,
+            &dmg_str,
+            nx,
+            by + badge_s - dmg_px * 7.0,
+            dmg_px,
+            if is_colosseum {
+                BRONZE_BORDER
+            } else {
+                ON_SURFACE_MUTED
+            },
+            None,
+        );
+
+        let bar_x = ix + 9.0;
+        let bar_w = (iw - 18.0).max(30.0);
+        let hp_y = by + badge_s + 7.0;
+        let hp_h = 17.0_f32;
+        if is_colosseum {
+            let (fill_color, hi_color) = colosseum_hp_bar_colors(body.eliminated, hp_ratio);
+            draw_colosseum_gauge_bar(
+                mesh,
+                cam,
+                GaugeBarStyle {
+                    x: bar_x,
+                    y: hp_y,
+                    w: bar_w,
+                    h: hp_h,
+                    ratio: hp_ratio,
+                    fill_color,
+                    highlight_color: hi_color,
+                    active_ring: None,
+                    leading_sheen: None,
+                },
+            );
+        } else {
+            mesh.push_screen_rect(cam, bar_x, hp_y, bar_w, hp_h, NEUTRAL);
+            let fill_col = if hp_ratio > 0.60 {
+                SUCCESS
+            } else if hp_ratio >= 0.30 {
+                PRIMARY
+            } else {
+                ERROR
+            };
+            mesh.push_screen_rect(cam, bar_x, hp_y, bar_w * hp_ratio, hp_h, fill_col);
+        }
+        let hp_px = MeshBuilder::fit_screen_text_size(&hp_str, bar_w - 6.0, 1.4).clamp(1.0, 1.4);
+        mesh.push_screen_text_centered(
+            cam,
+            &hp_str,
+            bar_x + bar_w * 0.5,
+            hp_y + (hp_h - hp_px * 7.0) * 0.5,
+            hp_px,
+            TEXT_CREAM_LIGHT,
+            Some(ARENA_INK_OUTLINE),
+        );
+
+        if body.ultimate_enabled {
+            let ult_y = hp_y + hp_h + 6.0;
+            let ult_h = (iy + ih - 5.0 - ult_y).clamp(7.0, 11.0);
+            let ult_ratio = if body.ultimate_active_ticks > 0 {
+                if body.ultimate_duration_ticks > 0 {
+                    (body.ultimate_active_ticks as f32 / body.ultimate_duration_ticks as f32)
+                        .clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            } else {
+                (body.ultimate_gauge / 100.0).clamp(0.0, 1.0)
+            };
+            if is_colosseum {
+                draw_colosseum_gauge_bar(
+                    mesh,
+                    cam,
+                    GaugeBarStyle {
+                        x: bar_x,
+                        y: ult_y,
+                        w: bar_w,
+                        h: ult_h,
+                        ratio: ult_ratio,
+                        fill_color: if is_ult_ready_or_active {
+                            ARENA_IMPACT_SPARK
+                        } else {
+                            HUD_ULT_FILL_BASE
+                        },
+                        highlight_color: HUD_ULT_HIGHLIGHT,
+                        active_ring: (body.ultimate_active_ticks > 0).then_some(accent),
+                        leading_sheen: Some(HUD_ULT_TIP_GLOW),
+                    },
+                );
+            } else {
+                mesh.push_screen_rect(cam, bar_x, ult_y, bar_w, ult_h, NEUTRAL);
+                mesh.push_screen_rect(cam, bar_x, ult_y, bar_w * ult_ratio, ult_h, PRIMARY);
+            }
+        }
+    } else if compact_vertical {
+        // 9:16 standard vertical card (180..410 px wide x 200 px tall, for 1..=4 Raiders).
         let badge_s = if iw < 230.0 { 42.0_f32 } else { 48.0_f32 };
         let bx = ix + 12.0;
         let by = iy + 12.0;
@@ -3574,8 +3723,8 @@ fn draw_raid_raider_mini_card(
         );
         let nx = bx + badge_s + 10.0;
         let nw = (ix + iw - 10.0 - nx).max(32.0);
-        let name_px = MeshBuilder::fit_screen_text_size(&label, nw, 2.3).clamp(1.2, 2.3);
-        mesh.push_screen_text(cam, &label, nx, by + 4.0, name_px, text_col, None);
+        let name_px = MeshBuilder::fit_screen_text_size(label, nw, 2.3).clamp(1.2, 2.3);
+        mesh.push_screen_text(cam, label, nx, by + 4.0, name_px, text_col, None);
         let dmg_str = format!("DMG {:.0}", body.current_damage.round().max(0.0));
         let dmg_px = MeshBuilder::fit_screen_text_size(&dmg_str, nw, 1.8).clamp(1.1, 1.8);
         mesh.push_screen_text(
@@ -3696,10 +3845,10 @@ fn draw_raid_raider_mini_card(
                 mesh.push_screen_rect(cam, bar_x, ult_y, bar_w * ult_ratio, ult_h, PRIMARY);
             }
         }
-    } else {
-        // 16:9 horizontal mini-card (`360..420 px` wide x `118 px` tall).
-        let badge_s = 56.0_f32;
-        let bx = ix + 14.0;
+    } else if h < 90.0 {
+        // 16:9 2-row compact horizontal mini-card (`~440 px` wide x `67 px` tall, for 7..=8 Raiders).
+        let badge_s = 38.0_f32;
+        let bx = ix + 10.0;
         let by = iy + (ih - badge_s) * 0.5;
         draw_weapon_icon_badge_framed(
             mesh,
@@ -3713,16 +3862,105 @@ fn draw_raid_raider_mini_card(
             false,
             is_colosseum,
         );
-        let cx = bx + badge_s + 14.0;
+        let cx = bx + badge_s + 10.0;
+        let cr = ix + iw - 10.0;
+        let cw = (cr - cx).max(60.0);
+
+        let name_px = MeshBuilder::fit_screen_text_size(label, cw * 0.62, 1.65).clamp(1.05, 1.65);
+        mesh.push_screen_text(cam, label, cx, iy + 8.0, name_px, text_col, None);
+        let hp_px = MeshBuilder::fit_screen_text_size(&hp_str, cw * 0.34, 1.45).clamp(1.0, 1.45);
+        let hp_w = MeshBuilder::screen_text_width(&hp_str, hp_px);
+        mesh.push_screen_text(cam, &hp_str, cr - hp_w, iy + 9.0, hp_px, text_col, None);
+
+        let hp_y = iy + 26.0;
+        let hp_h = 12.0_f32;
+        if is_colosseum {
+            let (fill_color, hi_color) = colosseum_hp_bar_colors(body.eliminated, hp_ratio);
+            draw_colosseum_gauge_bar(
+                mesh,
+                cam,
+                GaugeBarStyle {
+                    x: cx,
+                    y: hp_y,
+                    w: cw,
+                    h: hp_h,
+                    ratio: hp_ratio,
+                    fill_color,
+                    highlight_color: hi_color,
+                    active_ring: None,
+                    leading_sheen: None,
+                },
+            );
+        } else {
+            mesh.push_screen_rect(cam, cx, hp_y, cw, hp_h, NEUTRAL);
+            mesh.push_screen_rect(cam, cx, hp_y, cw * hp_ratio, hp_h, SUCCESS);
+        }
+
+        if body.ultimate_enabled {
+            let ult_y = hp_y + hp_h + 5.0;
+            let ult_h = (iy + ih - 4.0 - ult_y).clamp(6.0, 9.0);
+            let ult_ratio = if body.ultimate_active_ticks > 0 {
+                if body.ultimate_duration_ticks > 0 {
+                    (body.ultimate_active_ticks as f32 / body.ultimate_duration_ticks as f32)
+                        .clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            } else {
+                (body.ultimate_gauge / 100.0).clamp(0.0, 1.0)
+            };
+            if is_colosseum {
+                draw_colosseum_gauge_bar(
+                    mesh,
+                    cam,
+                    GaugeBarStyle {
+                        x: cx,
+                        y: ult_y,
+                        w: cw,
+                        h: ult_h,
+                        ratio: ult_ratio,
+                        fill_color: if is_ult_ready_or_active {
+                            ARENA_IMPACT_SPARK
+                        } else {
+                            HUD_ULT_FILL_BASE
+                        },
+                        highlight_color: HUD_ULT_HIGHLIGHT,
+                        active_ring: (body.ultimate_active_ticks > 0).then_some(accent),
+                        leading_sheen: Some(HUD_ULT_TIP_GLOW),
+                    },
+                );
+            } else {
+                mesh.push_screen_rect(cam, cx, ult_y, cw, ult_h, NEUTRAL);
+                mesh.push_screen_rect(cam, cx, ult_y, cw * ult_ratio, ult_h, PRIMARY);
+            }
+        }
+    } else {
+        // 16:9 horizontal mini-card (`295..420 px` wide x `132 px` tall, for 1..=6 Raiders).
+        let badge_s = if iw < 320.0 { 44.0_f32 } else { 56.0_f32 };
+        let bx = ix + 12.0;
+        let by = iy + (ih - badge_s) * 0.5;
+        draw_weapon_icon_badge_framed(
+            mesh,
+            cam,
+            bx,
+            by,
+            badge_s,
+            archetype,
+            accent,
+            is_ult_ready_or_active,
+            false,
+            is_colosseum,
+        );
+        let cx = bx + badge_s + 12.0;
         let cr = ix + iw - 12.0;
         let cw = (cr - cx).max(60.0);
 
         let dmg_str = format!("DMG {:.0}", body.current_damage.round().max(0.0));
-        let dmg_px = 1.7_f32;
+        let dmg_px = if iw < 320.0 { 1.45_f32 } else { 1.7_f32 };
         let dmg_w = MeshBuilder::screen_text_width(&dmg_str, dmg_px);
-        let name_px = MeshBuilder::fit_screen_text_size(&label, (cw - dmg_w - 10.0).max(40.0), 2.1)
-            .clamp(1.2, 2.1);
-        mesh.push_screen_text(cam, &label, cx, iy + 12.0, name_px, text_col, None);
+        let name_px = MeshBuilder::fit_screen_text_size(label, (cw - dmg_w - 8.0).max(40.0), 2.1)
+            .clamp(1.15, 2.1);
+        mesh.push_screen_text(cam, label, cx, iy + 12.0, name_px, text_col, None);
         mesh.push_screen_text(
             cam,
             &dmg_str,
@@ -4260,35 +4498,91 @@ fn draw_hud_raid_9x16(
     );
 
     // 3. Raider Squad Mini-Cards (`x = 36..=900`, `y = 1276..=1476` — 100% Shorts safe-zone compliant!).
+    //    - 1..=4 Raiders: single full-height row (`h = 200 px`, preserved bit-for-bit).
+    //    - 5..=8 Raiders: 2 compact rows (`3+2` / `3+3` / `4+3` / `4+4`, `row_h = 97 px`, `row_gap = 6 px`).
+    let raider_labels = compute_hud_raider_labels(&raiders, contestant_map);
     let r_count = raiders.len().max(1);
     let strip_left = 36.0_f32;
     let strip_right = 900.0_f32;
+    let strip_w = strip_right - strip_left;
     let strip_top = 1276.0_f32;
     let strip_h = 200.0_f32;
-    let gap = 10.0_f32;
-    let card_each_w = ((strip_right - strip_left) - gap * ((r_count.saturating_sub(1)) as f32))
-        / (r_count as f32);
-    for (idx, raider) in raiders.iter().enumerate() {
-        let rx = strip_left + (idx as f32) * (card_each_w + gap);
-        let r_cfg = contestant_map.get(raider.id.as_str()).copied();
-        let r_accent = orb_palettes
-            .get(raider.id.as_str())
-            .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| {
-                if is_colosseum { p.hud } else { p.ring }
-            });
-        draw_raid_raider_mini_card(
-            mesh,
-            cam,
-            raider,
-            r_cfg,
-            r_accent,
-            rx,
-            strip_top,
-            card_each_w,
-            strip_h,
-            is_colosseum,
-            true,
-        );
+
+    if r_count <= 4 {
+        let gap = 10.0_f32;
+        let card_each_w = (strip_w - gap * ((r_count.saturating_sub(1)) as f32)) / (r_count as f32);
+        for (idx, raider) in raiders.iter().enumerate() {
+            let rx = strip_left + (idx as f32) * (card_each_w + gap);
+            let r_cfg = contestant_map.get(raider.id.as_str()).copied();
+            let r_accent =
+                orb_palettes
+                    .get(raider.id.as_str())
+                    .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| {
+                        if is_colosseum { p.hud } else { p.ring }
+                    });
+            let r_label = raider_labels
+                .get(idx)
+                .map_or(raider.id.as_str(), String::as_str);
+            draw_raid_raider_mini_card(
+                mesh,
+                cam,
+                raider,
+                r_cfg,
+                r_label,
+                r_accent,
+                rx,
+                strip_top,
+                card_each_w,
+                strip_h,
+                is_colosseum,
+                true,
+            );
+        }
+    } else {
+        let top_count = r_count.div_ceil(2);
+        let bot_count = r_count - top_count;
+        let col_gap = 8.0_f32;
+        let row_gap = 6.0_f32;
+        let row_h = (strip_h - row_gap) * 0.5; // 97.0 px (1276..1373 and 1379..1476)
+        let card_w =
+            (strip_w - col_gap * ((top_count.saturating_sub(1)) as f32)) / (top_count as f32);
+
+        for (idx, raider) in raiders.iter().enumerate() {
+            let (row_idx, col_idx, row_cols) = if idx < top_count {
+                (0_usize, idx, top_count)
+            } else {
+                (1_usize, idx - top_count, bot_count.max(1))
+            };
+            let row_total_w =
+                card_w * (row_cols as f32) + col_gap * ((row_cols.saturating_sub(1)) as f32);
+            let row_start_x = strip_left + (strip_w - row_total_w) * 0.5;
+            let rx = row_start_x + (col_idx as f32) * (card_w + col_gap);
+            let ry = strip_top + (row_idx as f32) * (row_h + row_gap);
+            let r_cfg = contestant_map.get(raider.id.as_str()).copied();
+            let r_accent =
+                orb_palettes
+                    .get(raider.id.as_str())
+                    .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| {
+                        if is_colosseum { p.hud } else { p.ring }
+                    });
+            let r_label = raider_labels
+                .get(idx)
+                .map_or(raider.id.as_str(), String::as_str);
+            draw_raid_raider_mini_card(
+                mesh,
+                cam,
+                raider,
+                r_cfg,
+                r_label,
+                r_accent,
+                rx,
+                ry,
+                card_w,
+                row_h,
+                is_colosseum,
+                true,
+            );
+        }
     }
 
     // 4. Optional hook callout & KO victory overlay.
@@ -4564,35 +4858,97 @@ fn draw_hud_raid_16x9(
         );
     }
 
-    // 2. Centered Bottom Raider Squad Mini-Cards (`y = 930..=1066`, `h = 136`).
+    // 2. Centered Bottom Raider Squad Mini-Cards (strictly below arena `y = 922`):
+    //    - 1..=4 Raiders: 1 centered row (`y = 932..=1064`, preserved)
+    //    - 5..=6 Raiders: 1 snug row across `x = 36..=1884` (`y = 932..=1064`)
+    //    - 7..=8 Raiders: 2 compact rows (`y = 928..=1068`, `row_h = 67 px`, 4 top + 3/4 bottom)
+    let raider_labels = compute_hud_raider_labels(&raiders, contestant_map);
     let r_count = raiders.len().max(1);
-    let gap = 20.0_f32;
-    let card_each_w = if r_count <= 3 { 410.0_f32 } else { 386.0_f32 };
-    let total_strip_w = card_each_w * (r_count as f32) + gap * ((r_count.saturating_sub(1)) as f32);
-    let strip_left = (w - total_strip_w) * 0.5;
-    let strip_top = 932.0_f32;
-    let strip_h = 132.0_f32;
-    for (idx, raider) in raiders.iter().enumerate() {
-        let rx = strip_left + (idx as f32) * (card_each_w + gap);
-        let r_cfg = contestant_map.get(raider.id.as_str()).copied();
-        let r_accent = orb_palettes
-            .get(raider.id.as_str())
-            .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| {
-                if is_colosseum { p.hud } else { p.ring }
-            });
-        draw_raid_raider_mini_card(
-            mesh,
-            cam,
-            raider,
-            r_cfg,
-            r_accent,
-            rx,
-            strip_top,
-            card_each_w,
-            strip_h,
-            is_colosseum,
-            false,
-        );
+    if r_count <= 6 {
+        let gap = if r_count <= 4 { 20.0_f32 } else { 12.0_f32 };
+        let card_each_w = match r_count {
+            1..=3 => 410.0_f32,
+            4 => 386.0_f32,
+            _ => ((w - 72.0) - gap * ((r_count.saturating_sub(1)) as f32)) / (r_count as f32),
+        };
+        let total_strip_w =
+            card_each_w * (r_count as f32) + gap * ((r_count.saturating_sub(1)) as f32);
+        let strip_left = (w - total_strip_w) * 0.5;
+        let strip_top = 932.0_f32;
+        let strip_h = 132.0_f32;
+        for (idx, raider) in raiders.iter().enumerate() {
+            let rx = strip_left + (idx as f32) * (card_each_w + gap);
+            let r_cfg = contestant_map.get(raider.id.as_str()).copied();
+            let r_accent =
+                orb_palettes
+                    .get(raider.id.as_str())
+                    .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| {
+                        if is_colosseum { p.hud } else { p.ring }
+                    });
+            let r_label = raider_labels
+                .get(idx)
+                .map_or(raider.id.as_str(), String::as_str);
+            draw_raid_raider_mini_card(
+                mesh,
+                cam,
+                raider,
+                r_cfg,
+                r_label,
+                r_accent,
+                rx,
+                strip_top,
+                card_each_w,
+                strip_h,
+                is_colosseum,
+                false,
+            );
+        }
+    } else {
+        let top_count = r_count.div_ceil(2);
+        let bot_count = r_count - top_count;
+        let col_gap = 12.0_f32;
+        let row_gap = 6.0_f32;
+        let strip_top = 928.0_f32;
+        let row_h = 67.0_f32; // 928..995 and 1001..1068
+        let usable_w = w - 96.0;
+        let card_w =
+            (usable_w - col_gap * ((top_count.saturating_sub(1)) as f32)) / (top_count as f32);
+        for (idx, raider) in raiders.iter().enumerate() {
+            let (row_idx, col_idx, row_cols) = if idx < top_count {
+                (0_usize, idx, top_count)
+            } else {
+                (1_usize, idx - top_count, bot_count.max(1))
+            };
+            let row_total_w =
+                card_w * (row_cols as f32) + col_gap * ((row_cols.saturating_sub(1)) as f32);
+            let row_start_x = (w - row_total_w) * 0.5;
+            let rx = row_start_x + (col_idx as f32) * (card_w + col_gap);
+            let ry = strip_top + (row_idx as f32) * (row_h + row_gap);
+            let r_cfg = contestant_map.get(raider.id.as_str()).copied();
+            let r_accent =
+                orb_palettes
+                    .get(raider.id.as_str())
+                    .map_or(HUD_TEAM_RIGHT_CRIMSON, |p| {
+                        if is_colosseum { p.hud } else { p.ring }
+                    });
+            let r_label = raider_labels
+                .get(idx)
+                .map_or(raider.id.as_str(), String::as_str);
+            draw_raid_raider_mini_card(
+                mesh,
+                cam,
+                raider,
+                r_cfg,
+                r_label,
+                r_accent,
+                rx,
+                ry,
+                card_w,
+                row_h,
+                is_colosseum,
+                false,
+            );
+        }
     }
 
     // 3. Optional hook callout & KO victory overlay.

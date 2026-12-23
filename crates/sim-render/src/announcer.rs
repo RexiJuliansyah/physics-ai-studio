@@ -97,15 +97,24 @@ pub struct TournamentIntroSpec {
     pub right_fallback_id: Option<String>,
 }
 
-/// Maps zero-based Boss Raid wave index (`0..=3`) to its Phase 6E optional clip stem
-/// (`"wave_1"`..`"wave_4"`).
+/// Maps zero-based Boss Raid wave index (`0..=11`) to its optional Phase 6E clip stem
+/// (`"wave_1"`..`"wave_12"`). Missing clips (`wave_5.wav`..`wave_12.wav`) fall back cleanly via
+/// `load_clip_quiet` without warning spam.
 #[must_use]
 pub const fn raid_wave_clip_id(wave_index: usize) -> &'static str {
     match wave_index {
         0 => "wave_1",
         1 => "wave_2",
         2 => "wave_3",
-        _ => "wave_4",
+        3 => "wave_4",
+        4 => "wave_5",
+        5 => "wave_6",
+        6 => "wave_7",
+        7 => "wave_8",
+        8 => "wave_9",
+        9 => "wave_10",
+        10 => "wave_11",
+        _ => "wave_12",
     }
 }
 

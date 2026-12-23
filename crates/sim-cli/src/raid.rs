@@ -1449,6 +1449,7 @@ mod tests {
                 arena_scale: Some(1.0),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..sim_core::RaidWaveConfig::default()
             }],
             seed_hunt: sim_core::SeedHuntParams::default(),
             seed_overrides: std::collections::BTreeMap::new(),
@@ -1464,5 +1465,50 @@ mod tests {
         cfg.title = String::from("Season 2");
         let fallback_banner = build_raid_wave_banner(&cfg, &run.waves[0]);
         assert!(fallback_banner.starts_with("CHAMPION BOSS RAID  |"));
+    }
+
+    #[test]
+    fn six_and_twelve_wave_plans_chapters_and_shorts_scale_dynamically() {
+        let run6 = dummy_raid_run(&[2, 2, 3, 3, 4, 5], true);
+        let plan6 = plan_raid_segments(&run6);
+        // 1 intro + 6*(spotlight + wave) + 5 transitions + 1 finale = 19 segments.
+        assert_eq!(plan6.len(), 19);
+        assert_eq!(plan6[0].filename, "00_raid_intro.mp4");
+        assert_eq!(plan6[16].filename, "16_w6_spotlight.mp4");
+        assert_eq!(plan6[17].filename, "17_w6_wave.mp4");
+        assert_eq!(plan6[18].filename, "18_raid_finale.mp4");
+
+        let timed6: Vec<(PlannedRaidSegment, f64)> = plan6
+            .into_iter()
+            .map(|seg| {
+                let d = match seg.kind {
+                    RaidSegmentKind::RaidIntro => 4.0,
+                    RaidSegmentKind::Spotlight { .. } => 3.5,
+                    RaidSegmentKind::Wave { .. } => 34.0,
+                    RaidSegmentKind::Transition { .. } => 3.8,
+                    RaidSegmentKind::RaidFinale => 5.0,
+                };
+                (seg, d)
+            })
+            .collect();
+        let ch6 = format_raid_chapters_txt(&run6, &timed6);
+        let lines6: Vec<&str> = ch6.lines().collect();
+        assert_eq!(lines6.len(), 6);
+        assert_eq!(lines6[0], "0:00 Intro & Wave 1 (1v2)");
+        assert!(lines6[5].ends_with("Wave 6 (1v5) & Raid Finale"));
+        assert!(!ch6.contains("CLEARED") && !ch6.contains("DEFEATED"));
+
+        assert_eq!(
+            raid_short_filename(5, &run6.waves[5]),
+            "06_w6_executioner_axe_vs_5raiders.mp4"
+        );
+        assert_eq!(raid_short_hook_callout(4, 6, 4, None), "WAVE 5/6: 1V4!");
+        assert_eq!(raid_short_hook_callout(5, 6, 5, None), "FINAL WAVE: 1V5!");
+
+        let run12 = dummy_raid_run(&[1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8], true);
+        let plan12 = plan_raid_segments(&run12);
+        // 1 + 12*2 + 11 + 1 = 37 segments.
+        assert_eq!(plan12.len(), 37);
+        assert_eq!(plan12[36].filename, "36_raid_finale.mp4");
     }
 }

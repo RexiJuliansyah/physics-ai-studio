@@ -59,9 +59,12 @@ pub use hitstop::{
     plan_match_hitstop,
 };
 pub use palette::{
-    IMPACT_FLASH_IVORY, ORB_CORE_BLACK, OrbPalette, orb_palette_for_weapon, orb_palette_from_hex,
-    orb_palette_hue_deg, resolve_contestant_orb_palettes, resolve_fighter_orb_palette,
-    starter_orb_palette_table,
+    IMPACT_FLASH_IVORY, ORB_CORE_BLACK, OrbPalette, RAIDER_SQUAD_1V1_IRON_STEEL,
+    RAIDER_SQUAD_1V2_COBALT, RAIDER_SQUAD_1V3_EMERALD, RAIDER_SQUAD_1V4_AMETHYST,
+    RAIDER_SQUAD_1V5_OCHRE, RAIDER_SQUAD_1V6_CRIMSON_SLATE, orb_palette_for_weapon,
+    orb_palette_from_hex, orb_palette_hue_deg, raider_squad_palette_for_boss,
+    raider_squad_palette_for_boss_with_override, resolve_contestant_orb_palettes,
+    resolve_fighter_orb_palette, starter_orb_palette_table,
 };
 pub use procedural_sfx::{MasterBus, SfxKind, SfxParams};
 pub use raid_scenes::{
@@ -74,7 +77,8 @@ pub use raid_scenes::{
     export_raid_intro_scene_to_mp4, export_raid_intro_scene_to_mp4_with_frames,
     export_raid_spotlight_scene_to_mp4, export_raid_spotlight_scene_to_mp4_with_frames,
     export_raid_transition_scene_to_mp4, export_raid_transition_scene_to_mp4_with_frames,
-    resolve_raid_spotlight_frames,
+    format_raider_grouped_entries, format_raider_grouped_roster_lines,
+    format_raider_individual_labels, resolve_raid_spotlight_frames,
 };
 pub use scene::{
     DEFAULT_HOOK_CALLOUT_DURATION_SECS, HOOK_CALLOUT_FADE_OUT_SECS, HookCalloutOverlay,

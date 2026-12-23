@@ -61,6 +61,7 @@ fn sample_two_wave_raid_config(seed: u64) -> BossRaidConfig {
                 arena_scale: Some(1.00),
                 boss_overrides: None,
                 raider_overrides: Some(default_raider_override_for_squad(2)),
+                ..RaidWaveConfig::default()
             },
             RaidWaveConfig {
                 label: String::from("W2"),
@@ -72,6 +73,7 @@ fn sample_two_wave_raid_config(seed: u64) -> BossRaidConfig {
                 arena_scale: Some(1.00),
                 boss_overrides: None,
                 raider_overrides: Some(default_raider_override_for_squad(3)),
+                ..RaidWaveConfig::default()
             },
         ],
         seed_hunt: SeedHuntParams {
@@ -127,6 +129,10 @@ fn cli_schema_command_writes_boss_raid_config_schema() -> TestResult {
     assert!(
         raw.contains("BossRaidConfig"),
         "schema should describe BossRaidConfig"
+    );
+    assert!(
+        raw.contains("wave_label") && raw.contains("squad_color_override"),
+        "boss_raid_config.schema.json must expose UI-ready wave_label and squad_color_override fields"
     );
 
     let _ = fs::remove_dir_all(&out_dir);
@@ -463,7 +469,7 @@ fn cli_raid_end_to_end_renders_16x9_concat_shorts_manifest_chapters_and_resume_g
 }
 
 #[test]
-fn season2_boss_raid_config_is_valid_deterministic_and_matches_all_four_pinned_hashes() -> TestResult
+fn season2_boss_raid_config_is_valid_deterministic_and_matches_all_six_pinned_hashes() -> TestResult
 {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -484,30 +490,40 @@ fn season2_boss_raid_config_is_valid_deterministic_and_matches_all_four_pinned_h
     let run1 = sim_core::run_boss_raid(&cfg)?;
     let run2 = sim_core::run_boss_raid(&cfg)?;
     assert_eq!(run1.config_hash, run2.config_hash);
-    assert_eq!(run1.waves.len(), 4);
+    assert_eq!(run1.waves.len(), 6);
     assert!(run1.stats.boss_cleared_all);
-    assert_eq!(run1.stats.waves_won_by_boss, 4);
+    assert_eq!(run1.stats.waves_won_by_boss, 6);
 
-    let expected: [(&str, u64, &str); 4] = [
+    let expected: [(&str, u64, &str); 6] = [
         (
             "W1",
-            61_049,
-            "d52928252529c9cfcd2936bb6e78c1d250d568b9d132f0be97abbca0f03432a2",
+            71_001,
+            "5d9c37d930836aa20e3da5bbab014ca9699825159f91b787ed2ab753d69119c6",
         ),
         (
             "W2",
-            62_162,
-            "4ea99b95b031b26e7625d0c569d2ec871e187d0512bea35b39e5437d47b2cf9e",
+            72_480,
+            "2475a2dfd6cf8ff3d1a93470be2e62948169c6cf6c20e338256c8ca22503f97a",
         ),
         (
             "W3",
-            64_079,
-            "162e4109d8c92974210f231a348251e40cebb9b5326b6073aba6a73fe57ea6f6",
+            73_147,
+            "67a3561f6983c2009be2e2f06b75f89b10fbcf40085ccd300a91e78294bf38ab",
         ),
         (
             "W4",
-            64_468,
-            "7ebfc8d0903db80a2f2718acabb446e2093c3b14de393f7190d912751960821a",
+            74_298,
+            "0bc1d28a6635be5f96751d5febd15eef1f8e9febd6d19b8953994936e2fe3655",
+        ),
+        (
+            "W5",
+            75_502,
+            "08809f36bd2310be31d767c90b09120c92451c7b9026c7653a87b7737e7eea3f",
+        ),
+        (
+            "W6",
+            76_003,
+            "d967421ba90288b51f6d5c8f7a9fdc1217d07479740cf38aa979f37888ebb2e5",
         ),
     ];
 
@@ -536,11 +552,59 @@ fn season2_boss_raid_config_is_valid_deterministic_and_matches_all_four_pinned_h
         );
     }
 
-    assert!(run1.waves[3].boss_enraged, "W4 must trigger Phase 2 Enrage");
+    assert!(run1.waves[5].boss_enraged, "W6 must trigger Phase 2 Enrage");
     assert!(
-        run1.waves[3].boss_hp_end / run1.waves[3].boss_max_hp <= 0.15,
-        "W4 must be a <= 15% HP clutch clear"
+        run1.waves[5].boss_hp_end / run1.waves[5].boss_max_hp <= 0.15,
+        "W6 must be a <= 15% HP clutch clear"
     );
 
+    Ok(())
+}
+
+#[test]
+fn cli_raid_six_wave_e2e_produces_spoiler_free_chapters_and_six_deterministic_hashes() -> TestResult
+{
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("workspace root not found")?
+        .to_path_buf();
+    let cfg_path = repo_root.join("configs").join("season2_boss_raid.json");
+    let raw = fs::read_to_string(&cfg_path)?;
+    let mut cfg: BossRaidConfig = serde_json::from_str(&raw)?;
+    // Use ResetPerWave so a fast 20-tick smoke run always plays all 6 waves end-to-end.
+    cfg.carry_over = RaidCarryOverMode::ResetPerWave;
+
+    let dir = unique_temp_dir("e2e_6wave")?;
+    let tmp_cfg = dir.join("raid6.json");
+    let out_dir = dir.join("out");
+    fs::write(&tmp_cfg, serde_json::to_string_pretty(&cfg)?)?;
+
+    let status = Command::new(sim_cli_bin())
+        .args(["raid", "--config"])
+        .arg(&tmp_cfg)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--max-ticks", "20", "--scene-frames", "12"])
+        .output()?;
+    assert!(
+        status.status.success(),
+        "6-wave raid CLI failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let results: BossRaidRun =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("results.json"))?)?;
+    assert_eq!(results.waves.len(), 6);
+    for wave in &results.waves {
+        assert_eq!(wave.final_state_hash.len(), 64);
+    }
+    let chapters = fs::read_to_string(out_dir.join("chapters.txt"))?;
+    assert!(chapters.starts_with("0:00 Intro & Wave 1 (1v2)"));
+    assert!(!chapters.contains("CLEARED"));
+    assert!(!chapters.contains("DEFEATED"));
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

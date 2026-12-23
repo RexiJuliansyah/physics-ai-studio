@@ -690,7 +690,7 @@ fn validate_raid_arena_inputs(
             value: arena_scale,
         });
     }
-    if !(1..=4).contains(&raider_count) {
+    if !(1..=8).contains(&raider_count) {
         return Err(SimError::InvalidDimensions {
             field: "raider_count",
             value: raider_count as f32,
@@ -716,13 +716,16 @@ fn validate_raid_arena_inputs(
 ///
 /// Scales `width_meters`, `height_meters`, and boundary dimensions proportionally by
 /// `arena_scale` while keeping `wall_thickness = 0.5 m` constant. Places `spawn_boss` on the
-/// west flank (`radius = max(1.1, boss_radius + 0.15)`) and `raider_count` (`1..=4`)
-/// non-overlapping `spawn_raider_{i}` pits (`radius = max(0.85, max_raider_radius + 0.15)`)
-/// on a symmetric east-facing arc aimed at the Boss.
+/// west flank (`radius = max(1.1, boss_radius + 0.15)`) and `raider_count` (`1..=8`)
+/// non-overlapping `spawn_raider_{i}` pits aimed at the Boss:
+/// - `1..=4` Raiders: preserves the exact single east-facing arc (Option B bit-identical).
+/// - `5..=8` Raiders: staggered 2-layer east-side phalanx (front + back rows) sized strictly
+///   inside the arena bounds, chamfer half-planes, and inter-pit clearances.
 ///
 /// # Errors
 /// Returns [`SimError::InvalidDimensions`] if `arena_scale`, `raider_count`, `boss_radius`,
 /// or `max_raider_radius` are outside valid bounds.
+#[allow(clippy::cast_precision_loss)]
 pub fn arena_for_raid_with_radii(
     preset: ArenaPreset,
     arena_scale: f32,
@@ -733,17 +736,17 @@ pub fn arena_for_raid_with_radii(
     validate_raid_arena_inputs(arena_scale, raider_count, boss_radius, max_raider_radius)?;
 
     let wall_thickness = DEFAULT_CHAMFERED_WALL_THICKNESS;
-    let (id, boundary_prefab, inner_h) = match preset {
+    let (id, boundary_prefab, inner_h, inner_c_opt) = match preset {
         ArenaPreset::ChamferedSquare => {
             let half_extent = DEFAULT_CHAMFERED_HALF_EXTENT * arena_scale;
             let chamfer = DEFAULT_CHAMFERED_CHAMFER * arena_scale;
-            let (ih, _) = chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
+            let (ih, ic) = chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
             let prefab = PrefabKind::ChamferedSquare {
                 half_extent,
                 chamfer,
                 wall_thickness,
             };
-            ("colosseum_chamfered_raid", prefab, ih)
+            ("colosseum_chamfered_raid", prefab, ih, Some(ic))
         }
         ArenaPreset::Decagon => {
             let outer_radius = 6.5 * arena_scale;
@@ -756,6 +759,7 @@ pub fn arena_for_raid_with_radii(
                 "colosseum_decagon_raid",
                 prefab,
                 outer_radius - wall_thickness,
+                None,
             )
         }
     };
@@ -781,28 +785,40 @@ pub fn arena_for_raid_with_radii(
         },
     });
 
-    let raider_pit_radius = (max_raider_radius + 0.15).max(0.85);
-    let arc_radius = (inner_h - raider_pit_radius - 0.45).min(inner_h * 0.70);
-    let angles_deg: &[f32] = match raider_count {
-        1 => &[0.0],
-        2 => &[-35.0, 35.0],
-        3 => &[-48.0, 0.0, 48.0],
-        _ => &[-57.0, -19.0, 19.0, 57.0],
-    };
+    if raider_count <= 4 {
+        let raider_pit_radius = (max_raider_radius + 0.15).max(0.85);
+        let arc_radius = (inner_h - raider_pit_radius - 0.45).min(inner_h * 0.70);
+        let angles_deg: &[f32] = match raider_count {
+            1 => &[0.0],
+            2 => &[-35.0, 35.0],
+            3 => &[-48.0, 0.0, 48.0],
+            _ => &[-57.0, -19.0, 19.0, 57.0],
+        };
 
-    for (idx, &deg) in angles_deg.iter().enumerate() {
-        let (sin_a, cos_a) = deg.to_radians().sin_cos();
-        let (rx, ry) = (arc_radius * cos_a, arc_radius * sin_a);
-        let aim_deg = (boss_pos[1] - ry).atan2(boss_pos[0] - rx).to_degrees();
-        nodes.push(PrefabNode {
-            id: format!("spawn_raider_{idx}"),
-            anchor_position: Some([rx, ry]),
-            rotation_deg: aim_deg,
-            prefab: PrefabKind::StoneSpawnPit {
-                radius: raider_pit_radius,
-                launch_speed: 8.5,
-            },
-        });
+        for (idx, &deg) in angles_deg.iter().enumerate() {
+            let (sin_a, cos_a) = deg.to_radians().sin_cos();
+            let (rx, ry) = (arc_radius * cos_a, arc_radius * sin_a);
+            let aim_deg = (boss_pos[1] - ry).atan2(boss_pos[0] - rx).to_degrees();
+            nodes.push(PrefabNode {
+                id: format!("spawn_raider_{idx}"),
+                anchor_position: Some([rx, ry]),
+                rotation_deg: aim_deg,
+                prefab: PrefabKind::StoneSpawnPit {
+                    radius: raider_pit_radius,
+                    launch_speed: 8.5,
+                },
+            });
+        }
+    } else {
+        append_two_layer_raider_pits(
+            &mut nodes,
+            raider_count,
+            inner_h,
+            inner_c_opt,
+            boss_pos,
+            boss_pit_radius,
+            max_raider_radius,
+        );
     }
 
     Ok(ArenaConfig {
@@ -815,6 +831,123 @@ pub fn arena_for_raid_with_radii(
         nodes,
         connections: Vec::new(),
     })
+}
+
+/// Appends `5..=8` non-overlapping Raider spawn pits arranged in a staggered 2-layer east phalanx.
+#[allow(clippy::cast_precision_loss)]
+fn append_two_layer_raider_pits(
+    nodes: &mut Vec<PrefabNode>,
+    raider_count: usize,
+    inner_h: f32,
+    inner_c_opt: Option<f32>,
+    boss_pos: [f32; 2],
+    boss_pit_radius: f32,
+    max_raider_radius: f32,
+) {
+    let front_count = raider_count.div_ceil(2);
+    let back_count = raider_count - front_count;
+    let boss_right = boss_pos[0] + boss_pit_radius;
+    let min_pit_r = (max_raider_radius + 0.06).max(0.55);
+    let desired_pit_r = (max_raider_radius + 0.15).max(0.85);
+
+    let y_limit_at = |x: f32, r: f32| -> f32 {
+        let raw = if let Some(ic) = inner_c_opt {
+            let diag = (2.0 * inner_h - ic) - std::f32::consts::SQRT_2 * r - x.abs();
+            (inner_h - r).min(diag)
+        } else {
+            let rad = (inner_h - r).max(0.0);
+            (rad * rad - x * x).max(0.0).sqrt()
+        };
+        (raw - 0.10).max(0.0)
+    };
+
+    // Pick the largest pit radius in [min_pit_r, desired_pit_r] that guarantees full clearance.
+    let mut chosen_r = min_pit_r;
+    let mut chosen_x_front = (boss_right + min_pit_r + 0.25).max(0.40);
+    let mut chosen_x_back = chosen_x_front + 2.0 * min_pit_r + 0.14;
+    for step in 0..=16_u32 {
+        let frac = (16 - step) as f32 / 16.0;
+        let cand_r = min_pit_r + (desired_pit_r - min_pit_r) * frac;
+        let x_front_min = (boss_right + cand_r + 0.28).max(0.35);
+        let x_back_max = inner_h - cand_r - 0.30;
+        let x_front_pref = (inner_h * 0.20).max(x_front_min);
+        let x_front = if x_front_pref + 2.0 * cand_r + 0.14 <= x_back_max {
+            x_front_pref
+        } else {
+            x_front_min
+        };
+        let x_back_min = x_front + 2.0 * cand_r + 0.14;
+        if x_back_min > x_back_max {
+            continue;
+        }
+        let x_back = (inner_h * 0.56).clamp(x_back_min, x_back_max);
+        let front_need = if front_count > 1 {
+            ((front_count - 1) as f32) * (cand_r + 0.06)
+        } else {
+            0.0
+        };
+        let back_need = if back_count > 1 {
+            ((back_count - 1) as f32) * (cand_r + 0.06)
+        } else {
+            0.0
+        };
+        if y_limit_at(x_front, cand_r) >= front_need && y_limit_at(x_back, cand_r) >= back_need {
+            chosen_r = cand_r;
+            chosen_x_front = x_front;
+            chosen_x_back = x_back;
+            break;
+        }
+    }
+
+    let place_row = |count: usize, x: f32, stagger_sign: f32| -> Vec<[f32; 2]> {
+        let y_lim = y_limit_at(x, chosen_r);
+        if count <= 1 {
+            return vec![[x, 0.0]];
+        }
+        let preferred_step = 2.0 * chosen_r + 0.34;
+        let half_span = (((count - 1) as f32) * preferred_step * 0.5).min(y_lim);
+        let step = (2.0 * half_span) / ((count - 1) as f32);
+        let stagger = if stagger_sign == 0.0 {
+            0.0
+        } else {
+            ((y_lim - half_span) * 0.45).clamp(0.0, 0.32) * stagger_sign
+        };
+        (0..count)
+            .map(|i| {
+                let y = -half_span + (i as f32) * step + stagger;
+                [x, y.clamp(-y_lim, y_lim)]
+            })
+            .collect()
+    };
+
+    let even_rows = front_count == back_count;
+    let front_positions = place_row(
+        front_count,
+        chosen_x_front,
+        if even_rows { 1.0 } else { 0.0 },
+    );
+    let back_positions = place_row(
+        back_count,
+        chosen_x_back,
+        if even_rows { -1.0 } else { 0.0 },
+    );
+
+    for (idx, [rx, ry]) in front_positions
+        .into_iter()
+        .chain(back_positions)
+        .enumerate()
+    {
+        let aim_deg = (boss_pos[1] - ry).atan2(boss_pos[0] - rx).to_degrees();
+        nodes.push(PrefabNode {
+            id: format!("spawn_raider_{idx}"),
+            anchor_position: Some([rx, ry]),
+            rotation_deg: aim_deg,
+            prefab: PrefabKind::StoneSpawnPit {
+                radius: chosen_r,
+                launch_speed: 8.5,
+            },
+        });
+    }
 }
 
 /// Open 8-vertex Chamfered Square Colosseum arena (`H = 6.0 m`, `c = 2.0 m`, `t = 0.5 m`, 0 obstacles).

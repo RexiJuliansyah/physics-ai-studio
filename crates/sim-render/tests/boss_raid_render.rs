@@ -25,20 +25,22 @@ use sim_render::hitstop::{
 };
 use sim_render::mesh::MeshBuilder;
 use sim_render::palette::{
-    BOSS_HUE_CONTRAST_MIN_DEG, ON_SURFACE, RAIDER_SQUAD_1V2_COBALT, RAIDER_SQUAD_1V3_EMERALD,
-    RAIDER_SQUAD_1V4_AMETHYST, hue_distance_deg, orb_palette_for_weapon, orb_palette_hue_deg,
-    raider_squad_palette_for_boss, raider_squad_palettes_for_boss, resolve_contestant_orb_palettes,
-    resolve_fighter_orb_palette,
+    BOSS_HUE_CONTRAST_MIN_DEG, ON_SURFACE, RAIDER_SQUAD_1V1_IRON_STEEL, RAIDER_SQUAD_1V2_COBALT,
+    RAIDER_SQUAD_1V3_EMERALD, RAIDER_SQUAD_1V4_AMETHYST, RAIDER_SQUAD_1V5_OCHRE,
+    RAIDER_SQUAD_1V6_CRIMSON_SLATE, hue_distance_deg, orb_palette_for_weapon, orb_palette_hue_deg,
+    raider_squad_palette_for_boss, raider_squad_palette_for_boss_with_override,
+    raider_squad_palettes_for_boss, resolve_contestant_orb_palettes, resolve_fighter_orb_palette,
 };
 use sim_render::{
     AnnouncerTrack, ArenaInteriorBounds, AspectRatio, AudioTrack, Camera2D, FxState,
     OffscreenRenderer, RaidFinaleSceneSpec, RaidIntroSceneSpec, RaidSpotlightSceneSpec,
     RaidTransitionSceneSpec, RenderConfig, RenderTheme, SceneAudioOptions, SfxKind,
     WinnerFollowThrough, build_raid_intro_scene_mesh, build_raid_intro_view_model,
-    build_raid_spotlight_scene_mesh, concat_segments_to_mp4,
+    build_raid_spotlight_scene_mesh, build_raid_transition_scene_mesh, concat_segments_to_mp4,
     export_raid_finale_scene_to_mp4_with_frames, export_raid_intro_scene_to_mp4_with_frames,
     export_raid_spotlight_scene_to_mp4_with_frames,
-    export_raid_transition_scene_to_mp4_with_frames, is_raid_layout, procedural_sfx::synthesize,
+    export_raid_transition_scene_to_mp4_with_frames, format_raider_grouped_roster_lines,
+    format_raider_individual_labels, is_raid_layout, procedural_sfx::synthesize, raid_wave_clip_id,
     resolve_raid_spotlight_frames,
 };
 
@@ -93,6 +95,7 @@ fn preset_s7_boss_raid_config() -> BossRaidConfig {
                 arena_scale: Some(1.00),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..RaidWaveConfig::default()
             },
             RaidWaveConfig {
                 label: String::from("W2"),
@@ -100,6 +103,7 @@ fn preset_s7_boss_raid_config() -> BossRaidConfig {
                 arena_scale: Some(1.00),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..RaidWaveConfig::default()
             },
             RaidWaveConfig {
                 label: String::from("W3"),
@@ -111,6 +115,7 @@ fn preset_s7_boss_raid_config() -> BossRaidConfig {
                 arena_scale: Some(1.15),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..RaidWaveConfig::default()
             },
             RaidWaveConfig {
                 label: String::from("W4"),
@@ -123,6 +128,7 @@ fn preset_s7_boss_raid_config() -> BossRaidConfig {
                 arena_scale: Some(1.20),
                 boss_overrides: None,
                 raider_overrides: None,
+                ..RaidWaveConfig::default()
             },
         ],
         seed_overrides: BTreeMap::new(),
@@ -1411,5 +1417,353 @@ fn raid_intro_renders_4_waves_with_boss_ribbon_and_distinct_squad_stripes() -> T
         w1_rgb, w4_rgb,
         "W1 (1v2 Cobalt) and W4 (1v4 Amethyst) accent stripes must differ: {w1_rgb:?} vs {w4_rgb:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn extended_squad_palettes_1v1_to_1v6_pass_boss_hue_guard_and_support_override() {
+    let catalog = starter_weapon_catalog();
+    // Verify executioner_axe (magenta ~330 deg) gets Iron Steel (1v1), Cobalt (1v2), Emerald (1v3),
+    // Amethyst (1v4), Burnished Ochre (1v5), and Boss-Hue-Guarded tier for 1v6+.
+    let axe_pal = orb_palette_for_weapon("executioner_axe", "#C25B3E");
+    assert_eq!(
+        raider_squad_palette_for_boss(1, axe_pal),
+        RAIDER_SQUAD_1V1_IRON_STEEL
+    );
+    assert_eq!(
+        raider_squad_palette_for_boss(2, axe_pal),
+        RAIDER_SQUAD_1V2_COBALT
+    );
+    assert_eq!(
+        raider_squad_palette_for_boss(3, axe_pal),
+        RAIDER_SQUAD_1V3_EMERALD
+    );
+    assert_eq!(
+        raider_squad_palette_for_boss(4, axe_pal),
+        RAIDER_SQUAD_1V4_AMETHYST
+    );
+    assert_eq!(
+        raider_squad_palette_for_boss(5, axe_pal),
+        RAIDER_SQUAD_1V5_OCHRE
+    );
+    assert_ne!(
+        RAIDER_SQUAD_1V5_OCHRE.hex,
+        RAIDER_SQUAD_1V6_CRIMSON_SLATE.hex
+    );
+
+    // Every starter weapon Boss must maintain >= 50 deg separation across ALL tiers 1..=8.
+    for weapon in &catalog {
+        let boss_pal = orb_palette_for_weapon(&weapon.id, &weapon.color_hex);
+        let boss_hue = orb_palette_hue_deg(boss_pal);
+        for count in 1..=8_usize {
+            let pal = raider_squad_palette_for_boss(count, boss_pal);
+            let dist = hue_distance_deg(boss_hue, orb_palette_hue_deg(pal));
+            assert!(
+                dist >= BOSS_HUE_CONTRAST_MIN_DEG,
+                "Boss {} ({boss_hue:.1} deg) vs 1v{count} {} ({:.1} deg): dist {dist:.1} < 50 deg",
+                weapon.id,
+                pal.hex,
+                orb_palette_hue_deg(pal)
+            );
+        }
+    }
+
+    // Valid `#RRGGBB` squad_color_override overrides the tier color cleanly.
+    let overridden = raider_squad_palette_for_boss_with_override(5, axe_pal, Some("#2A6D7A"));
+    assert_ne!(overridden, RAIDER_SQUAD_1V5_OCHRE);
+    assert_eq!(
+        raider_squad_palette_for_boss_with_override(5, axe_pal, None),
+        RAIDER_SQUAD_1V5_OCHRE
+    );
+}
+
+#[test]
+fn duplicate_weapon_labeling_and_times_glyph_work_for_hud_spotlight_and_intro() {
+    let cam = Camera2D::screen_only(RenderConfig::new(AspectRatio::Widescreen16x9));
+    let mut times_mesh = MeshBuilder::default();
+    times_mesh.push_screen_text(cam, "\u{00D7}", 100.0, 100.0, 4.0, ON_SURFACE, None);
+    assert!(
+        times_mesh.index_count() > 0,
+        "`×` multiplication glyph must emit visible triangles"
+    );
+
+    let twin_ids = vec!["demon_katana".to_owned(), "demon_katana".to_owned()];
+    let twin_names = vec!["DEMON KATANA".to_owned(), "DEMON KATANA".to_owned()];
+    assert_eq!(
+        format_raider_individual_labels(&twin_ids, &twin_names),
+        vec!["DEMON KATANA #1", "DEMON KATANA #2"]
+    );
+    assert_eq!(
+        format_raider_grouped_roster_lines(&twin_ids, &twin_names),
+        vec!["2\u{00D7} DEMON KATANA"]
+    );
+
+    let volley_ids = vec![
+        "titan_bow".to_owned(),
+        "titan_bow".to_owned(),
+        "aegis_shield".to_owned(),
+    ];
+    let volley_names = vec![
+        "TITAN BOW".to_owned(),
+        "TITAN BOW".to_owned(),
+        "AEGIS SHIELD".to_owned(),
+    ];
+    assert_eq!(
+        format_raider_individual_labels(&volley_ids, &volley_names),
+        vec!["TITAN BOW #1", "TITAN BOW #2", "AEGIS SHIELD"]
+    );
+    assert_eq!(
+        format_raider_grouped_roster_lines(&volley_ids, &volley_names),
+        vec!["2\u{00D7} TITAN BOW  \u{2022}  AEGIS SHIELD"]
+    );
+
+    // Announcer wave clip IDs support 1..=12.
+    assert_eq!(raid_wave_clip_id(0), "wave_1");
+    assert_eq!(raid_wave_clip_id(4), "wave_5");
+    assert_eq!(raid_wave_clip_id(5), "wave_6");
+    assert_eq!(raid_wave_clip_id(11), "wave_12");
+}
+
+fn sample_six_wave_raid_config() -> BossRaidConfig {
+    let mut cfg = preset_s7_boss_raid_config();
+    cfg.title = String::from("Champion Boss Raid: Executioner Axe");
+    cfg.boss_base_overrides.size_scale = Some(sim_core::DEFAULT_BOSS_SIZE_SCALE);
+    cfg.boss_base_overrides.role_hp_mult = Some(3.25);
+    let wave_specs: [(&str, &[&str]); 6] = [
+        ("W1", &["colosseum_gladius", "primal_spear"]),
+        ("W2", &["demon_katana", "demon_katana"]),
+        ("W3", &["titan_bow", "titan_bow", "aegis_shield"]),
+        ("W4", &["aegis_shield", "arcane_wand", "dragon_slayer"]),
+        (
+            "W5",
+            &["demon_katana", "aegis_shield", "titan_bow", "arcane_wand"],
+        ),
+        (
+            "W6",
+            &[
+                "colosseum_gladius",
+                "demon_katana",
+                "aegis_shield",
+                "titan_bow",
+                "arcane_wand",
+            ],
+        ),
+    ];
+    cfg.waves = wave_specs
+        .into_iter()
+        .map(|(label, ids)| RaidWaveConfig {
+            label: label.to_owned(),
+            raider_weapon_ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            arena_scale: None,
+            boss_overrides: None,
+            raider_overrides: Some(sim_core::default_raider_override_for_squad(ids.len())),
+            ..RaidWaveConfig::default()
+        })
+        .collect();
+    cfg
+}
+
+#[test]
+fn raid_intro_spotlight_and_transition_support_6_8_12_waves_and_1_to_8_raiders() -> TestResult {
+    let cfg6 = sample_six_wave_raid_config();
+    let vm6 = build_raid_intro_view_model(&cfg6);
+    assert_eq!(vm6.waves.len(), 6);
+    assert_eq!(vm6.gauntlet_heading, "6-WAVE ESCALATING GAUNTLET");
+    assert_eq!(vm6.gauntlet_range_chip, "1V2 -> 1V5");
+    assert_eq!(vm6.waves[1].roster_lines, vec!["2\u{00D7} DEMON KATANA"]);
+    assert_eq!(
+        vm6.waves[2].roster_lines,
+        vec!["2\u{00D7} TITAN BOW  \u{2022}  AEGIS SHIELD"]
+    );
+    assert!(vm6.waves[5].is_final_wave);
+    assert_eq!(vm6.waves[5].squad_palette, RAIDER_SQUAD_1V5_OCHRE);
+
+    let mut cfg8 = cfg6.clone();
+    cfg8.waves.push(RaidWaveConfig {
+        label: String::from("W7"),
+        raider_weapon_ids: vec![String::from("demon_katana"); 6],
+        arena_scale: None,
+        boss_overrides: None,
+        raider_overrides: Some(sim_core::default_raider_override_for_squad(6)),
+        ..RaidWaveConfig::default()
+    });
+    cfg8.waves.push(RaidWaveConfig {
+        label: String::from("W8"),
+        raider_weapon_ids: vec![
+            String::from("colosseum_gladius"),
+            String::from("primal_spear"),
+            String::from("demon_katana"),
+            String::from("demon_katana"),
+            String::from("aegis_shield"),
+            String::from("titan_bow"),
+            String::from("arcane_wand"),
+            String::from("dragon_slayer"),
+        ],
+        arena_scale: None,
+        boss_overrides: None,
+        raider_overrides: Some(sim_core::default_raider_override_for_squad(8)),
+        ..RaidWaveConfig::default()
+    });
+
+    let mut cfg12 = cfg8.clone();
+    for i in 9..=12 {
+        cfg12.waves.push(RaidWaveConfig {
+            label: format!("W{i}"),
+            raider_weapon_ids: vec![String::from("titan_bow"); 4],
+            arena_scale: None,
+            boss_overrides: None,
+            raider_overrides: Some(sim_core::default_raider_override_for_squad(4)),
+            ..RaidWaveConfig::default()
+        });
+    }
+
+    let mut renderer = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Widescreen16x9).with_theme(RenderTheme::Colosseum),
+    )?;
+
+    // Render 6-wave, 8-wave, and 12-wave RaidIntroScene frames cleanly.
+    for cfg in [&cfg6, &cfg8, &cfg12] {
+        let spec = RaidIntroSceneSpec { config: cfg };
+        let rgba = renderer.render_custom_frame(|mesh, cam| {
+            build_raid_intro_scene_mesh(mesh, cam, &spec, 210, 240);
+        })?;
+        assert_eq!(rgba.len(), 1920 * 1080 * 4);
+    }
+
+    // Render RaidSpotlightScene for 1v2 twin katanas, 1v5 (2x3), and 1v8 (2x4).
+    for (cfg, wave_index) in [(&cfg6, 1_usize), (&cfg6, 5), (&cfg8, 7)] {
+        let spec = RaidSpotlightSceneSpec {
+            config: cfg,
+            wave_index,
+            boss_hp_start: 700.0,
+            boss_max_hp: 1180.0,
+        };
+        let rgba = renderer.render_custom_frame(|mesh, cam| {
+            build_raid_spotlight_scene_mesh(mesh, cam, &spec, 120, 180);
+        })?;
+        assert_eq!(rgba.len(), 1920 * 1080 * 4);
+    }
+
+    // Render RaidTransitionScene for 6-wave and 12-wave dynamic steppers.
+    for (cfg, completed_wave_index) in [(&cfg6, 4_usize), (&cfg12, 10)] {
+        let spec = RaidTransitionSceneSpec {
+            config: cfg,
+            completed_wave_index,
+            boss_hp_before_heal: 500.0,
+            boss_hp_healed: 220.0,
+            boss_hp_after_heal: 720.0,
+            boss_max_hp: 1180.0,
+        };
+        let rgba = renderer.render_custom_frame(|mesh, cam| {
+            build_raid_transition_scene_mesh(mesh, cam, &spec, 180, 228);
+        })?;
+        assert_eq!(rgba.len(), 1920 * 1080 * 4);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn raid_1v5_and_1v8_9x16_hud_have_zero_pixels_outside_shorts_safe_zone() -> TestResult {
+    let mut cfg = sample_six_wave_raid_config();
+    cfg.waves.push(RaidWaveConfig {
+        label: String::from("W7"),
+        raider_weapon_ids: vec![
+            String::from("colosseum_gladius"),
+            String::from("primal_spear"),
+            String::from("demon_katana"),
+            String::from("demon_katana"),
+            String::from("aegis_shield"),
+            String::from("titan_bow"),
+            String::from("arcane_wand"),
+            String::from("dragon_slayer"),
+        ],
+        arena_scale: None,
+        boss_overrides: None,
+        raider_overrides: Some(sim_core::default_raider_override_for_squad(8)),
+        ..RaidWaveConfig::default()
+    });
+
+    let mut r16 = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Widescreen16x9).with_theme(RenderTheme::Colosseum),
+    )?;
+    let mut r9 = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark),
+    )?;
+
+    for (wave_idx, expected_raiders) in [(5_usize, 5_usize), (6, 8)] {
+        let match_cfg = build_raid_wave_match(&cfg, wave_idx, 2026 + wave_idx as u64, None, None)?;
+        let compiled = CompiledMatch::try_new(&match_cfg)?;
+        let mut world = SimulationWorld::from_compiled(&compiled, 2026 + wave_idx as u64)?;
+        let mut snap = world.step_tick();
+        snap.bodies[0].enraged = true;
+        snap.bodies[1].hp = 0.0;
+        snap.bodies[1].eliminated = true;
+        let fx = FxState::default();
+
+        // 16:9 renders cleanly without panic.
+        let rgba16 = r16.render_frame_with_banner(
+            &match_cfg.arena,
+            &match_cfg.contestants,
+            &snap,
+            &fx,
+            Some("FINAL WAVE"),
+        )?;
+        assert_eq!(rgba16.len(), 1920 * 1080 * 4);
+
+        // 9:16 Shorts: strictly 0 leaked pixels past x=900 or below y=1476!
+        let rgba9 = r9.render_frame_with_banner(
+            &match_cfg.arena,
+            &match_cfg.contestants,
+            &snap,
+            &fx,
+            None,
+        )?;
+        assert_eq!(rgba9.len(), 1080 * 1920 * 4);
+
+        let bg = [rgba9[8], rgba9[9], rgba9[10]];
+        let mut right_leaks = 0_usize;
+        for y in 1270..1498 {
+            for x in 901..1080 {
+                let off = (y * 1080 + x) * 4;
+                if [rgba9[off], rgba9[off + 1], rgba9[off + 2]] != bg {
+                    right_leaks += 1;
+                }
+            }
+        }
+        assert_eq!(
+            right_leaks, 0,
+            "1v{expected_raiders} 9:16 Raider HUD leaked {right_leaks} pixels past x = 900"
+        );
+
+        let mut bottom_leaks = 0_usize;
+        for y in 1477..1920 {
+            for x in 0..1080 {
+                let off = (y * 1080 + x) * 4;
+                if [rgba9[off], rgba9[off + 1], rgba9[off + 2]] != bg {
+                    bottom_leaks += 1;
+                }
+            }
+        }
+        assert_eq!(
+            bottom_leaks, 0,
+            "1v{expected_raiders} 9:16 Raider HUD leaked {bottom_leaks} pixels below y = 1476"
+        );
+
+        let mut drawn_pixels = 0_usize;
+        for y in 1276..=1476 {
+            for x in 36..=900 {
+                let off = (y * 1080 + x) * 4;
+                if [rgba9[off], rgba9[off + 1], rgba9[off + 2]] != bg {
+                    drawn_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            drawn_pixels > 55_000,
+            "1v{expected_raiders} 9:16 2-row Raider HUD expected > 55k pixels, got {drawn_pixels}"
+        );
+    }
+
     Ok(())
 }

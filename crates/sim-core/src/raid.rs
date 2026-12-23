@@ -31,13 +31,13 @@ use crate::world::SimulationWorld;
 pub const MIN_RAID_WAVES: usize = 1;
 
 /// Maximum number of waves permitted in a [`BossRaidConfig`].
-pub const MAX_RAID_WAVES: usize = 8;
+pub const MAX_RAID_WAVES: usize = 12;
 
 /// Minimum number of Raiders facing the Boss in a single Raid wave.
-pub const MIN_RAIDERS_PER_WAVE: usize = 2;
+pub const MIN_RAIDERS_PER_WAVE: usize = 1;
 
 /// Maximum number of Raiders facing the Boss in a single Raid wave.
-pub const MAX_RAIDERS_PER_WAVE: usize = 4;
+pub const MAX_RAIDERS_PER_WAVE: usize = 8;
 
 /// Default minimum target wave duration in seconds for Raid auto-seed hunting.
 pub const DEFAULT_RAID_MIN_DURATION_SECS: f32 = 25.0;
@@ -51,14 +51,22 @@ pub const DEFAULT_RAID_MAX_ATTEMPTS: u32 = 32;
 /// Default Giant Boss body size multiplier for Option B Progressive Swarm Raids (`1.45×`).
 pub const DEFAULT_BOSS_SIZE_SCALE: f32 = 1.45;
 
-/// Returns the Option B Progressive Swarm Raider `size_scale` for `raider_count` fighters
-/// (`0.85` for 1v2, `0.82` for 1v3, `0.78` for 1v4+).
+/// Returns the progressive swarm Raider `size_scale` for `raider_count` fighters:
+/// - `1` -> `0.95`
+/// - `2` -> `0.85` (Option B)
+/// - `3` -> `0.82` (Option B)
+/// - `4` -> `0.78` (Option B)
+/// - `5..=6` -> `0.75`
+/// - `7..=8` -> `0.72`
 #[must_use]
 pub const fn default_raider_size_scale(raider_count: usize) -> f32 {
     match raider_count {
-        0..=2 => 0.85,
+        0..=1 => 0.95,
+        2 => 0.85,
         3 => 0.82,
-        _ => 0.78,
+        4 => 0.78,
+        5..=6 => 0.75,
+        _ => 0.72,
     }
 }
 
@@ -171,14 +179,14 @@ impl RaidCarryOverMode {
 }
 
 /// Single wave blueprint inside a [`BossRaidConfig`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RaidWaveConfig {
-    /// Canonical wave label (e.g., `"W1"`, `"W2"`, `"W3"`, `"W4"`).
+    /// Canonical wave label (e.g., `"W1"`, `"W2"`, ..., `"W12"`).
     pub label: String,
-    /// 2..=4 starter weapon IDs comprising the Raider Squad for this wave.
+    /// `1..=8` starter weapon IDs comprising the Raider Squad for this wave (duplicates allowed).
     pub raider_weapon_ids: Vec<String>,
-    /// Optional arena geometry scale factor (`0.8..=2.0`); defaults to fixed `1.00` across all
-    /// wave sizes (Option B uniform framing) when omitted.
+    /// Optional arena geometry scale factor (`0.8..=2.0`); when omitted, defaults to `1.00` for
+    /// `1..=4` Raiders (Option B uniform framing), `1.12` for `5..=6`, and `1.22` for `7..=8`.
     #[serde(default)]
     pub arena_scale: Option<f32>,
     /// Optional per-wave Boss overrides merged on top of [`BossRaidConfig::boss_base_overrides`].
@@ -187,13 +195,37 @@ pub struct RaidWaveConfig {
     /// Optional per-wave Raider overrides merged on top of [`BossRaidConfig::raider_base_overrides`].
     #[serde(default)]
     pub raider_overrides: Option<FighterOverride>,
+    /// Optional UI-ready display label for this wave (falls back to `"Wave {n}"` when omitted).
+    #[serde(default)]
+    pub wave_label: Option<String>,
+    /// Optional `#RRGGBB` squad faction color override for UI/broadcast customization.
+    #[serde(default)]
+    pub squad_color_override: Option<String>,
 }
 
 impl RaidWaveConfig {
-    /// Resolves the effective arena scale factor (defaults to uniform `1.00` for Option B).
+    /// Resolves the effective arena scale factor (`1..=4 => 1.00`, `5..=6 => 1.12`, `7..=8 => 1.22`)
+    /// when `arena_scale` is not manually overridden.
     #[must_use]
     pub fn effective_arena_scale(&self) -> f32 {
-        self.arena_scale.unwrap_or(1.0)
+        self.arena_scale
+            .unwrap_or(match self.raider_weapon_ids.len() {
+                0..=4 => 1.00,
+                5..=6 => 1.12,
+                _ => 1.22,
+            })
+    }
+
+    /// Resolves the human-readable display label for this wave, falling back to `"Wave {n}"`.
+    #[must_use]
+    pub fn display_wave_label(&self, wave_index: usize) -> String {
+        if let Some(custom) = self.wave_label.as_deref() {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        format!("Wave {}", wave_index + 1)
     }
 }
 
@@ -224,7 +256,7 @@ pub struct BossRaidConfig {
     /// Canonical arena geometry preset (defaults to [`ArenaPreset::ChamferedSquare`]).
     #[serde(default)]
     pub arena: ArenaPreset,
-    /// Ordered escalating wave specifications (`1..=8` waves, each with `2..=4` Raiders).
+    /// Ordered escalating wave specifications (`1..=12` waves, each with `1..=8` Raiders).
     pub waves: Vec<RaidWaveConfig>,
     /// Deterministic per-wave auto-seed hunter parameters.
     #[serde(default = "default_raid_seed_hunt")]
@@ -349,6 +381,17 @@ impl BossRaidConfig {
                     ),
                 });
             }
+            if let Some(hex) = wave.squad_color_override.as_deref()
+                && !is_valid_rrggbb_hex(hex)
+            {
+                return Err(SimError::InvalidRaidConfig {
+                    field: "waves.squad_color_override",
+                    reason: format!(
+                        "wave `{}` squad_color_override must be `#RRGGBB` hex (got `{hex}`)",
+                        wave.label
+                    ),
+                });
+            }
 
             // Validate full match compilation & arena geometry/pit clearances for each wave.
             let sample_match = build_raid_wave_match(self, idx, 1, None, None)?;
@@ -405,6 +448,14 @@ impl BossRaidConfig {
             );
             for rid in &wave.raider_weapon_ids {
                 hash_str(&mut hasher, rid);
+            }
+            if let Some(wl) = wave.wave_label.as_deref() {
+                hasher.update([1]);
+                hash_str(&mut hasher, wl.trim());
+            }
+            if let Some(sc) = wave.squad_color_override.as_deref() {
+                hasher.update([2]);
+                hash_str(&mut hasher, sc.trim());
             }
             let boss_ov = self.effective_boss_overrides_for_wave(idx);
             let raider_ov = self.effective_raider_overrides_for_wave(idx);
@@ -1487,6 +1538,14 @@ fn hash_opt_u32(hasher: &mut Sha256, val: Option<u32>) {
 fn hash_str(hasher: &mut Sha256, value: &str) {
     hasher.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_le_bytes());
     hasher.update(value.as_bytes());
+}
+
+fn is_valid_rrggbb_hex(hex: &str) -> bool {
+    let trimmed = hex.trim();
+    let Some(body) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    body.len() == 6 && body.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn canonical_f32_bits(value: f32) -> u32 {
