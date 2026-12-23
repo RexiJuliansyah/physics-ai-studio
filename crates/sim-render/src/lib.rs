@@ -23,13 +23,13 @@ pub mod tournament_scenes;
 use sim_core::RenderSnapshot;
 
 pub use announcer::{
-    AnnouncerClipRef, AnnouncerSpec, AnnouncerTrack, CHAMPION_GAP_SAMPLES, CHAMPION_START_SAMPLES,
-    CLUTCH_HP_RATIO_THRESHOLD, GENTLE_TAIL_FADE_OUT_SAMPLES, INTRO_GAP_SAMPLES,
-    INTRO_START_SAMPLES, KO_TO_FULL_WINS_GAP_SAMPLES, KO_TO_WINNER_GAP_SAMPLES,
-    MatchIntroAnnouncer, MatchKoAnnouncer, SHORT_TAIL_FADE_OUT_SAMPLES,
-    SPOTLIGHT_ROUND_GAP_SAMPLES, TAIL_FADE_OUT_SAMPLES, TournamentIntroSpec,
-    WINNER_TO_WINS_GAP_SAMPLES, opening_callout_clip_id, raid_wave_clip_id, round_clip_fallback,
-    schedule_tournament_intro,
+    AnnouncerClipRef, AnnouncerSpec, AnnouncerTrack, BOSS_RAID_CLIP_IDS, CHAMPION_GAP_SAMPLES,
+    CHAMPION_START_SAMPLES, CLUTCH_HP_RATIO_THRESHOLD, GENTLE_TAIL_FADE_OUT_SAMPLES,
+    INTRO_GAP_SAMPLES, INTRO_START_SAMPLES, KO_TO_FULL_WINS_GAP_SAMPLES, KO_TO_WINNER_GAP_SAMPLES,
+    MatchIntroAnnouncer, MatchKoAnnouncer, PHASE_TWO_MINI_KO_CLEARANCE_SAMPLES,
+    PHASE_TWO_SAFE_GAP_SAMPLES, SHORT_TAIL_FADE_OUT_SAMPLES, SPOTLIGHT_ROUND_GAP_SAMPLES,
+    TAIL_FADE_OUT_SAMPLES, TournamentIntroSpec, WINNER_TO_WINS_GAP_SAMPLES,
+    opening_callout_clip_id, raid_wave_clip_id, round_clip_fallback, schedule_tournament_intro,
 };
 pub use audio::{
     AUDIO_SAMPLE_RATE, AudioTrack, BGM_DUCK_ATTACK_SAMPLES, BGM_DUCK_GAIN_DB,
@@ -78,7 +78,8 @@ pub use raid_scenes::{
     export_raid_spotlight_scene_to_mp4, export_raid_spotlight_scene_to_mp4_with_frames,
     export_raid_transition_scene_to_mp4, export_raid_transition_scene_to_mp4_with_frames,
     format_raider_grouped_entries, format_raider_grouped_roster_lines,
-    format_raider_individual_labels, resolve_raid_spotlight_frames,
+    format_raider_individual_labels, resolve_raid_finale_frames, resolve_raid_intro_frames,
+    resolve_raid_spotlight_frames,
 };
 pub use scene::{
     DEFAULT_HOOK_CALLOUT_DURATION_SECS, HOOK_CALLOUT_FADE_OUT_SECS, HookCalloutOverlay,

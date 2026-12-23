@@ -47,6 +47,7 @@ from kokoro import KPipeline
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = REPO_ROOT / "assets" / "voice_bank_kuro"
 AUDITION_PATH = REPO_ROOT / "out" / "preview" / "kuro_voice_audition.wav"
+RAID_AUDITION_PATH = REPO_ROOT / "out" / "preview" / "phase6e" / "kuro_raid_voice_audition.wav"
 
 RAW_SAMPLE_RATE = 24_000
 TARGET_SAMPLE_RATE = 48_000
@@ -80,6 +81,7 @@ class ClipSpec:
     trim_thresh_db: float = -42.0
     raw_trail_ms: float = 22.0
     shaped_trail_ms: float = 14.0
+    category: str = "core"  # "core" | "raid"
 
 
 CLIPS: list[ClipSpec] = [
@@ -174,6 +176,85 @@ CLIPS: list[ClipSpec] = [
     ClipSpec("semifinal", "Semi Final!", 1.05, "hyoshigi_taiko", alias_of="sf"),
     ClipSpec("grand_final", "Grand Final!", 1.10, "ko_gong_feline", alias_of="final"),
     ClipSpec("wins", "Wins!", 0.65, "none", kokoro_speed=1.14, tail_budget=0.08),
+    # 5. Phase 6E Boss Raid Clips (18): Intro/Outcome + Waves 1..=12 + Final Wave + Phase 2
+    ClipSpec(
+        "boss_raid",
+        "Champion Boss Raid!",
+        1.45,
+        "ko_gong_feline",
+        kokoro_speed=1.10,
+        tail_budget=0.20,
+        raw_trail_ms=35.0,
+        shaped_trail_ms=24.0,
+        category="raid",
+    ),
+    ClipSpec("wave_1", "Wave One!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_2", "Wave Two!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_3", "Wave Three!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_4", "Wave Four!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_5", "Wave Five!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_6", "Wave Six!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_7", "Wave Seven!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_8", "Wave Eight!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_9", "Wave Nine!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_10", "Wave Ten!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_11", "Wave Eleven!", 1.20, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec("wave_12", "Wave Twelve!", 1.15, "hyoshigi_taiko", kokoro_speed=1.12, tail_budget=0.18, raw_trail_ms=32.0, shaped_trail_ms=22.0, category="raid"),
+    ClipSpec(
+        "final_wave",
+        "Final Wave!",
+        1.25,
+        "ko_gong_feline",
+        kokoro_speed=1.08,
+        tail_budget=0.20,
+        raw_trail_ms=35.0,
+        shaped_trail_ms=24.0,
+        category="raid",
+    ),
+    ClipSpec(
+        "phase_two",
+        "Phase Two!",
+        1.15,
+        "hyoshigi_taiko",
+        kokoro_speed=1.08,
+        tail_budget=0.18,
+        raw_trail_ms=35.0,
+        shaped_trail_ms=24.0,
+        category="raid",
+    ),
+    ClipSpec(
+        "raid_cleared",
+        "Raid Cleared!",
+        1.20,
+        "ko_gong_feline",
+        kokoro_speed=1.10,
+        tail_budget=0.20,
+        raw_trail_ms=35.0,
+        shaped_trail_ms=24.0,
+        category="raid",
+    ),
+    ClipSpec(
+        "boss_wins",
+        "Boss Victory!",
+        1.00,
+        "none",
+        kokoro_speed=1.14,
+        tail_budget=0.08,
+        raw_trail_ms=30.0,
+        shaped_trail_ms=20.0,
+        category="raid",
+    ),
+    ClipSpec(
+        "raiders_win",
+        "Raiders Win!",
+        1.00,
+        "none",
+        kokoro_speed=1.14,
+        tail_budget=0.08,
+        raw_trail_ms=30.0,
+        shaped_trail_ms=20.0,
+        category="raid",
+    ),
 ]
 
 
@@ -682,6 +763,27 @@ def build_audition_wav(out_dir: Path, audition_path: Path) -> float:
     return combined.shape[0] / TARGET_SAMPLE_RATE
 
 
+def build_raid_audition_wav(out_dir: Path, audition_path: Path) -> float:
+    """Assemble `out/preview/phase6e/kuro_raid_voice_audition.wav` for all 18 Boss Raid clips."""
+    audition_path.parent.mkdir(parents=True, exist_ok=True)
+    gap = np.zeros((int(round(TARGET_SAMPLE_RATE * AUDITION_GAP_SECONDS)), TARGET_CHANNELS), dtype=np.int16)
+
+    raid_ids = [c.clip_id for c in CLIPS if c.category == "raid"]
+    segments: list[np.ndarray] = []
+    for idx, stem in enumerate(raid_ids):
+        p = out_dir / f"{stem}.wav"
+        data, sr = sf.read(p, dtype="int16", always_2d=True)
+        if sr != TARGET_SAMPLE_RATE or data.shape[1] != TARGET_CHANNELS:
+            raise RuntimeError(f"Unexpected format in {p.name}: sr={sr}, ch={data.shape[1]}")
+        segments.append(data)
+        if idx < len(raid_ids) - 1:
+            segments.append(gap)
+
+    combined = np.concatenate(segments, axis=0)
+    sf.write(audition_path, combined, TARGET_SAMPLE_RATE, subtype="PCM_16")
+    return combined.shape[0] / TARGET_SAMPLE_RATE
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate Kuro-Neko Kokoro voice bank WAVs.")
     parser.add_argument(
@@ -690,16 +792,32 @@ def main() -> int:
         metavar="CLIP_ID",
         help="Regenerate only the specified clip ID(s) without touching other WAV files.",
     )
+    parser.add_argument(
+        "--only-raid",
+        action="store_true",
+        help="Generate only the 18 Boss Raid clips without touching any existing non-raid WAV files.",
+    )
+    parser.add_argument(
+        "--overwrite-existing",
+        action="store_true",
+        help="Allow overwriting existing non-raid WAV files when running without --only/--only-raid.",
+    )
     args = parser.parse_args()
 
     known_ids = {c.clip_id for c in CLIPS}
+    raid_ids = {c.clip_id for c in CLIPS if c.category == "raid"}
     selected_ids: set[str] | None = None
+    if args.only and args.only_raid:
+        print("ERROR: cannot combine --only with --only-raid", file=sys.stderr)
+        return 2
     if args.only:
         unknown = [cid for cid in args.only if cid not in known_ids]
         if unknown:
             print(f"ERROR: unknown clip ID(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
         selected_ids = set(args.only)
+    elif args.only_raid:
+        selected_ids = set(raid_ids)
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -724,19 +842,26 @@ def main() -> int:
     en_crisp_voice = 0.85 * am_fenrir + 0.15 * jm_kumo
     jp_voice = 0.85 * jm_kumo + 0.15 * am_fenrir
 
-    rows: list[tuple[str, float, float, float, float, float, str]] = []
+    rows: list[tuple[str, float, float, float, float, float, float, str]] = []
     metrics_by_id: dict[str, tuple[float, float, float, float]] = {}
 
     with tempfile.TemporaryDirectory(prefix="kuro_tts_") as tmp_str:
         tmp_dir = Path(tmp_str)
         for idx, spec in enumerate(CLIPS, start=1):
             out_path = OUTPUT_DIR / f"{spec.clip_id}.wav"
-            should_build = selected_ids is None or spec.clip_id in selected_ids or (
-                spec.alias_of is not None and spec.alias_of in selected_ids
+            explicitly_selected = selected_ids is not None and (
+                spec.clip_id in selected_ids
+                or (spec.alias_of is not None and spec.alias_of in selected_ids)
             )
+            if selected_ids is not None:
+                should_build = explicitly_selected
+            else:
+                # Safe default: never overwrite existing non-raid WAV files unless --overwrite-existing is passed.
+                should_build = args.overwrite_existing or spec.category == "raid" or not out_path.is_file()
+
             if not should_build:
                 if not out_path.is_file():
-                    raise RuntimeError(f"Missing existing clip {out_path} while using --only")
+                    raise RuntimeError(f"Missing existing clip {out_path} while preserving existing bank")
                 existing, existing_sr = sf.read(out_path, dtype="float32", always_2d=True)
                 peak = float(np.max(np.abs(existing)))
                 dur_s = existing.shape[0] / existing_sr
@@ -757,7 +882,10 @@ def main() -> int:
                 )
                 metrics_by_id[spec.clip_id] = (dur_s, lead_ms, peak_dbfs, tempo)
 
-            rows.append((f"{spec.clip_id}.wav", dur_s, spec.max_dur, lead_ms, peak_dbfs, tempo, spec.layer))
+            final_data, _ = sf.read(out_path, dtype="float32", always_2d=True)
+            rms = float(np.sqrt(np.mean(final_data * final_data)))
+            rms_dbfs = 20.0 * np.log10(max(rms, 1e-9))
+            rows.append((f"{spec.clip_id}.wav", dur_s, spec.max_dur, lead_ms, rms_dbfs, peak_dbfs, tempo, spec.layer))
             if dur_s > spec.max_dur + 1e-3:
                 raise RuntimeError(f"{spec.clip_id}.wav duration {dur_s:.3f}s exceeds cap {spec.max_dur:.3f}s")
             if lead_ms >= 10.0:
@@ -766,29 +894,35 @@ def main() -> int:
                 raise RuntimeError(f"{spec.clip_id}.wav peak {peak_dbfs:.2f} dBFS outside -1.0 dBFS target")
 
     print("\n=== KURO-NEKO VOICE BANK VERIFICATION (48000 Hz, 2ch Stereo, PCM_16) ===")
-    print(f"{'FILE':<28} | {'DUR(s)':>6} | {'CAP(s)':>6} | {'LEAD(ms)':>8} | {'PEAK(dBFS)':>10} | {'TEMPO':>5} | {'LAYER'}")
-    print("-" * 98)
-    for fname, dur_s, cap_s, lead_ms, peak_dbfs, tempo, layer in rows:
-        print(f"{fname:<28} | {dur_s:6.3f} | {cap_s:6.2f} | {lead_ms:8.2f} | {peak_dbfs:10.2f} | {tempo:5.2f} | {layer}")
+    print(f"{'FILE':<28} | {'DUR(s)':>6} | {'CAP(s)':>6} | {'LEAD(ms)':>8} | {'RMS(dBFS)':>9} | {'PEAK(dBFS)':>10} | {'TEMPO':>5} | {'LAYER'}")
+    print("-" * 110)
+    for fname, dur_s, cap_s, lead_ms, rms_dbfs, peak_dbfs, tempo, layer in rows:
+        print(f"{fname:<28} | {dur_s:6.3f} | {cap_s:6.2f} | {lead_ms:8.2f} | {rms_dbfs:9.2f} | {peak_dbfs:10.2f} | {tempo:5.2f} | {layer}")
 
     # Verify worst-case clutch KO + full-phrase winner callout fits inside --post-ko-secs 2.0.
     ko_clutch_dur = metrics_by_id["ko_clutch"][0]
-    worst_wins_id = max(
-        [c.clip_id for c in CLIPS if c.clip_id.endswith("_wins")],
-        key=lambda cid: metrics_by_id[cid][0],
-    )
+    wins_candidates = [c.clip_id for c in CLIPS if c.clip_id.endswith("_wins") or c.clip_id == "raiders_win"]
+    worst_wins_id = max(wins_candidates, key=lambda cid: metrics_by_id[cid][0])
     worst_wins_dur = metrics_by_id[worst_wins_id][0]
     combo_dur = ko_clutch_dur + 0.050 + worst_wins_dur
     print(f"\nWorst-case clutch combo: ko_clutch ({ko_clutch_dur:.3f}s) + 0.050s + {worst_wins_id} ({worst_wins_dur:.3f}s) = {combo_dur:.3f}s (budget <= 2.000s)")
     if combo_dur > 2.0:
         raise RuntimeError(f"Clutch combo {combo_dur:.3f}s exceeds 2.000s post-KO window!")
 
-    aud_dur = build_audition_wav(OUTPUT_DIR, AUDITION_PATH)
-    aud_info = sf.info(AUDITION_PATH)
-    print(
-        f"Built audition WAV: {AUDITION_PATH} ({aud_info.samplerate} Hz, {aud_info.channels} ch, "
-        f"{aud_info.subtype}, {aud_dur:.2f}s, {AUDITION_PATH.stat().st_size} bytes)"
-    )
+    if args.only_raid:
+        aud_dur = build_raid_audition_wav(OUTPUT_DIR, RAID_AUDITION_PATH)
+        aud_info = sf.info(RAID_AUDITION_PATH)
+        print(
+            f"Built Raid audition WAV: {RAID_AUDITION_PATH} ({aud_info.samplerate} Hz, {aud_info.channels} ch, "
+            f"{aud_info.subtype}, {aud_dur:.2f}s, {RAID_AUDITION_PATH.stat().st_size} bytes)"
+        )
+    else:
+        aud_dur = build_audition_wav(OUTPUT_DIR, AUDITION_PATH)
+        aud_info = sf.info(AUDITION_PATH)
+        print(
+            f"Built audition WAV: {AUDITION_PATH} ({aud_info.samplerate} Hz, {aud_info.channels} ch, "
+            f"{aud_info.subtype}, {aud_dur:.2f}s, {AUDITION_PATH.stat().st_size} bytes)"
+        )
     print(f"Total clips generated in {OUTPUT_DIR}: {len(rows)}")
     return 0
 

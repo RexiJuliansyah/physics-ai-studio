@@ -16,7 +16,7 @@ use sim_core::{
     RaidWaveConfig, compute_boss_wave_max_hp,
 };
 
-use crate::announcer::{AnnouncerTrack, INTRO_START_SAMPLES};
+use crate::announcer::{AnnouncerTrack, CHAMPION_START_SAMPLES, INTRO_START_SAMPLES};
 use crate::audio::SAMPLES_PER_TICK;
 use crate::camera::Camera2D;
 use crate::error::RenderError;
@@ -95,19 +95,43 @@ pub struct RaidFinaleSceneSpec<'a> {
     pub run: &'a BossRaidRun,
 }
 
+/// Resolves the exact 60 FPS frame count for `RaidIntroScene`, auto-extending cleanly if
+/// announcer clips (`boss_raid` + `<boss_weapon>`) run longer than [`RAID_INTRO_FRAMES`].
+#[must_use]
+pub fn resolve_raid_intro_frames(voice_bank_dir: Option<&Path>, boss_weapon_id: &str) -> u64 {
+    let Some(dir) = voice_bank_dir else {
+        return RAID_INTRO_FRAMES;
+    };
+    let seq_samples = AnnouncerTrack::measure_raid_intro_samples(dir, boss_weapon_id);
+    if seq_samples == 0 {
+        return RAID_INTRO_FRAMES;
+    }
+    let total_samples = INTRO_START_SAMPLES.saturating_add(seq_samples);
+    let speech_frames = u64::try_from(total_samples.div_ceil(SAMPLES_PER_TICK)).unwrap_or(0);
+    speech_frames
+        .saturating_add(RAID_SPOTLIGHT_TAIL_PAD_FRAMES)
+        .max(RAID_INTRO_FRAMES)
+}
+
 /// Resolves the exact 60 FPS frame count for `RaidSpotlightScene`, auto-extending cleanly if
-/// optional + existing announcer clips run longer than [`RAID_SPOTLIGHT_BASE_FRAMES`].
+/// optional + existing announcer clips (`final_wave` / `wave_{n}` / `<boss_weapon>`) run longer
+/// than [`RAID_SPOTLIGHT_BASE_FRAMES`].
 #[must_use]
 pub fn resolve_raid_spotlight_frames(
     voice_bank_dir: Option<&Path>,
     wave_index: usize,
+    total_waves: usize,
     boss_weapon_id: &str,
 ) -> u64 {
     let Some(dir) = voice_bank_dir else {
         return RAID_SPOTLIGHT_BASE_FRAMES;
     };
-    let seq_samples =
-        AnnouncerTrack::measure_raid_spotlight_samples(dir, wave_index, boss_weapon_id);
+    let seq_samples = AnnouncerTrack::measure_raid_spotlight_samples(
+        dir,
+        wave_index,
+        total_waves,
+        boss_weapon_id,
+    );
     if seq_samples == 0 {
         return RAID_SPOTLIGHT_BASE_FRAMES;
     }
@@ -118,7 +142,31 @@ pub fn resolve_raid_spotlight_frames(
         .max(RAID_SPOTLIGHT_BASE_FRAMES)
 }
 
-/// Exports a 16:9 `RaidIntroScene` (`4.0 s`) to a concat-safe MP4.
+/// Resolves the exact 60 FPS frame count for `RaidFinaleScene`, auto-extending cleanly if
+/// finale clips (`raid_cleared` + `boss_wins` + `champion` or `raiders_win`) run longer than
+/// [`RAID_FINALE_FRAMES`].
+#[must_use]
+pub fn resolve_raid_finale_frames(
+    voice_bank_dir: Option<&Path>,
+    boss_weapon_id: &str,
+    boss_cleared_all: bool,
+) -> u64 {
+    let Some(dir) = voice_bank_dir else {
+        return RAID_FINALE_FRAMES;
+    };
+    let seq_samples =
+        AnnouncerTrack::measure_raid_finale_samples(dir, boss_weapon_id, boss_cleared_all);
+    if seq_samples == 0 {
+        return RAID_FINALE_FRAMES;
+    }
+    let total_samples = CHAMPION_START_SAMPLES.saturating_add(seq_samples);
+    let speech_frames = u64::try_from(total_samples.div_ceil(SAMPLES_PER_TICK)).unwrap_or(0);
+    speech_frames
+        .saturating_add(RAID_SPOTLIGHT_TAIL_PAD_FRAMES)
+        .max(RAID_FINALE_FRAMES)
+}
+
+/// Exports a 16:9 `RaidIntroScene` (`4.0 s` minimum, auto-extended for voice bank) to MP4.
 ///
 /// # Errors
 /// Returns [`RenderError`] if aspect is not `16:9`, GPU readback fails, or `ffmpeg` fails.
@@ -129,10 +177,11 @@ pub fn export_raid_intro_scene_to_mp4(
     audio: &SceneAudioOptions,
     out_path: &Path,
 ) -> Result<SceneExportSummary, RenderError> {
+    let total_frames = resolve_raid_intro_frames(voice_bank_dir, &spec.config.boss_weapon_id);
     export_raid_intro_scene_to_mp4_with_frames(
         renderer,
         spec,
-        RAID_INTRO_FRAMES,
+        total_frames,
         voice_bank_dir,
         audio,
         out_path,
@@ -178,8 +227,12 @@ pub fn export_raid_spotlight_scene_to_mp4(
     audio: &SceneAudioOptions,
     out_path: &Path,
 ) -> Result<SceneExportSummary, RenderError> {
-    let total_frames =
-        resolve_raid_spotlight_frames(voice_bank_dir, spec.wave_index, &spec.config.boss_weapon_id);
+    let total_frames = resolve_raid_spotlight_frames(
+        voice_bank_dir,
+        spec.wave_index,
+        spec.config.waves.len(),
+        &spec.config.boss_weapon_id,
+    );
     export_raid_spotlight_scene_to_mp4_with_frames(
         renderer,
         spec,
@@ -208,6 +261,7 @@ pub fn export_raid_spotlight_scene_to_mp4_with_frames(
             dir,
             total_frames,
             spec.wave_index,
+            spec.config.waves.len(),
             &spec.config.boss_weapon_id,
         )
     });
@@ -272,7 +326,7 @@ pub fn export_raid_transition_scene_to_mp4_with_frames(
     )
 }
 
-/// Exports a 16:9 `RaidFinaleScene` (`5.0 s`) to a concat-safe MP4.
+/// Exports a 16:9 `RaidFinaleScene` (`5.0 s` minimum, auto-extended for voice bank) to MP4.
 ///
 /// # Errors
 /// Returns [`RenderError`] if aspect is not `16:9`, GPU fails, or `ffmpeg` fails.
@@ -283,10 +337,15 @@ pub fn export_raid_finale_scene_to_mp4(
     audio: &SceneAudioOptions,
     out_path: &Path,
 ) -> Result<SceneExportSummary, RenderError> {
+    let total_frames = resolve_raid_finale_frames(
+        voice_bank_dir,
+        &spec.run.boss_weapon_id,
+        spec.run.stats.boss_cleared_all,
+    );
     export_raid_finale_scene_to_mp4_with_frames(
         renderer,
         spec,
-        RAID_FINALE_FRAMES,
+        total_frames,
         voice_bank_dir,
         audio,
         out_path,

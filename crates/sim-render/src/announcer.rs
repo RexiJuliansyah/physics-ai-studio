@@ -41,6 +41,36 @@ pub const SPOTLIGHT_ROUND_GAP_SAMPLES: usize = 3_840;
 pub const CHAMPION_START_SAMPLES: usize = 12_000;
 /// Gap between `[champion_id].wav` and `champion.wav` in `ChampionScene`: `100 ms` at `48 kHz`.
 pub const CHAMPION_GAP_SAMPLES: usize = 4_800;
+/// Safe spacing (`120 ms` at `48 kHz`) kept between opening/KO cues and in-match `phase_two.wav`.
+pub const PHASE_TWO_SAFE_GAP_SAMPLES: usize = 5_760;
+/// Clearance window (`400 ms` at `48 kHz`: `320 ms` Mini-KO SFX + `80 ms` breathing gap) so
+/// `phase_two.wav` queues cleanly after any simultaneous mid-raid Mini-KO shatter.
+pub const PHASE_TWO_MINI_KO_CLEARANCE_SAMPLES: usize = 19_200;
+/// Minimum audible duration (`350 ms` at `48 kHz`) required to play `phase_two.wav` before KO;
+/// shorter remaining windows skip the cue cleanly instead of emitting a tiny clipped fragment.
+const PHASE_TWO_MIN_PLAY_SAMPLES: usize = 16_800;
+
+/// Complete list of all 18 Phase 6E Boss Raid announcer clip stems (`<id>.wav`).
+pub const BOSS_RAID_CLIP_IDS: [&str; 18] = [
+    "boss_raid",
+    "wave_1",
+    "wave_2",
+    "wave_3",
+    "wave_4",
+    "wave_5",
+    "wave_6",
+    "wave_7",
+    "wave_8",
+    "wave_9",
+    "wave_10",
+    "wave_11",
+    "wave_12",
+    "final_wave",
+    "phase_two",
+    "raid_cleared",
+    "boss_wins",
+    "raiders_win",
+];
 
 /// Controls which intro callout plays when a match segment begins.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -207,6 +237,12 @@ pub struct AnnouncerSpec {
     /// Optional Phase 6E Boss Raid winner clip stem (`"boss_wins"` or `"raiders_win"`),
     /// probed quietly via `load_clip_quiet` before falling back to existing `<winner>_wins.wav`.
     pub raid_winner_clip_id: Option<String>,
+    /// Optional 60 Hz output render frame index when the Raid Boss enters Phase 2 Enrage
+    /// (`SimEvent::Enraged`). Triggers optional `phase_two.wav` at most once per match.
+    pub phase_two_tick: Option<u64>,
+    /// Optional 60 Hz output render frame indices of mid-raid Mini-KO shatters so `phase_two.wav`
+    /// queues cleanly after any simultaneous Mini-KO SFX burst.
+    pub mini_ko_ticks: Vec<u64>,
 }
 
 /// Frame-exact 48 kHz stereo announcer audio buffer ready to write to WAV.
@@ -261,6 +297,19 @@ impl AnnouncerTrack {
         );
         clips_loaded += intro_loaded;
         truncated |= intro_truncated;
+
+        if let Some(phase_two_tick) = spec.phase_two_tick {
+            let (p2_loaded, p2_truncated) = mix_phase_two_cue(
+                voice_bank_dir,
+                spec,
+                phase_two_tick,
+                &mut samples,
+                total_sample_frames,
+                &mut active_windows,
+            );
+            clips_loaded += p2_loaded;
+            truncated |= p2_truncated;
+        }
 
         if let Some(ko_tick) = spec.ko_tick {
             let (ko_loaded, ko_truncated) = mix_ko_sequence(
@@ -409,60 +458,57 @@ impl AnnouncerTrack {
         }
     }
 
-    /// Assembles the `RaidIntroScene` announcer track using optional `boss_raid.wav` + existing
-    /// `<boss_weapon_id>.wav` + `champion.wav` fallback.
+    /// Measures the exact total stereo sample frames needed for a `RaidIntroScene` announcement.
+    #[must_use]
+    pub fn measure_raid_intro_samples(voice_bank_dir: &Path, boss_weapon_id: &str) -> usize {
+        let clips = raid_intro_clip_refs(voice_bank_dir, boss_weapon_id);
+        Self::measure_sequence_samples(voice_bank_dir, &clips)
+    }
+
+    /// Assembles the `RaidIntroScene` announcer track: plays `boss_raid.wav` + `<boss_weapon_id>.wav`
+    /// when `boss_raid.wav` is present, falling back to `<boss_weapon_id>.wav` + `champion.wav`.
     #[must_use]
     pub fn assemble_raid_intro(
         voice_bank_dir: &Path,
         total_frames: u64,
         boss_weapon_id: &str,
     ) -> Self {
-        let clips = [
-            AnnouncerClipRef {
-                primary_id: String::from("boss_raid"),
-                fallback_id: None,
-                gap_after_samples: SPOTLIGHT_ROUND_GAP_SAMPLES,
-            },
-            AnnouncerClipRef {
-                primary_id: boss_weapon_id.to_owned(),
-                fallback_id: None,
-                gap_after_samples: CHAMPION_GAP_SAMPLES,
-            },
-            AnnouncerClipRef {
-                primary_id: String::from("champion"),
-                fallback_id: None,
-                gap_after_samples: 0,
-            },
-        ];
+        let clips = raid_intro_clip_refs(voice_bank_dir, boss_weapon_id);
         Self::assemble_optional_sequence(voice_bank_dir, total_frames, INTRO_START_SAMPLES, &clips)
     }
 
     /// Measures the exact total stereo sample frames needed for a `RaidSpotlightScene` announcement.
     ///
-    /// Prioritizes optional Phase 6E clips (`wave_1..4.wav` + optional `boss_raid.wav`); when
-    /// neither exists on disk, falls back cleanly to `<boss_weapon_id>.wav` alone (never speaking
-    /// `versus` or an individual Raider name).
+    /// When `total_waves > 1 && wave_index + 1 == total_waves`, prioritizes `final_wave.wav`
+    /// (falling back to `wave_{n}.wav`, then `<boss_weapon_id>.wav`). For non-final waves,
+    /// prioritizes `wave_{n}.wav` (falling back to `<boss_weapon_id>.wav`), never speaking
+    /// `versus` or an individual Raider name.
     #[must_use]
     pub fn measure_raid_spotlight_samples(
         voice_bank_dir: &Path,
         wave_index: usize,
+        total_waves: usize,
         boss_weapon_id: &str,
     ) -> usize {
-        let clips = raid_spotlight_clip_refs(voice_bank_dir, wave_index, boss_weapon_id);
+        let clips =
+            raid_spotlight_clip_refs(voice_bank_dir, wave_index, total_waves, boss_weapon_id);
         Self::measure_sequence_samples(voice_bank_dir, &clips)
     }
 
     /// Assembles the `RaidSpotlightScene` announcer track starting at `t = 0.05 s`, prioritizing
-    /// optional Phase 6E clips (`wave_1..4.wav` + optional `boss_raid.wav`) and falling back cleanly
-    /// to `<boss_weapon_id>.wav` alone without ever speaking `versus` or an individual Raider name.
+    /// `final_wave.wav` on the closing wave (`total_waves > 1 && wave_index + 1 == total_waves`)
+    /// or `wave_{n}.wav` on earlier waves, and falling back cleanly to `<boss_weapon_id>.wav`
+    /// without ever speaking `versus` or an individual Raider name.
     #[must_use]
     pub fn assemble_raid_spotlight(
         voice_bank_dir: &Path,
         total_frames: u64,
         wave_index: usize,
+        total_waves: usize,
         boss_weapon_id: &str,
     ) -> Self {
-        let clips = raid_spotlight_clip_refs(voice_bank_dir, wave_index, boss_weapon_id);
+        let clips =
+            raid_spotlight_clip_refs(voice_bank_dir, wave_index, total_waves, boss_weapon_id);
         Self::assemble_optional_sequence(voice_bank_dir, total_frames, INTRO_START_SAMPLES, &clips)
     }
 
@@ -487,6 +533,17 @@ impl AnnouncerTrack {
         )
     }
 
+    /// Measures the exact total stereo sample frames needed for a `RaidFinaleScene` announcement.
+    #[must_use]
+    pub fn measure_raid_finale_samples(
+        voice_bank_dir: &Path,
+        boss_weapon_id: &str,
+        boss_cleared_all: bool,
+    ) -> usize {
+        let clips = raid_finale_clip_refs(boss_weapon_id, boss_cleared_all);
+        Self::measure_sequence_samples(voice_bank_dir, &clips)
+    }
+
     /// Assembles the `RaidFinaleScene` announcer track using optional `raid_cleared.wav` /
     /// `boss_wins.wav` / `raiders_win.wav` slots with clean fallback to existing clips
     /// (`<boss_weapon_id>_wins.wav`, `<boss_weapon_id>.wav` + `champion.wav`, or `ko.wav`).
@@ -497,31 +554,7 @@ impl AnnouncerTrack {
         boss_weapon_id: &str,
         boss_cleared_all: bool,
     ) -> Self {
-        let clips = if boss_cleared_all {
-            vec![
-                AnnouncerClipRef {
-                    primary_id: String::from("raid_cleared"),
-                    fallback_id: None,
-                    gap_after_samples: CHAMPION_GAP_SAMPLES,
-                },
-                AnnouncerClipRef {
-                    primary_id: String::from("boss_wins"),
-                    fallback_id: Some(format!("{boss_weapon_id}_wins")),
-                    gap_after_samples: CHAMPION_GAP_SAMPLES,
-                },
-                AnnouncerClipRef {
-                    primary_id: String::from("champion"),
-                    fallback_id: None,
-                    gap_after_samples: 0,
-                },
-            ]
-        } else {
-            vec![AnnouncerClipRef {
-                primary_id: String::from("raiders_win"),
-                fallback_id: Some(String::from("ko")),
-                gap_after_samples: 0,
-            }]
-        };
+        let clips = raid_finale_clip_refs(boss_weapon_id, boss_cleared_all);
         Self::assemble_optional_sequence(
             voice_bank_dir,
             total_frames,
@@ -654,36 +687,87 @@ impl AnnouncerTrack {
     }
 }
 
+fn raid_intro_clip_refs(voice_bank_dir: &Path, boss_weapon_id: &str) -> Vec<AnnouncerClipRef> {
+    if probe_clip_frames(voice_bank_dir, "boss_raid", None).is_some() {
+        vec![
+            AnnouncerClipRef {
+                primary_id: String::from("boss_raid"),
+                fallback_id: None,
+                gap_after_samples: SPOTLIGHT_ROUND_GAP_SAMPLES,
+            },
+            AnnouncerClipRef {
+                primary_id: boss_weapon_id.to_owned(),
+                fallback_id: None,
+                gap_after_samples: 0,
+            },
+        ]
+    } else {
+        vec![
+            AnnouncerClipRef {
+                primary_id: boss_weapon_id.to_owned(),
+                fallback_id: None,
+                gap_after_samples: CHAMPION_GAP_SAMPLES,
+            },
+            AnnouncerClipRef {
+                primary_id: String::from("champion"),
+                fallback_id: None,
+                gap_after_samples: 0,
+            },
+        ]
+    }
+}
+
+fn raid_finale_clip_refs(boss_weapon_id: &str, boss_cleared_all: bool) -> Vec<AnnouncerClipRef> {
+    if boss_cleared_all {
+        vec![
+            AnnouncerClipRef {
+                primary_id: String::from("raid_cleared"),
+                fallback_id: None,
+                gap_after_samples: CHAMPION_GAP_SAMPLES,
+            },
+            AnnouncerClipRef {
+                primary_id: String::from("boss_wins"),
+                fallback_id: Some(format!("{boss_weapon_id}_wins")),
+                gap_after_samples: CHAMPION_GAP_SAMPLES,
+            },
+            AnnouncerClipRef {
+                primary_id: String::from("champion"),
+                fallback_id: None,
+                gap_after_samples: 0,
+            },
+        ]
+    } else {
+        vec![AnnouncerClipRef {
+            primary_id: String::from("raiders_win"),
+            fallback_id: Some(String::from("ko")),
+            gap_after_samples: 0,
+        }]
+    }
+}
+
 fn raid_spotlight_clip_refs(
     voice_bank_dir: &Path,
     wave_index: usize,
+    total_waves: usize,
     boss_weapon_id: &str,
 ) -> Vec<AnnouncerClipRef> {
+    let is_final_wave = total_waves > 1 && wave_index + 1 == total_waves;
     let wave_id = raid_wave_clip_id(wave_index);
-    let has_wave = probe_clip_frames(voice_bank_dir, wave_id, None).is_some();
-    let has_boss_raid = probe_clip_frames(voice_bank_dir, "boss_raid", None).is_some();
 
-    if has_wave || has_boss_raid {
-        let mut clips = Vec::with_capacity(2);
-        if has_wave {
-            clips.push(AnnouncerClipRef {
-                primary_id: wave_id.to_owned(),
-                fallback_id: None,
-                gap_after_samples: if has_boss_raid {
-                    SPOTLIGHT_ROUND_GAP_SAMPLES
-                } else {
-                    0
-                },
-            });
-        }
-        if has_boss_raid {
-            clips.push(AnnouncerClipRef {
-                primary_id: String::from("boss_raid"),
-                fallback_id: None,
-                gap_after_samples: 0,
-            });
-        }
-        return clips;
+    if is_final_wave && probe_clip_frames(voice_bank_dir, "final_wave", None).is_some() {
+        return vec![AnnouncerClipRef {
+            primary_id: String::from("final_wave"),
+            fallback_id: None,
+            gap_after_samples: 0,
+        }];
+    }
+
+    if probe_clip_frames(voice_bank_dir, wave_id, None).is_some() {
+        return vec![AnnouncerClipRef {
+            primary_id: wave_id.to_owned(),
+            fallback_id: None,
+            gap_after_samples: 0,
+        }];
     }
 
     vec![AnnouncerClipRef {
@@ -785,6 +869,94 @@ fn mix_intro_sequence(
         }
     }
     (intro_clips.len(), truncated)
+}
+
+/// Mixes optional in-match `phase_two.wav` once when the Raid Boss enters Phase 2 Enrage,
+/// queueing cleanly after opening intro cues or simultaneous Mini-KO SFX bursts and never
+/// colliding with Final KO callouts.
+fn mix_phase_two_cue(
+    voice_bank_dir: &Path,
+    spec: &AnnouncerSpec,
+    phase_two_tick: u64,
+    samples: &mut [f32],
+    total_sample_frames: usize,
+    active_windows: &mut Vec<(usize, usize)>,
+) -> (usize, bool) {
+    let Some(mut clip) = load_clip_quiet(voice_bank_dir, "phase_two", None) else {
+        return (0, false);
+    };
+    let clip_frames = clip.len() / 2;
+    if clip_frames == 0 || total_sample_frames == 0 {
+        return (0, false);
+    }
+
+    let mut start = usize::try_from(phase_two_tick)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(SAMPLES_PER_TICK);
+
+    // 1. Never overlap opening intro callouts (`fight` / `hajime` / matchup).
+    if let Some(&(_, intro_end)) = active_windows.last() {
+        let intro_clear = intro_end.saturating_add(PHASE_TWO_SAFE_GAP_SAMPLES);
+        if start < intro_clear {
+            start = intro_clear;
+        }
+    }
+
+    // 2. Queue cleanly past any simultaneous Mini-KO shatter burst (including its 4-frame pre-shatter freeze).
+    let mut mini_ticks = spec.mini_ko_ticks.clone();
+    mini_ticks.sort_unstable();
+    let pre_shatter_guard = SAMPLES_PER_TICK.saturating_mul(5);
+    for mini_tick in mini_ticks {
+        let mini_start = usize::try_from(mini_tick)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(SAMPLES_PER_TICK);
+        let mini_clear = mini_start.saturating_add(PHASE_TWO_MINI_KO_CLEARANCE_SAMPLES);
+        if start.saturating_add(pre_shatter_guard) >= mini_start && start < mini_clear {
+            start = mini_clear;
+        }
+    }
+
+    if start >= total_sample_frames {
+        return (0, false);
+    }
+
+    // 3. Never overlap Final KO callout: leave `PHASE_TWO_SAFE_GAP_SAMPLES` breathing room before `ko_tick`.
+    let mut limit = total_sample_frames;
+    let mut bounded_by_ko = false;
+    if let Some(ko_tick) = spec.ko_tick {
+        let ko_start = usize::try_from(ko_tick)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(SAMPLES_PER_TICK);
+        let ko_limit = ko_start.saturating_sub(PHASE_TWO_SAFE_GAP_SAMPLES);
+        let min_req = clip_frames.min(PHASE_TWO_MIN_PLAY_SAMPLES);
+        if start.saturating_add(min_req) > ko_limit {
+            return (0, false);
+        }
+        if ko_limit < limit {
+            limit = ko_limit;
+            bounded_by_ko = true;
+        }
+    }
+
+    let available = limit.saturating_sub(start);
+    let play_frames = clip_frames.min(available);
+    if play_frames == 0 {
+        return (0, false);
+    }
+
+    let truncated_by_ko = bounded_by_ko && play_frames < clip_frames;
+    let truncated_by_track = !bounded_by_ko && play_frames < clip_frames;
+    if truncated_by_ko {
+        clip.truncate(play_frames.saturating_mul(2));
+        apply_tail_fade_out(&mut clip, play_frames, GENTLE_TAIL_FADE_OUT_SAMPLES);
+    }
+
+    let end_frame = start.saturating_add(play_frames).min(total_sample_frames);
+    if end_frame > start {
+        active_windows.push((start, end_frame));
+    }
+    let _ = mix_clip(samples, total_sample_frames, start, &clip);
+    (1, truncated_by_track)
 }
 
 fn build_ko_items(voice_bank_dir: &Path, spec: &AnnouncerSpec) -> Vec<(Vec<f32>, usize)> {
@@ -1438,7 +1610,7 @@ mod tests {
     #[test]
     fn raid_spotlight_audio_prioritizes_phase_6e_clips_and_never_speaks_versus_or_raider_on_fallback()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 1. Pre-6E voice bank (has boss, versus, and raiders, but no wave_N/boss_raid):
+        // 1. Pre-6E voice bank (has boss, versus, and raiders, but no wave_N/final_wave):
         //    must fall back cleanly to `<boss_weapon>.wav` ONLY — never `versus` or any Raider.
         let dir_pre6e = temp_voice_bank_dir("raid_spot_pre6e")?;
         write_test_clip(&dir_pre6e, "executioner_axe", 400, 0.6)?;
@@ -1447,13 +1619,13 @@ mod tests {
         let expected_boss_frames = (AUDIO_SAMPLE_RATE as usize) * 400 / 1000;
 
         let measured_pre6e =
-            AnnouncerTrack::measure_raid_spotlight_samples(&dir_pre6e, 3, "executioner_axe");
+            AnnouncerTrack::measure_raid_spotlight_samples(&dir_pre6e, 3, 6, "executioner_axe");
         assert_eq!(
             measured_pre6e, expected_boss_frames,
             "pre-6E fallback must measure ONLY <boss_weapon>.wav (never versus or raider)"
         );
         let track_pre6e =
-            AnnouncerTrack::assemble_raid_spotlight(&dir_pre6e, 180, 3, "executioner_axe");
+            AnnouncerTrack::assemble_raid_spotlight(&dir_pre6e, 180, 3, 6, "executioner_axe");
         assert_eq!(
             track_pre6e.clips_loaded(),
             1,
@@ -1468,39 +1640,51 @@ mod tests {
             )
         );
 
-        // 2. Full Phase 6E voice bank (`wave_4.wav` + `boss_raid.wav` present):
-        //    must prioritize `wave_4` + `boss_raid` and still never speak `versus` or a Raider.
+        // 2. Full Phase 6E voice bank (`wave_4.wav` + `final_wave.wav` + `boss_raid.wav` present):
+        //    non-final W4 on 6-Wave plays `wave_4` ONLY; closing W4 on 4-Wave plays `final_wave` ONLY.
         let dir_6e = temp_voice_bank_dir("raid_spot_6e")?;
         write_test_clip(&dir_6e, "wave_4", 300, 0.6)?;
+        write_test_clip(&dir_6e, "final_wave", 360, 0.6)?;
         write_test_clip(&dir_6e, "boss_raid", 350, 0.6)?;
         write_test_clip(&dir_6e, "executioner_axe", 400, 0.6)?;
         write_test_clip(&dir_6e, "versus", 250, 0.6)?;
         write_test_clip(&dir_6e, "demon_katana", 350, 0.6)?;
         let wave4_frames = (AUDIO_SAMPLE_RATE as usize) * 300 / 1000;
-        let boss_raid_frames = (AUDIO_SAMPLE_RATE as usize) * 350 / 1000;
+        let final_wave_frames = (AUDIO_SAMPLE_RATE as usize) * 360 / 1000;
 
-        let measured_6e =
-            AnnouncerTrack::measure_raid_spotlight_samples(&dir_6e, 3, "executioner_axe");
         assert_eq!(
-            measured_6e,
-            wave4_frames + SPOTLIGHT_ROUND_GAP_SAMPLES + boss_raid_frames,
-            "Phase 6E spotlight must prioritize wave_N + boss_raid"
+            AnnouncerTrack::measure_raid_spotlight_samples(&dir_6e, 3, 6, "executioner_axe"),
+            wave4_frames,
+            "non-final W4 on 6-Wave must select wave_4.wav"
         );
-        let track_6e = AnnouncerTrack::assemble_raid_spotlight(&dir_6e, 180, 3, "executioner_axe");
-        assert_eq!(track_6e.clips_loaded(), 2);
+        assert_eq!(
+            AnnouncerTrack::assemble_raid_spotlight(&dir_6e, 180, 3, 6, "executioner_axe")
+                .clips_loaded(),
+            1
+        );
+        assert_eq!(
+            AnnouncerTrack::measure_raid_spotlight_samples(&dir_6e, 3, 4, "executioner_axe"),
+            final_wave_frames,
+            "final W4 on 4-Wave must select final_wave.wav"
+        );
+        assert_eq!(
+            AnnouncerTrack::assemble_raid_spotlight(&dir_6e, 180, 3, 4, "executioner_axe")
+                .clips_loaded(),
+            1
+        );
 
-        // 3. Partial Phase 6E (`wave_2.wav` only, no `boss_raid.wav`): plays `wave_2` cleanly.
+        // 3. Partial Phase 6E (`wave_2.wav` only, no `final_wave.wav`): plays `wave_2` cleanly.
         let dir_partial = temp_voice_bank_dir("raid_spot_6e_partial")?;
         write_test_clip(&dir_partial, "wave_2", 280, 0.6)?;
         write_test_clip(&dir_partial, "executioner_axe", 400, 0.6)?;
         write_test_clip(&dir_partial, "versus", 250, 0.6)?;
         let wave2_frames = (AUDIO_SAMPLE_RATE as usize) * 280 / 1000;
         assert_eq!(
-            AnnouncerTrack::measure_raid_spotlight_samples(&dir_partial, 1, "executioner_axe"),
+            AnnouncerTrack::measure_raid_spotlight_samples(&dir_partial, 1, 2, "executioner_axe"),
             wave2_frames
         );
         assert_eq!(
-            AnnouncerTrack::assemble_raid_spotlight(&dir_partial, 180, 1, "executioner_axe")
+            AnnouncerTrack::assemble_raid_spotlight(&dir_partial, 180, 1, 2, "executioner_axe")
                 .clips_loaded(),
             1
         );

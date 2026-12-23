@@ -1185,6 +1185,7 @@ fn prepare_timeline_and_audio(
     let mut winner_id: Option<String> = None;
     let mut winner_hp_ratio: Option<f32> = None;
     let mut ko_tick: Option<u64> = None;
+    let mut boss_enrage_sim_tick: Option<u64> = None;
     let mut first_contact_tick: Option<u64> = None;
     let mut final_state_hash: Option<String> = None;
     let mut prev_snapshot = initial_snapshot.clone();
@@ -1206,6 +1207,18 @@ fn prepare_timeline_and_audio(
             })
         {
             first_contact_tick = Some(frame_idx);
+        }
+
+        if boss_enrage_sim_tick.is_none()
+            && snapshot.events.iter().any(|ev| match ev {
+                SimEvent::Enraged { runner_id, .. } => config.contestants.iter().any(|c| {
+                    c.id == *runner_id
+                        && (c.role == FighterRole::RaidBoss || c.team_id == Some(BOSS_TEAM_ID))
+                }),
+                _ => false,
+            })
+        {
+            boss_enrage_sim_tick = Some(frame_idx);
         }
 
         if remaining_tail.is_none() {
@@ -1390,6 +1403,24 @@ fn prepare_timeline_and_audio(
             options.pre_contact_lead_secs,
         );
         let output_ko_tick = timeline.ko_shatter_frame;
+        let phase_two_tick = boss_enrage_sim_tick
+            .and_then(|sim_idx| timeline.entry_for_sim_index(sim_idx))
+            .map(|entry| entry.start_render_frame);
+        let mini_ko_ticks: Vec<u64> = tick_records
+            .iter()
+            .filter_map(|rec| {
+                let entry = timeline.entry_for_sim_index(rec.sim_index)?;
+                if entry.is_mini_ko_split {
+                    Some(
+                        entry
+                            .start_render_frame
+                            .saturating_add(u64::from(entry.extra_holds)),
+                    )
+                } else {
+                    None
+                }
+            })
+            .collect();
         let spec = AnnouncerSpec {
             total_frames: output_frames,
             left_fallback_id: left_id
@@ -1409,6 +1440,8 @@ fn prepare_timeline_and_audio(
             ko_tick: output_ko_tick,
             intro_mode: effective_intro_mode,
             raid_winner_clip_id,
+            phase_two_tick,
+            mini_ko_ticks,
         };
         let (ko_mode, ann_fade_samples) = if options.post_ko_secs.is_some() {
             (MatchKoAnnouncer::FitWindow, GENTLE_TAIL_FADE_OUT_SAMPLES)
@@ -2284,6 +2317,108 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&vdir);
 
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_timeline_and_audio_triggers_phase_two_clip_once_on_boss_enrage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut raid_cfg = sim_core::BossRaidConfig {
+            title: String::from("Phase 2 Audio Test"),
+            raid_seed: 2026,
+            boss_weapon_id: String::from("executioner_axe"),
+            boss_base_overrides: sim_core::FighterOverride {
+                size_scale: Some(1.30),
+                role_hp_mult: Some(2.0),
+                enrage_hp_threshold: Some(0.99),
+                ..sim_core::FighterOverride::default()
+            },
+            raider_base_overrides: sim_core::FighterOverride::default(),
+            carry_over: sim_core::RaidCarryOverMode::ResetPerWave,
+            ultimates: true,
+            ultimate_mode: sim_core::UltimateMode::Signature,
+            physics: sim_core::PhysicsProfile::Bouncy,
+            arena: sim_core::ArenaPreset::ChamferedSquare,
+            waves: vec![sim_core::RaidWaveConfig {
+                label: String::from("W1"),
+                raider_weapon_ids: vec![String::from("demon_katana"), String::from("primal_spear")],
+                arena_scale: Some(1.0),
+                boss_overrides: None,
+                raider_overrides: None,
+                ..sim_core::RaidWaveConfig::default()
+            }],
+            seed_hunt: sim_core::SeedHuntParams::default(),
+            seed_overrides: BTreeMap::new(),
+        };
+        let match_cfg = sim_core::build_raid_wave_match(&raid_cfg, 0, 81_132, None, None)?;
+        let compiled = CompiledMatch::try_new(&match_cfg)?;
+
+        let vdir = std::env::temp_dir().join(format!(
+            "sim_render_export_phase_two_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&vdir);
+        fs::create_dir_all(&vdir)?;
+        let wav_spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        for (stem, amp) in [("fight", 6_000_i16), ("phase_two", 22_000_i16)] {
+            let mut w = hound::WavWriter::create(vdir.join(format!("{stem}.wav")), wav_spec)?;
+            for _ in 0..14_400 {
+                w.write_sample(amp)?;
+                w.write_sample(amp)?;
+            }
+            w.finalize()?;
+        }
+
+        let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, vdir.join("out.mp4"));
+        opts.enable_audio = false;
+        opts.voice_bank_dir = Some(vdir.clone());
+        opts.intro_announcer = MatchIntroAnnouncer::Disabled;
+
+        // With `enrage_hp_threshold = 0.99`, Boss crosses threshold on first hit -> `phase_two.wav`
+        // (amp ~0.67) must appear inside the generated announcer WAV.
+        let prepared = prepare_timeline_and_audio(&match_cfg, &compiled, 81_132, 360, &opts)?;
+        let ann_path = prepared
+            .announcer_guard
+            .as_ref()
+            .ok_or("expected announcer WAV guard")?
+            .path();
+        let reader = hound::WavReader::open(ann_path)?;
+        let mut peak = 0.0_f32;
+        for sample in reader.into_samples::<i16>() {
+            peak = peak.max((f32::from(sample?) / 32_768.0).abs());
+        }
+        assert!(
+            peak > 0.55,
+            "expected phase_two.wav (amp ~0.67) to be scheduled on Boss Enrage, got peak={peak}"
+        );
+
+        // Without enrage threshold, `phase_two.wav` must NOT trigger (pure silence with Disabled intro).
+        raid_cfg.boss_base_overrides.enrage_hp_threshold = None;
+        let match_no_enrage = sim_core::build_raid_wave_match(&raid_cfg, 0, 81_132, None, None)?;
+        let compiled_no = CompiledMatch::try_new(&match_no_enrage)?;
+        let prepared_no =
+            prepare_timeline_and_audio(&match_no_enrage, &compiled_no, 81_132, 360, &opts)?;
+        let ann_no_path = prepared_no
+            .announcer_guard
+            .as_ref()
+            .ok_or("expected announcer WAV guard")?
+            .path();
+        let reader_no = hound::WavReader::open(ann_no_path)?;
+        let mut peak_no = 0.0_f32;
+        for sample in reader_no.into_samples::<i16>() {
+            peak_no = peak_no.max((f32::from(sample?) / 32_768.0).abs());
+        }
+        assert!(
+            peak_no < 1e-4,
+            "without Enrage event, phase_two.wav must remain silent, got peak={peak_no}"
+        );
+
+        let _ = fs::remove_dir_all(&vdir);
         Ok(())
     }
 }

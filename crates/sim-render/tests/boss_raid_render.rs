@@ -650,15 +650,22 @@ fn raid_16x9_scenes_concat_and_ffprobe_zero_av_drift() -> TestResult {
         let intro_track = AnnouncerTrack::assemble_raid_intro(vdir, 240, "executioner_axe");
         assert!(
             intro_track.clips_loaded() >= 2,
-            "expected fallback `<boss> + champion` clips from existing voice_bank_kuro"
+            "expected `boss_raid + <boss>` (or fallback `<boss> + champion`) clips from voice_bank_kuro"
         );
-        let spot_track = AnnouncerTrack::assemble_raid_spotlight(vdir, 180, 3, "executioner_axe");
+        let spot_track = AnnouncerTrack::assemble_raid_spotlight(
+            vdir,
+            180,
+            3,
+            raid_cfg.waves.len(),
+            "executioner_axe",
+        );
         assert_eq!(
             spot_track.clips_loaded(),
             1,
-            "RaidSpotlightScene fallback on existing voice_bank_kuro must load only <boss>.wav"
+            "RaidSpotlightScene on voice_bank_kuro must load exactly 1 clip (`final_wave`/`wave_N`/`<boss>`)"
         );
-        let spot_frames = resolve_raid_spotlight_frames(Some(vdir), 0, "executioner_axe");
+        let spot_frames =
+            resolve_raid_spotlight_frames(Some(vdir), 0, raid_cfg.waves.len(), "executioner_axe");
         assert!(spot_frames >= 180);
     }
 
