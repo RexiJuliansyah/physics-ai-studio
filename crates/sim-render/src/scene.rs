@@ -3944,7 +3944,8 @@ fn draw_hud_raid_9x16(
     let alive_raiders = raiders.iter().filter(|r| !r.eliminated).count();
 
     // 0. Optional top banner above Boss HP bar (`y = 156..=192`).
-    if let Some(banner_text) = match_banner {
+    if let Some(raw_banner) = match_banner {
+        let banner_text = crate::clean_display_title(raw_banner, "CHAMPION BOSS RAID");
         let sx = 36.0_f32;
         let sw = w - 72.0;
         let sy = 156.0_f32;
@@ -4336,7 +4337,8 @@ fn draw_hud_raid_16x9(
     let alive_raiders = raiders.iter().filter(|r| !r.eliminated).count();
 
     // 0. Optional Wave Header Banner (`y = 0..=34`).
-    if let Some(banner_text) = match_banner {
+    if let Some(raw_banner) = match_banner {
+        let banner_text = crate::clean_display_title(raw_banner, "CHAMPION BOSS RAID");
         mesh.push_screen_rect(
             cam,
             0.0,
@@ -4628,7 +4630,8 @@ fn draw_hud_shorts_9x16(
     let is_colosseum = theme == RenderTheme::Colosseum;
 
     // 0. Optional top bronze-gold tournament plaque if `match_banner` is set.
-    if let Some(banner_text) = match_banner {
+    if let Some(raw_banner) = match_banner {
+        let banner_text = crate::clean_display_title(raw_banner, "COLOSSEUM DUEL");
         let strip_h = 34.0_f32;
         let strip_y = 156.0_f32;
         let strip_x = SHORTS_HUD_MARGIN_X;
@@ -5221,7 +5224,8 @@ fn draw_hud_widescreen_16x9(
     let is_tournament = theme == RenderTheme::Colosseum;
 
     let any_ultimate_enabled = snapshot.bodies.iter().any(|b| b.ultimate_enabled);
-    let banner_offset_y = if let Some(banner_text) = match_banner {
+    let banner_offset_y = if let Some(raw_banner) = match_banner {
+        let banner_text = crate::clean_display_title(raw_banner, "COLOSSEUM TOURNAMENT");
         let strip_h = 36.0_f32;
         mesh.push_screen_rect(cam, 0.0, 0.0, w, strip_h, BG_SANDSTONE_DARK);
         mesh.push_screen_rect(cam, 0.0, strip_h - 3.0, w, 3.0, GOLD_ACCENT);

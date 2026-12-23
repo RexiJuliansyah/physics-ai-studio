@@ -1,5 +1,6 @@
-//! Phase 1 CLI entry point for schema export, match validation, Seed Hunter, render, and tournament mode.
+//! Phase 1 CLI entry point for schema export, match validation, Seed Hunter, render, tournament, and Boss Raid mode.
 
+mod raid;
 mod tournament;
 
 use std::fs;
@@ -11,8 +12,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use sim_core::{
     ArenaConfig, ArenaPreset, DEFAULT_HUNT_MAX_DURATION_SECS, DEFAULT_HUNT_MIN_DURATION_SECS,
     FIXED_DT, HuntConfig, HuntReport, MatchConfig, PhysicsProfile, PrefabKind, WeaponArchetype,
-    arena_config_schema, arena_for_preset, build_duel_match_with_arena, hunt_seeds,
-    match_config_schema, starter_weapon_catalog, validate_match_config, weapon_config_schema,
+    arena_config_schema, arena_for_preset, boss_raid_config_schema, build_duel_match_with_arena,
+    hunt_seeds, match_config_schema, starter_weapon_catalog, validate_match_config,
+    weapon_config_schema,
 };
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
@@ -172,7 +174,7 @@ struct HuntCliArgs {
 enum Commands {
     /// List all 8 starter weapon IDs, display names, passives, and ultimates.
     Weapons,
-    /// Export AI-ready JSON Schema files for `ArenaConfig`, `WeaponConfig`, and `MatchConfig`.
+    /// Export AI-ready JSON Schema files for `ArenaConfig`, `WeaponConfig`, `MatchConfig`, and `BossRaidConfig`.
     Schema {
         /// Output directory where `.schema.json` files will be written.
         #[arg(long)]
@@ -335,6 +337,71 @@ enum Commands {
         #[arg(long = "shorts-hook-callout")]
         shorts_hook_callout: Option<String>,
     },
+    /// Run a Pattern A Champion Boss Raid (16:9 escalating multi-wave gauntlet + optional 9:16 Shorts).
+    Raid {
+        /// Path to the JSON `BossRaidConfig` file.
+        #[arg(long = "config")]
+        config: PathBuf,
+        /// Output directory where all segments, `shorts/`, `concat_list.txt`, `chapters.txt`, `results.json`, `manifest.json`, and `raid_final.mp4` are written.
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+        /// Optional voice-bank directory (`48 kHz` stereo `.wav` announcer clips).
+        #[arg(long = "voice-bank")]
+        voice_bank: Option<PathBuf>,
+        /// Optional background music file (`.mp3`, `.wav`, `.flac`, `.ogg`) mixed via FFmpeg.
+        #[arg(long = "bgm")]
+        bgm: Option<PathBuf>,
+        /// BGM gain in dB (default `-17.0`).
+        #[arg(long = "bgm-db", default_value_t = DEFAULT_BGM_DB, allow_hyphen_values = true)]
+        bgm_db: f32,
+        /// Procedural SFX gain in dB for wave match segments (default `-1.5`).
+        #[arg(long = "sfx-db", default_value_t = DEFAULT_SFX_DB, allow_hyphen_values = true)]
+        sfx_db: f32,
+        /// Announcer voice-bank gain in dB (default `0.0`).
+        #[arg(long = "announcer-db", default_value_t = DEFAULT_ANNOUNCER_DB, allow_hyphen_values = true)]
+        announcer_db: f32,
+        /// Disable `-14 LUFS` loudness normalization on wave match segments.
+        #[arg(long = "no-loudnorm", default_value_t = false)]
+        no_loudnorm: bool,
+        /// Skip valid existing `.mp4` segments (> 0 bytes & ffprobe-verified) after validating `results.json`.
+        #[arg(long = "resume", default_value_t = false)]
+        resume: bool,
+        /// Optional hard cap on simulation ticks per wave (useful for fast smoke tests).
+        #[arg(long = "max-ticks")]
+        max_ticks: Option<u64>,
+        /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
+        #[arg(long = "physics", value_enum)]
+        physics: Option<PhysicsArg>,
+        /// Arena geometry preset (`chamfered` or `decagon`; defaults to config `chamfered`).
+        #[arg(long = "arena", value_enum)]
+        arena: Option<ArenaArg>,
+        /// Optional fixed frame count override for non-match scenes (fast debug test harness).
+        #[arg(long = "scene-frames", hide = true)]
+        scene_frames: Option<u64>,
+        /// Also export standalone 9:16 Shorts per played wave into `<out-dir>/shorts/`.
+        #[arg(long = "export-shorts", default_value_t = false)]
+        export_shorts: bool,
+        /// Explicit 16:9 wave post-KO tail in seconds (defaults to 2.2 with a voice bank).
+        #[arg(long = "post-ko-secs", allow_hyphen_values = true)]
+        post_ko_secs: Option<f32>,
+        /// 9:16 Shorts post-KO tail in seconds (default 2.0).
+        #[arg(
+            long = "shorts-post-ko-secs",
+            default_value_t = 2.0,
+            allow_hyphen_values = true
+        )]
+        shorts_post_ko_secs: f32,
+        /// Retained lead before first combat contact in 9:16 Shorts (default 0.25 seconds).
+        #[arg(
+            long = "shorts-pre-contact-lead",
+            default_value_t = 0.25,
+            allow_hyphen_values = true
+        )]
+        shorts_pre_contact_lead: f32,
+        /// Optional override for the Shorts opening hook callout.
+        #[arg(long = "shorts-hook-callout")]
+        shorts_hook_callout: Option<String>,
+    },
 }
 
 #[allow(clippy::too_many_lines)]
@@ -427,6 +494,45 @@ fn main() -> Result<()> {
             shorts_pre_contact_lead,
             shorts_hook_callout,
         } => tournament::run_tournament_cli(&tournament::TournamentCliArgs {
+            config,
+            out_dir,
+            voice_bank,
+            bgm,
+            bgm_db,
+            sfx_db,
+            announcer_db,
+            loudnorm: !no_loudnorm,
+            resume,
+            max_ticks,
+            physics: physics.map(PhysicsArg::into_physics_profile),
+            arena: arena.map(ArenaArg::into_arena_preset),
+            scene_frames,
+            export_shorts,
+            post_ko_secs,
+            shorts_post_ko_secs,
+            shorts_pre_contact_lead,
+            shorts_hook_callout,
+        }),
+        Commands::Raid {
+            config,
+            out_dir,
+            voice_bank,
+            bgm,
+            bgm_db,
+            sfx_db,
+            announcer_db,
+            no_loudnorm,
+            resume,
+            max_ticks,
+            physics,
+            arena,
+            scene_frames,
+            export_shorts,
+            post_ko_secs,
+            shorts_post_ko_secs,
+            shorts_pre_contact_lead,
+            shorts_hook_callout,
+        } => raid::run_raid_cli(&raid::RaidCliArgs {
             config,
             out_dir,
             voice_bank,
@@ -563,6 +669,7 @@ fn run_schema_export(out_dir: &Path) -> Result<()> {
         ("arena_config.schema.json", arena_config_schema()),
         ("weapon_config.schema.json", weapon_config_schema()),
         ("match_config.schema.json", match_config_schema()),
+        ("boss_raid_config.schema.json", boss_raid_config_schema()),
     ];
 
     for (filename, schema) in schemas {

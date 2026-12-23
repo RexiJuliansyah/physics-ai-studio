@@ -1,0 +1,91 @@
+{
+  "title": "Champion Boss Raid: Executioner Axe",
+  "raid_seed": 202602,
+  "boss_weapon_id": "executioner_axe",
+  "boss_base_overrides": {
+    "size_scale": 1.45,
+    "role_hp_mult": 3.05,
+    "ult_gain_mult": 0.5,
+    "passive_scaling_mult": 0.55,
+    "damage_mult": 1.08,
+    "enrage_hp_threshold": 0.5,
+    "enrage_spin_mult": 1.1,
+    "enrage_ult_gain_mult": 1.15
+  },
+  "carry_over": {
+    "mode": "survival",
+    "heal_mode": {
+      "kind": "pct_missing_hp",
+      "pct": 0.3
+    },
+    "carry_ult_gauge": false,
+    "stop_on_boss_defeat": true
+  },
+  "ultimates": true,
+  "physics": "bouncy",
+  "arena": "chamfered_square",
+  "waves": [
+    {
+      "label": "W1",
+      "raider_weapon_ids": [
+        "colosseum_gladius",
+        "primal_spear"
+      ],
+      "arena_scale": 1.0,
+      "raider_overrides": {
+        "size_scale": 0.85,
+        "hp_size_alpha": 0.0
+      }
+    },
+    {
+      "label": "W2",
+      "raider_weapon_ids": [
+        "demon_katana",
+        "titan_bow"
+      ],
+      "arena_scale": 1.0,
+      "raider_overrides": {
+        "size_scale": 0.85,
+        "hp_size_alpha": 0.0
+      }
+    },
+    {
+      "label": "W3",
+      "raider_weapon_ids": [
+        "aegis_shield",
+        "arcane_wand",
+        "dragon_slayer"
+      ],
+      "arena_scale": 1.0,
+      "raider_overrides": {
+        "size_scale": 0.82,
+        "hp_size_alpha": 0.0
+      }
+    },
+    {
+      "label": "W4",
+      "raider_weapon_ids": [
+        "demon_katana",
+        "aegis_shield",
+        "titan_bow",
+        "arcane_wand"
+      ],
+      "arena_scale": 1.0,
+      "raider_overrides": {
+        "size_scale": 0.78,
+        "hp_size_alpha": 0.0
+      }
+    }
+  ],
+  "seed_hunt": {
+    "min_duration_secs": 22.0,
+    "max_duration_secs": 42.0,
+    "max_attempts": 32
+  },
+  "seed_overrides": {
+    "W1": 61049,
+    "W2": 62162,
+    "W3": 64079,
+    "W4": 64468
+  }
+}

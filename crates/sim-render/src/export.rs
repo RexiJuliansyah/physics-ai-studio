@@ -278,6 +278,31 @@ pub fn compute_pre_contact_start_tick(
     contact_tick.saturating_sub(lead_ticks)
 }
 
+/// Resolves the effective match opening announcer mode, guarding multi-fighter / Boss Raid
+/// matches so [`MatchIntroAnnouncer::Matchup`] never announces only a single Raider against
+/// the Boss (automatically downgrading to [`MatchIntroAnnouncer::FightOnly`], or
+/// [`MatchIntroAnnouncer::FightImmediate`] when `pre_contact_lead_secs` is active).
+///
+/// Standard 1v1 duels (`contestants.len() <= 2` and no [`FighterRole::RaidBoss`]) preserve
+/// `requested` unchanged (upgrading `Matchup` to `FightImmediate` only when
+/// `pre_contact_lead_secs` is set).
+#[must_use]
+pub fn resolve_effective_intro_announcer(
+    contestants: &[ContestantConfig],
+    requested: MatchIntroAnnouncer,
+    pre_contact_lead_secs: Option<f32>,
+) -> MatchIntroAnnouncer {
+    let is_multi_or_boss =
+        contestants.len() > 2 || contestants.iter().any(|c| c.role == FighterRole::RaidBoss);
+    match requested {
+        MatchIntroAnnouncer::Matchup if pre_contact_lead_secs.is_some() => {
+            MatchIntroAnnouncer::FightImmediate
+        }
+        MatchIntroAnnouncer::Matchup if is_multi_or_boss => MatchIntroAnnouncer::FightOnly,
+        other => other,
+    }
+}
+
 /// Computes the clamped smooth master tail fade-out duration in seconds when an explicit
 /// `post_ko_secs` override is set (`0.0` when disabled or when either bound is `<= 0.0`).
 #[must_use]
@@ -1359,13 +1384,11 @@ fn prepare_timeline_and_audio(
         } else {
             None
         };
-        let effective_intro_mode = if options.pre_contact_lead_secs.is_some()
-            && options.intro_announcer == MatchIntroAnnouncer::Matchup
-        {
-            MatchIntroAnnouncer::FightImmediate
-        } else {
-            options.intro_announcer
-        };
+        let effective_intro_mode = resolve_effective_intro_announcer(
+            &config.contestants,
+            options.intro_announcer,
+            options.pre_contact_lead_secs,
+        );
         let output_ko_tick = timeline.ko_shatter_frame;
         let spec = AnnouncerSpec {
             total_frames: output_frames,
@@ -2133,5 +2156,134 @@ mod tests {
             !filter_zero.contains("d=0.000000[aout]"),
             "fade must be skipped when post_ko_secs <= 0.0, got: {filter_zero}"
         );
+    }
+
+    #[test]
+    fn multi_fighter_intro_announcer_guard_downgrades_matchup_to_fight_only_without_affecting_1v1()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let duel = sim_core::build_duel_match(42, "executioner_axe", "aegis_shield")?;
+        assert_eq!(
+            resolve_effective_intro_announcer(
+                &duel.contestants,
+                MatchIntroAnnouncer::Matchup,
+                None
+            ),
+            MatchIntroAnnouncer::Matchup,
+            "1v1 Matchup must remain unchanged"
+        );
+        assert_eq!(
+            resolve_effective_intro_announcer(
+                &duel.contestants,
+                MatchIntroAnnouncer::Matchup,
+                Some(0.25)
+            ),
+            MatchIntroAnnouncer::FightImmediate,
+            "1v1 Shorts with pre_contact_lead must still upgrade Matchup to FightImmediate"
+        );
+
+        // Multi-fighter 1v3 (3+ contestants, even with Normal roles) must downgrade Matchup -> FightOnly.
+        let mut multi_normal = duel.contestants.clone();
+        let mut extra = duel.contestants[1].clone();
+        extra.id = String::from("raider_extra");
+        multi_normal.push(extra);
+        assert_eq!(
+            resolve_effective_intro_announcer(&multi_normal, MatchIntroAnnouncer::Matchup, None),
+            MatchIntroAnnouncer::FightOnly,
+            "multi-fighter (>2 contestants) Matchup must downgrade to FightOnly"
+        );
+
+        // Even a 2-fighter match with a RaidBoss role must downgrade Matchup -> FightOnly.
+        let mut boss_pair = duel.contestants.clone();
+        boss_pair[0].role = FighterRole::RaidBoss;
+        assert_eq!(
+            resolve_effective_intro_announcer(&boss_pair, MatchIntroAnnouncer::Matchup, None),
+            MatchIntroAnnouncer::FightOnly,
+            "RaidBoss Matchup must downgrade to FightOnly"
+        );
+        assert_eq!(
+            resolve_effective_intro_announcer(&boss_pair, MatchIntroAnnouncer::Matchup, Some(0.25)),
+            MatchIntroAnnouncer::FightImmediate,
+            "Raid Shorts with pre_contact_lead must use FightImmediate"
+        );
+        assert_eq!(
+            resolve_effective_intro_announcer(&boss_pair, MatchIntroAnnouncer::Disabled, None),
+            MatchIntroAnnouncer::Disabled,
+            "explicit Disabled mode must be preserved"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn multi_fighter_intro_announcer_guard_assembles_only_opening_fight_clip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let duel = sim_core::build_duel_match(42, "executioner_axe", "aegis_shield")?;
+        let mut multi_normal = duel.contestants.clone();
+        let mut extra = duel.contestants[1].clone();
+        extra.id = String::from("raider_extra");
+        multi_normal.push(extra);
+
+        let vdir = std::env::temp_dir().join(format!(
+            "sim_render_export_intro_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&vdir);
+        fs::create_dir_all(&vdir)?;
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        for stem in ["fight", "executioner_axe", "versus", "aegis_shield"] {
+            let mut w = hound::WavWriter::create(vdir.join(format!("{stem}.wav")), spec)?;
+            for _ in 0..4_800 {
+                w.write_sample(1_000_i16)?;
+                w.write_sample(1_000_i16)?;
+            }
+            w.finalize()?;
+        }
+
+        let duel_mode = resolve_effective_intro_announcer(
+            &duel.contestants,
+            MatchIntroAnnouncer::Matchup,
+            None,
+        );
+        let duel_track = AnnouncerTrack::assemble(
+            &vdir,
+            &AnnouncerSpec {
+                total_frames: 120,
+                left_id: Some(String::from("executioner_axe")),
+                right_id: Some(String::from("aegis_shield")),
+                intro_mode: duel_mode,
+                ..AnnouncerSpec::default()
+            },
+        );
+        assert_eq!(
+            duel_track.clips_loaded(),
+            3,
+            "1v1 Matchup must still play left + versus + right"
+        );
+
+        let raid_mode =
+            resolve_effective_intro_announcer(&multi_normal, MatchIntroAnnouncer::Matchup, None);
+        let raid_track = AnnouncerTrack::assemble(
+            &vdir,
+            &AnnouncerSpec {
+                total_frames: 120,
+                left_id: Some(String::from("executioner_axe")),
+                right_id: Some(String::from("aegis_shield")),
+                intro_mode: raid_mode,
+                ..AnnouncerSpec::default()
+            },
+        );
+        assert_eq!(
+            raid_track.clips_loaded(),
+            1,
+            "multi-fighter guarded Matchup must play only fight/hajime, never a single Raider name"
+        );
+        let _ = fs::remove_dir_all(&vdir);
+
+        Ok(())
     }
 }

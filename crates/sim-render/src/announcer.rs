@@ -428,30 +428,32 @@ impl AnnouncerTrack {
         Self::assemble_optional_sequence(voice_bank_dir, total_frames, INTRO_START_SAMPLES, &clips)
     }
 
-    /// Measures the exact total stereo sample frames needed for a `RaidSpotlightScene` announcement
-    /// (`[optional wave_N] + <boss_weapon_id> + versus + <lead_raider_id>`).
+    /// Measures the exact total stereo sample frames needed for a `RaidSpotlightScene` announcement.
+    ///
+    /// Prioritizes optional Phase 6E clips (`wave_1..4.wav` + optional `boss_raid.wav`); when
+    /// neither exists on disk, falls back cleanly to `<boss_weapon_id>.wav` alone (never speaking
+    /// `versus` or an individual Raider name).
     #[must_use]
     pub fn measure_raid_spotlight_samples(
         voice_bank_dir: &Path,
         wave_index: usize,
         boss_weapon_id: &str,
-        lead_raider_id: &str,
     ) -> usize {
-        let clips = raid_spotlight_clip_refs(wave_index, boss_weapon_id, lead_raider_id);
+        let clips = raid_spotlight_clip_refs(voice_bank_dir, wave_index, boss_weapon_id);
         Self::measure_sequence_samples(voice_bank_dir, &clips)
     }
 
-    /// Assembles the `RaidSpotlightScene` announcer track starting at `t = 0.05 s`, using optional
-    /// `wave_1..4.wav` when present and falling back cleanly to existing voice-bank clips.
+    /// Assembles the `RaidSpotlightScene` announcer track starting at `t = 0.05 s`, prioritizing
+    /// optional Phase 6E clips (`wave_1..4.wav` + optional `boss_raid.wav`) and falling back cleanly
+    /// to `<boss_weapon_id>.wav` alone without ever speaking `versus` or an individual Raider name.
     #[must_use]
     pub fn assemble_raid_spotlight(
         voice_bank_dir: &Path,
         total_frames: u64,
         wave_index: usize,
         boss_weapon_id: &str,
-        lead_raider_id: &str,
     ) -> Self {
-        let clips = raid_spotlight_clip_refs(wave_index, boss_weapon_id, lead_raider_id);
+        let clips = raid_spotlight_clip_refs(voice_bank_dir, wave_index, boss_weapon_id);
         Self::assemble_optional_sequence(voice_bank_dir, total_frames, INTRO_START_SAMPLES, &clips)
     }
 
@@ -644,32 +646,42 @@ impl AnnouncerTrack {
 }
 
 fn raid_spotlight_clip_refs(
+    voice_bank_dir: &Path,
     wave_index: usize,
     boss_weapon_id: &str,
-    lead_raider_id: &str,
-) -> [AnnouncerClipRef; 4] {
-    [
-        AnnouncerClipRef {
-            primary_id: raid_wave_clip_id(wave_index).to_owned(),
-            fallback_id: None,
-            gap_after_samples: SPOTLIGHT_ROUND_GAP_SAMPLES,
-        },
-        AnnouncerClipRef {
-            primary_id: boss_weapon_id.to_owned(),
-            fallback_id: None,
-            gap_after_samples: INTRO_GAP_SAMPLES,
-        },
-        AnnouncerClipRef {
-            primary_id: String::from("versus"),
-            fallback_id: None,
-            gap_after_samples: INTRO_GAP_SAMPLES,
-        },
-        AnnouncerClipRef {
-            primary_id: lead_raider_id.to_owned(),
-            fallback_id: None,
-            gap_after_samples: 0,
-        },
-    ]
+) -> Vec<AnnouncerClipRef> {
+    let wave_id = raid_wave_clip_id(wave_index);
+    let has_wave = probe_clip_frames(voice_bank_dir, wave_id, None).is_some();
+    let has_boss_raid = probe_clip_frames(voice_bank_dir, "boss_raid", None).is_some();
+
+    if has_wave || has_boss_raid {
+        let mut clips = Vec::with_capacity(2);
+        if has_wave {
+            clips.push(AnnouncerClipRef {
+                primary_id: wave_id.to_owned(),
+                fallback_id: None,
+                gap_after_samples: if has_boss_raid {
+                    SPOTLIGHT_ROUND_GAP_SAMPLES
+                } else {
+                    0
+                },
+            });
+        }
+        if has_boss_raid {
+            clips.push(AnnouncerClipRef {
+                primary_id: String::from("boss_raid"),
+                fallback_id: None,
+                gap_after_samples: 0,
+            });
+        }
+        return clips;
+    }
+
+    vec![AnnouncerClipRef {
+        primary_id: boss_weapon_id.to_owned(),
+        fallback_id: None,
+        gap_after_samples: 0,
+    }]
 }
 
 fn spotlight_clip_refs(
@@ -1411,6 +1423,82 @@ mod tests {
         assert_eq!(track.clips_loaded(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn raid_spotlight_audio_prioritizes_phase_6e_clips_and_never_speaks_versus_or_raider_on_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Pre-6E voice bank (has boss, versus, and raiders, but no wave_N/boss_raid):
+        //    must fall back cleanly to `<boss_weapon>.wav` ONLY — never `versus` or any Raider.
+        let dir_pre6e = temp_voice_bank_dir("raid_spot_pre6e")?;
+        write_test_clip(&dir_pre6e, "executioner_axe", 400, 0.6)?;
+        write_test_clip(&dir_pre6e, "versus", 250, 0.6)?;
+        write_test_clip(&dir_pre6e, "demon_katana", 350, 0.6)?;
+        let expected_boss_frames = (AUDIO_SAMPLE_RATE as usize) * 400 / 1000;
+
+        let measured_pre6e =
+            AnnouncerTrack::measure_raid_spotlight_samples(&dir_pre6e, 3, "executioner_axe");
+        assert_eq!(
+            measured_pre6e, expected_boss_frames,
+            "pre-6E fallback must measure ONLY <boss_weapon>.wav (never versus or raider)"
+        );
+        let track_pre6e =
+            AnnouncerTrack::assemble_raid_spotlight(&dir_pre6e, 180, 3, "executioner_axe");
+        assert_eq!(
+            track_pre6e.clips_loaded(),
+            1,
+            "pre-6E fallback must load exactly 1 clip (<boss_weapon>.wav)"
+        );
+        assert_eq!(track_pre6e.active_windows().len(), 1);
+        assert_eq!(
+            track_pre6e.active_windows()[0],
+            (
+                INTRO_START_SAMPLES,
+                INTRO_START_SAMPLES + expected_boss_frames
+            )
+        );
+
+        // 2. Full Phase 6E voice bank (`wave_4.wav` + `boss_raid.wav` present):
+        //    must prioritize `wave_4` + `boss_raid` and still never speak `versus` or a Raider.
+        let dir_6e = temp_voice_bank_dir("raid_spot_6e")?;
+        write_test_clip(&dir_6e, "wave_4", 300, 0.6)?;
+        write_test_clip(&dir_6e, "boss_raid", 350, 0.6)?;
+        write_test_clip(&dir_6e, "executioner_axe", 400, 0.6)?;
+        write_test_clip(&dir_6e, "versus", 250, 0.6)?;
+        write_test_clip(&dir_6e, "demon_katana", 350, 0.6)?;
+        let wave4_frames = (AUDIO_SAMPLE_RATE as usize) * 300 / 1000;
+        let boss_raid_frames = (AUDIO_SAMPLE_RATE as usize) * 350 / 1000;
+
+        let measured_6e =
+            AnnouncerTrack::measure_raid_spotlight_samples(&dir_6e, 3, "executioner_axe");
+        assert_eq!(
+            measured_6e,
+            wave4_frames + SPOTLIGHT_ROUND_GAP_SAMPLES + boss_raid_frames,
+            "Phase 6E spotlight must prioritize wave_N + boss_raid"
+        );
+        let track_6e = AnnouncerTrack::assemble_raid_spotlight(&dir_6e, 180, 3, "executioner_axe");
+        assert_eq!(track_6e.clips_loaded(), 2);
+
+        // 3. Partial Phase 6E (`wave_2.wav` only, no `boss_raid.wav`): plays `wave_2` cleanly.
+        let dir_partial = temp_voice_bank_dir("raid_spot_6e_partial")?;
+        write_test_clip(&dir_partial, "wave_2", 280, 0.6)?;
+        write_test_clip(&dir_partial, "executioner_axe", 400, 0.6)?;
+        write_test_clip(&dir_partial, "versus", 250, 0.6)?;
+        let wave2_frames = (AUDIO_SAMPLE_RATE as usize) * 280 / 1000;
+        assert_eq!(
+            AnnouncerTrack::measure_raid_spotlight_samples(&dir_partial, 1, "executioner_axe"),
+            wave2_frames
+        );
+        assert_eq!(
+            AnnouncerTrack::assemble_raid_spotlight(&dir_partial, 180, 1, "executioner_axe")
+                .clips_loaded(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir_pre6e);
+        let _ = fs::remove_dir_all(&dir_6e);
+        let _ = fs::remove_dir_all(&dir_partial);
         Ok(())
     }
 }

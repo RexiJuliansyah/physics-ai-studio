@@ -865,7 +865,7 @@ fn build_manifest_json(
     })
 }
 
-fn json_f64(value: f64) -> serde_json::Value {
+pub(crate) fn json_f64(value: f64) -> serde_json::Value {
     serde_json::Number::from_f64(value).map_or(serde_json::Value::Null, serde_json::Value::Number)
 }
 
@@ -1060,10 +1060,12 @@ fn build_match_banner_text(
             (GrandFinalFormat::Bo1, _) => String::from("GRAND FINAL"),
         },
     };
-    format!("{}  |  {round_part}", bracket.title.to_ascii_uppercase())
+    let clean_title = sim_render::clean_display_title(&bracket.title, "COLOSSEUM TOURNAMENT")
+        .to_ascii_uppercase();
+    format!("{clean_title}  |  {round_part}")
 }
 
-fn probe_resumable_mp4(path: &Path) -> Result<Option<f64>> {
+pub(crate) fn probe_resumable_mp4(path: &Path) -> Result<Option<f64>> {
     let Ok(meta) = fs::metadata(path) else {
         return Ok(None);
     };
@@ -1079,7 +1081,7 @@ fn probe_resumable_mp4(path: &Path) -> Result<Option<f64>> {
     }
 }
 
-fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     let file_name = dest
         .file_name()
         .map_or_else(|| "tmp".to_owned(), |n| n.to_string_lossy().into_owned());
@@ -1089,7 +1091,7 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     replace_file_atomic(&tmp, dest)
 }
 
-fn replace_file_atomic(tmp: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn replace_file_atomic(tmp: &Path, dest: &Path) -> Result<()> {
     if !dest.exists() {
         return fs::rename(tmp, dest).with_context(|| {
             format!(
@@ -1506,5 +1508,16 @@ mod tests {
             (wrapped_transition - 2.0).abs() < 1e-4,
             "got {wrapped_transition}"
         );
+    }
+
+    #[test]
+    fn match_banner_text_strips_season_prefix_from_legacy_titles() {
+        let bracket = dummy_bracket(GrandFinalFormat::Bo1, 1);
+        let banner = build_match_banner_text(&bracket, &bracket.matches[0], None);
+        assert!(
+            !banner.to_ascii_uppercase().contains("SEASON"),
+            "tournament match banner must not include SEASON prefix, got `{banner}`"
+        );
+        assert!(banner.contains("QUARTERFINAL 1"));
     }
 }

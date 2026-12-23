@@ -48,7 +48,7 @@ pub use export::{
     SHORT_TAIL_FADE_OUT_SECS, SceneAudioOptions, SceneExportSummary,
     compute_pre_contact_start_tick, compute_short_tail_fade_secs, concat_segments_to_mp4,
     export_custom_scene_to_mp4, export_match_to_mp4, export_match_to_mp4_with_renderer,
-    probe_media_av_duration_secs, probe_media_duration_secs,
+    probe_media_av_duration_secs, probe_media_duration_secs, resolve_effective_intro_announcer,
 };
 pub use fx::{FxState, OrbJitterState};
 pub use gpu::{OffscreenRenderer, align_to_copy_row};
@@ -195,6 +195,54 @@ impl RenderConfig {
     }
 }
 
+/// Strips a leading `"Season <N>"` prefix (case-insensitive) plus any following separators
+/// (`:`, `-`, `|`, `—`, `–`, `·`, `•`, or whitespace) from a display title.
+///
+/// Leaves titles without a `"Season <digit+>"` prefix untouched (e.g., `"Seasonal Arena Clash"`).
+/// Returns an empty slice when the input contains only a `"Season <N>"` label.
+#[must_use]
+pub fn strip_season_prefix(title: &str) -> &str {
+    let trimmed = title.trim();
+    let Some(prefix) = trimmed.get(..6) else {
+        return trimmed;
+    };
+    if !prefix.eq_ignore_ascii_case("season") {
+        return trimmed;
+    }
+    let after_kw = &trimmed[6..];
+    let after_ws = after_kw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digit_end = after_ws.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_end == 0 {
+        return trimmed;
+    }
+    let after_digits = &after_ws[digit_end..];
+    let is_sep = |c: char| {
+        c.is_ascii_whitespace()
+            || matches!(
+                c,
+                ':' | '-' | '|' | '\u{2014}' | '\u{2013}' | '\u{00B7}' | '\u{2022}'
+            )
+    };
+    if let Some(first_after) = after_digits.chars().next()
+        && !is_sep(first_after)
+    {
+        return trimmed;
+    }
+    after_digits.trim_start_matches(is_sep).trim_end()
+}
+
+/// Strips any leading `"Season <N>"` prefix from `title` and falls back to `fallback` when the
+/// cleaned title is empty.
+#[must_use]
+pub fn clean_display_title<'a>(title: &'a str, fallback: &'a str) -> &'a str {
+    let cleaned = strip_season_prefix(title);
+    if cleaned.is_empty() {
+        fallback
+    } else {
+        cleaned
+    }
+}
+
 /// Inspects a [`RenderSnapshot`] from `sim-core` and returns the count of finite, renderable bodies.
 #[must_use]
 pub fn validate_snapshot(snapshot: &RenderSnapshot) -> usize {
@@ -203,4 +251,64 @@ pub fn validate_snapshot(snapshot: &RenderSnapshot) -> usize {
         .iter()
         .filter(|body| body.position[0].is_finite() && body.position[1].is_finite())
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_season_prefix_removes_various_separators_cases_and_multidigit_numbers() {
+        assert_eq!(
+            strip_season_prefix("Season 2 Champion Boss Raid: Executioner Axe"),
+            "Champion Boss Raid: Executioner Axe"
+        );
+        assert_eq!(
+            strip_season_prefix("SEASON 2: COLOSSEUM TOURNAMENT"),
+            "COLOSSEUM TOURNAMENT"
+        );
+        assert_eq!(strip_season_prefix("Season 1 - Weapon Duel"), "Weapon Duel");
+        assert_eq!(
+            strip_season_prefix("season 12 | Grand Colosseum"),
+            "Grand Colosseum"
+        );
+        assert_eq!(
+            strip_season_prefix("Season 3 \u{2014} Iron Gauntlet"),
+            "Iron Gauntlet"
+        );
+        assert_eq!(
+            strip_season_prefix("Season 4 \u{00B7} Final Clash"),
+            "Final Clash"
+        );
+        assert_eq!(
+            strip_season_prefix("  Season 99:   Colosseum Clash  "),
+            "Colosseum Clash"
+        );
+        assert_eq!(strip_season_prefix("Season 2"), "");
+        assert_eq!(strip_season_prefix("SEASON 12 - "), "");
+        assert_eq!(
+            strip_season_prefix("Champion Boss Raid: Executioner Axe"),
+            "Champion Boss Raid: Executioner Axe"
+        );
+        assert_eq!(
+            strip_season_prefix("Seasonal Arena Clash"),
+            "Seasonal Arena Clash"
+        );
+    }
+
+    #[test]
+    fn clean_display_title_uses_fallback_when_stripped_title_is_empty() {
+        assert_eq!(
+            clean_display_title("Season 2", "COLOSSEUM TOURNAMENT"),
+            "COLOSSEUM TOURNAMENT"
+        );
+        assert_eq!(
+            clean_display_title("   ", "CHAMPION BOSS RAID"),
+            "CHAMPION BOSS RAID"
+        );
+        assert_eq!(
+            clean_display_title("Season 2: 8-Weapon Tournament", "COLOSSEUM TOURNAMENT"),
+            "8-Weapon Tournament"
+        );
+    }
 }

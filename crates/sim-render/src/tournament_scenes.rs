@@ -360,16 +360,22 @@ fn format_dmg_value(value: f32) -> String {
 }
 
 fn format_champion_heading(title: &str) -> String {
-    let upper = title.trim().to_ascii_uppercase();
+    let cleaned = crate::strip_season_prefix(title);
+    let upper = cleaned.to_ascii_uppercase();
+    if upper.is_empty() {
+        return String::from("COLOSSEUM CHAMPION");
+    }
     if let Some(prefix) = upper.strip_suffix("SHIP")
         && prefix.ends_with("CHAMPION")
     {
-        return prefix.to_owned();
+        return if prefix == "CHAMPION" {
+            String::from("COLOSSEUM CHAMPION")
+        } else {
+            prefix.to_owned()
+        };
     }
     if upper.contains("CHAMPION") {
         String::from("TOURNAMENT CHAMPION")
-    } else if upper.is_empty() {
-        String::from("SEASON 1 CHAMPION")
     } else {
         format!("{upper} CHAMPION")
     }
@@ -1045,7 +1051,8 @@ pub fn build_bracket_scene_mesh(
     };
 
     // Header strip (bold hammered gold title over dark warm sandstone).
-    let title_upper = bracket.title.to_ascii_uppercase();
+    let title_upper =
+        crate::clean_display_title(&bracket.title, "COLOSSEUM TOURNAMENT").to_ascii_uppercase();
     let title_px = MeshBuilder::fit_screen_text_size(&title_upper, 1360.0, 6.2);
     mesh.push_screen_text_centered(
         cam,
@@ -2037,7 +2044,8 @@ pub fn build_spotlight_scene_mesh(
     );
 
     // Top bronze-gold championship plaque & bold round sub-header.
-    let title_upper = spec.title.to_ascii_uppercase();
+    let title_upper =
+        crate::clean_display_title(spec.title, "COLOSSEUM TOURNAMENT").to_ascii_uppercase();
     let title_px = MeshBuilder::fit_screen_text_size(&title_upper, 1180.0, 3.6);
     let plaque_w = (MeshBuilder::screen_text_width(&title_upper, title_px) + 56.0).min(1260.0);
     let plaque_x = (w - plaque_w) * 0.5;
@@ -3045,5 +3053,29 @@ mod tests {
                 "unexpected Season 2 passive subtitle for {id}"
             );
         }
+    }
+
+    #[test]
+    fn champion_heading_never_emits_season_label() {
+        for input in [
+            "",
+            "Season 1",
+            "Season 2",
+            "Season 1 Championship",
+            "SEASON 2: 8-WEAPON COLOSSEUM TOURNAMENT",
+            "Colosseum Championship",
+        ] {
+            let heading = format_champion_heading(input);
+            assert!(
+                !heading.to_ascii_uppercase().contains("SEASON"),
+                "champion heading for `{input}` must not contain SEASON, got `{heading}`"
+            );
+            assert_ne!(heading, "");
+        }
+        assert_eq!(format_champion_heading(""), "COLOSSEUM CHAMPION");
+        assert_eq!(
+            format_champion_heading("SEASON 2: 8-WEAPON COLOSSEUM TOURNAMENT"),
+            "8-WEAPON COLOSSEUM TOURNAMENT CHAMPION"
+        );
     }
 }

@@ -34,8 +34,9 @@ use sim_render::{
     AnnouncerTrack, ArenaInteriorBounds, AspectRatio, AudioTrack, Camera2D, FxState,
     OffscreenRenderer, RaidFinaleSceneSpec, RaidIntroSceneSpec, RaidSpotlightSceneSpec,
     RaidTransitionSceneSpec, RenderConfig, RenderTheme, SceneAudioOptions, SfxKind,
-    WinnerFollowThrough, concat_segments_to_mp4, export_raid_finale_scene_to_mp4_with_frames,
-    export_raid_intro_scene_to_mp4_with_frames, export_raid_spotlight_scene_to_mp4_with_frames,
+    WinnerFollowThrough, build_raid_spotlight_scene_mesh, concat_segments_to_mp4,
+    export_raid_finale_scene_to_mp4_with_frames, export_raid_intro_scene_to_mp4_with_frames,
+    export_raid_spotlight_scene_to_mp4_with_frames,
     export_raid_transition_scene_to_mp4_with_frames, is_raid_layout, procedural_sfx::synthesize,
     resolve_raid_spotlight_frames,
 };
@@ -459,6 +460,20 @@ fn arrow_glyphs_render_non_blank_and_four_clone_hues_stay_widely_separated() -> 
         "`<` glyph must emit visible triangles"
     );
 
+    let mut apostrophe_mesh = MeshBuilder::default();
+    apostrophe_mesh.push_screen_text(cam, "'", 100.0, 100.0, 4.0, ON_SURFACE, None);
+    assert!(
+        apostrophe_mesh.index_count() > 0,
+        "`'` apostrophe glyph must emit visible triangles for `RAIDERS KO'D`"
+    );
+
+    let mut bullet_mesh = MeshBuilder::default();
+    bullet_mesh.push_screen_text(cam, "\u{2022}", 100.0, 100.0, 4.0, ON_SURFACE, None);
+    assert!(
+        bullet_mesh.index_count() > 0,
+        "`•` bullet glyph must emit visible triangles for spotlight stat labels"
+    );
+
     // Verify 4 identical FFA (`FighterRole::Normal`) clones spread evenly (~90 deg apart).
     let katana = starter_weapon_catalog()
         .into_iter()
@@ -627,8 +642,13 @@ fn raid_16x9_scenes_concat_and_ffprobe_zero_av_drift() -> TestResult {
             intro_track.clips_loaded() >= 2,
             "expected fallback `<boss> + champion` clips from existing voice_bank_kuro"
         );
-        let spot_frames =
-            resolve_raid_spotlight_frames(Some(vdir), 0, "executioner_axe", "colosseum_gladius");
+        let spot_track = AnnouncerTrack::assemble_raid_spotlight(vdir, 180, 3, "executioner_axe");
+        assert_eq!(
+            spot_track.clips_loaded(),
+            1,
+            "RaidSpotlightScene fallback on existing voice_bank_kuro must load only <boss>.wav"
+        );
+        let spot_frames = resolve_raid_spotlight_frames(Some(vdir), 0, "executioner_axe");
         assert!(spot_frames >= 180);
     }
 
@@ -1170,5 +1190,65 @@ fn uniform_raider_squad_palettes_differ_across_1v2_1v3_1v4_and_respect_boss_hue_
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn raid_spotlight_renders_1v2_1v3_and_1v4_with_distinct_squad_banners_and_boss_ribbon() -> TestResult
+{
+    let mut cfg = preset_s7_boss_raid_config();
+    cfg.boss_base_overrides.size_scale = Some(sim_core::DEFAULT_BOSS_SIZE_SCALE);
+    cfg.boss_base_overrides.role_hp_mult = Some(3.05);
+    for wave in &mut cfg.waves {
+        wave.arena_scale = Some(1.00);
+        wave.raider_overrides = Some(sim_core::default_raider_override_for_squad(
+            wave.raider_weapon_ids.len(),
+        ));
+    }
+
+    let mut renderer = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Widescreen16x9).with_theme(RenderTheme::Colosseum),
+    )?;
+
+    let mut squad_banner_rgb: Vec<[u8; 3]> = Vec::new();
+    for &wave_index in &[0_usize, 2, 3] {
+        let spec = RaidSpotlightSceneSpec {
+            config: &cfg,
+            wave_index,
+            boss_hp_start: 620.0,
+            boss_max_hp: 1108.0,
+        };
+        let rgba = renderer.render_custom_frame(|mesh, cam| {
+            build_raid_spotlight_scene_mesh(mesh, cam, &spec, 120, 180);
+        })?;
+        assert_eq!(rgba.len(), 1920 * 1080 * 4);
+
+        // Sample inside the full-width crimson Boss Header Ribbon (`x = 120, y = 200`, clear of text).
+        let boss_off = (200 * 1920 + 120) * 4;
+        let boss_rgb = [rgba[boss_off], rgba[boss_off + 1], rgba[boss_off + 2]];
+        assert!(
+            boss_rgb[0] > boss_rgb[1].saturating_add(40)
+                && boss_rgb[0] > boss_rgb[2].saturating_add(40),
+            "Boss spotlight top header ribbon must be crimson-dominant, got RGB {boss_rgb:?} for wave {wave_index}"
+        );
+
+        // Sample inside the full-width Raider Squad Header Banner (`x = 1580, y = 200`, clear of text/chip).
+        let squad_off = (200 * 1920 + 1580) * 4;
+        let squad_rgb = [rgba[squad_off], rgba[squad_off + 1], rgba[squad_off + 2]];
+        squad_banner_rgb.push(squad_rgb);
+    }
+
+    assert_ne!(
+        squad_banner_rgb[0], squad_banner_rgb[1],
+        "1v2 Cobalt and 1v3 Emerald spotlight squad banners must have distinct colors"
+    );
+    assert_ne!(
+        squad_banner_rgb[1], squad_banner_rgb[2],
+        "1v3 Emerald and 1v4 Amethyst spotlight squad banners must have distinct colors"
+    );
+    assert_ne!(
+        squad_banner_rgb[0], squad_banner_rgb[2],
+        "1v2 Cobalt and 1v4 Amethyst spotlight squad banners must have distinct colors"
+    );
     Ok(())
 }
