@@ -67,13 +67,14 @@ pub use procedural_sfx::{MasterBus, SfxKind, SfxParams};
 pub use raid_scenes::{
     RAID_FINALE_FRAMES, RAID_INTRO_FRAMES, RAID_SPOTLIGHT_BASE_FRAMES,
     RAID_SPOTLIGHT_TAIL_PAD_FRAMES, RAID_TRANSITION_FRAMES, RaidFinaleSceneSpec,
-    RaidIntroSceneSpec, RaidSpotlightSceneSpec, RaidTransitionSceneSpec,
-    build_raid_finale_scene_mesh, build_raid_intro_scene_mesh, build_raid_spotlight_scene_mesh,
-    build_raid_transition_scene_mesh, export_raid_finale_scene_to_mp4,
-    export_raid_finale_scene_to_mp4_with_frames, export_raid_intro_scene_to_mp4,
-    export_raid_intro_scene_to_mp4_with_frames, export_raid_spotlight_scene_to_mp4,
-    export_raid_spotlight_scene_to_mp4_with_frames, export_raid_transition_scene_to_mp4,
-    export_raid_transition_scene_to_mp4_with_frames, resolve_raid_spotlight_frames,
+    RaidIntroSceneSpec, RaidIntroViewModel, RaidIntroWaveLayout, RaidSpotlightSceneSpec,
+    RaidTransitionSceneSpec, build_raid_finale_scene_mesh, build_raid_intro_scene_mesh,
+    build_raid_intro_view_model, build_raid_spotlight_scene_mesh, build_raid_transition_scene_mesh,
+    export_raid_finale_scene_to_mp4, export_raid_finale_scene_to_mp4_with_frames,
+    export_raid_intro_scene_to_mp4, export_raid_intro_scene_to_mp4_with_frames,
+    export_raid_spotlight_scene_to_mp4, export_raid_spotlight_scene_to_mp4_with_frames,
+    export_raid_transition_scene_to_mp4, export_raid_transition_scene_to_mp4_with_frames,
+    resolve_raid_spotlight_frames,
 };
 pub use scene::{
     DEFAULT_HOOK_CALLOUT_DURATION_SECS, HOOK_CALLOUT_FADE_OUT_SECS, HookCalloutOverlay,

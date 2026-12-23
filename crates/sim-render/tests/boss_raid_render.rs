@@ -34,7 +34,8 @@ use sim_render::{
     AnnouncerTrack, ArenaInteriorBounds, AspectRatio, AudioTrack, Camera2D, FxState,
     OffscreenRenderer, RaidFinaleSceneSpec, RaidIntroSceneSpec, RaidSpotlightSceneSpec,
     RaidTransitionSceneSpec, RenderConfig, RenderTheme, SceneAudioOptions, SfxKind,
-    WinnerFollowThrough, build_raid_spotlight_scene_mesh, concat_segments_to_mp4,
+    WinnerFollowThrough, build_raid_intro_scene_mesh, build_raid_intro_view_model,
+    build_raid_spotlight_scene_mesh, concat_segments_to_mp4,
     export_raid_finale_scene_to_mp4_with_frames, export_raid_intro_scene_to_mp4_with_frames,
     export_raid_spotlight_scene_to_mp4_with_frames,
     export_raid_transition_scene_to_mp4_with_frames, is_raid_layout, procedural_sfx::synthesize,
@@ -1249,6 +1250,166 @@ fn raid_spotlight_renders_1v2_1v3_and_1v4_with_distinct_squad_banners_and_boss_r
     assert_ne!(
         squad_banner_rgb[0], squad_banner_rgb[2],
         "1v2 Cobalt and 1v4 Amethyst spotlight squad banners must have distinct colors"
+    );
+    Ok(())
+}
+
+#[test]
+fn raid_intro_view_model_omits_arena_and_season_avoids_duplicate_subtitle_and_wraps_4_wave_rosters()
+{
+    let mut cfg = preset_s7_boss_raid_config();
+    cfg.boss_base_overrides.size_scale = Some(sim_core::DEFAULT_BOSS_SIZE_SCALE);
+    cfg.boss_base_overrides.role_hp_mult = Some(3.05);
+    for wave in &mut cfg.waves {
+        wave.arena_scale = Some(1.00);
+        wave.raider_overrides = Some(sim_core::default_raider_override_for_squad(
+            wave.raider_weapon_ids.len(),
+        ));
+    }
+
+    let vm = build_raid_intro_view_model(&cfg);
+    let all_texts = vm.all_texts();
+
+    for txt in &all_texts {
+        let upper = txt.to_ascii_uppercase();
+        assert!(
+            !upper.contains("ARENA "),
+            "RaidIntroScene must never display technical `ARENA ` text, found `{txt}`"
+        );
+        assert!(
+            !upper.contains("SEASON"),
+            "RaidIntroScene must strip `SEASON` prefixes via clean_display_title, found `{txt}`"
+        );
+    }
+
+    // Header rule subtitle must appear once (never duplicated at the bottom of the Boss card).
+    let subtitle_hits = all_texts
+        .iter()
+        .filter(|t| t.as_str() == vm.header_subtitle)
+        .count();
+    assert_eq!(
+        subtitle_hits, 1,
+        "header subtitle `{}` must not be duplicated elsewhere on RaidIntroScene",
+        vm.header_subtitle
+    );
+    assert!(
+        all_texts
+            .iter()
+            .filter(|t| t.contains("BETWEEN WAVES") || t.contains("BETWEEN-WAVE"))
+            .count()
+            == 1,
+        "carry-over rule summary must only appear once in the top header"
+    );
+
+    assert_eq!(vm.waves.len(), 4, "expected 4 waves in gauntlet view model");
+    assert_eq!(vm.gauntlet_range_chip, "1V2 -> 1V4");
+    assert_eq!(vm.waves[0].roster_lines.len(), 1, "1v2 W1 fits on 1 row");
+    assert_eq!(vm.waves[1].roster_lines.len(), 1, "1v2 W2 fits on 1 row");
+    assert_eq!(vm.waves[2].roster_lines.len(), 2, "1v3 W3 wraps to 2 rows");
+    assert_eq!(vm.waves[3].roster_lines.len(), 2, "1v4 W4 wraps to 2 rows");
+
+    for (idx, wave) in vm.waves.iter().enumerate() {
+        assert!(
+            wave.total_hp_label.starts_with("TOTAL ") && wave.total_hp_label.ends_with(" HP"),
+            "wave {} must display `TOTAL <sum> HP`, got `{}`",
+            idx + 1,
+            wave.total_hp_label
+        );
+        assert_eq!(
+            wave.is_final_wave,
+            idx == 3,
+            "only final wave W4 should carry FINAL WAVE badge"
+        );
+        for line in &wave.roster_lines {
+            assert!(
+                !line.contains('+'),
+                "wave {} roster line must use crisp bullet separator instead of `+`: `{line}`",
+                idx + 1
+            );
+        }
+    }
+
+    // 1v2 (W1), 1v3 (W3), and 1v4 (W4) must use 3 mutually distinct squad palettes.
+    assert_ne!(vm.waves[0].squad_palette, vm.waves[2].squad_palette);
+    assert_ne!(vm.waves[2].squad_palette, vm.waves[3].squad_palette);
+    assert_ne!(vm.waves[0].squad_palette, vm.waves[3].squad_palette);
+
+    // Verify ResetPerWave mode also produces clean evergreen header text without duplication.
+    let mut reset_cfg = cfg;
+    reset_cfg.carry_over = RaidCarryOverMode::ResetPerWave;
+    let reset_vm = build_raid_intro_view_model(&reset_cfg);
+    assert!(reset_vm.header_subtitle.contains("RESET PER WAVE"));
+    for txt in reset_vm.all_texts() {
+        let upper = txt.to_ascii_uppercase();
+        assert!(!upper.contains("ARENA "));
+        assert!(!upper.contains("SEASON"));
+    }
+}
+
+#[test]
+fn raid_intro_renders_4_waves_with_boss_ribbon_and_distinct_squad_stripes() -> TestResult {
+    let mut cfg = preset_s7_boss_raid_config();
+    cfg.boss_base_overrides.size_scale = Some(sim_core::DEFAULT_BOSS_SIZE_SCALE);
+    cfg.boss_base_overrides.role_hp_mult = Some(3.05);
+    for wave in &mut cfg.waves {
+        wave.arena_scale = Some(1.00);
+        wave.raider_overrides = Some(sim_core::default_raider_override_for_squad(
+            wave.raider_weapon_ids.len(),
+        ));
+    }
+
+    let mut renderer = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Widescreen16x9).with_theme(RenderTheme::Colosseum),
+    )?;
+    let spec = RaidIntroSceneSpec { config: &cfg };
+
+    // Verify entrance, mid-reveal, and settled frames all render cleanly without panics.
+    for frame in [0_u64, 60, 210] {
+        let rgba = renderer.render_custom_frame(|mesh, cam| {
+            build_raid_intro_scene_mesh(mesh, cam, &spec, frame, 240);
+        })?;
+        assert_eq!(rgba.len(), 1920 * 1080 * 4);
+    }
+
+    let settled = renderer.render_custom_frame(|mesh, cam| {
+        build_raid_intro_scene_mesh(mesh, cam, &spec, 210, 240);
+    })?;
+
+    // 1. Sample left Champion Raid Boss full-width crimson ribbon (`x = 120, y = 200`).
+    let boss_off = (200 * 1920 + 120) * 4;
+    let boss_rgb = [
+        settled[boss_off],
+        settled[boss_off + 1],
+        settled[boss_off + 2],
+    ];
+    assert!(
+        boss_rgb[0] > boss_rgb[1].saturating_add(40)
+            && boss_rgb[0] > boss_rgb[2].saturating_add(40),
+        "RaidIntroScene Boss top header ribbon must be crimson-dominant, got RGB {boss_rgb:?}"
+    );
+
+    // 2. Sample left squad accent stripes inside each of the 4 wave cards (W1=Cobalt, W3=Emerald, W4=Amethyst).
+    // Right panel starts at x = 852, wave cards start at wx = 880, inner accent bar spans x = 883..893.
+    // list_top = 266, row_h = 163, card_gap = 28 -> wave card vertical centers at 347, 538, 729, 920.
+    let sample_stripe = |y: usize| -> [u8; 3] {
+        let off = (y * 1920 + 886) * 4;
+        [settled[off], settled[off + 1], settled[off + 2]]
+    };
+    let w1_rgb = sample_stripe(347);
+    let w3_rgb = sample_stripe(729);
+    let w4_rgb = sample_stripe(920);
+
+    assert_ne!(
+        w1_rgb, w3_rgb,
+        "W1 (1v2 Cobalt) and W3 (1v3 Emerald) accent stripes must differ: {w1_rgb:?} vs {w3_rgb:?}"
+    );
+    assert_ne!(
+        w3_rgb, w4_rgb,
+        "W3 (1v3 Emerald) and W4 (1v4 Amethyst) accent stripes must differ: {w3_rgb:?} vs {w4_rgb:?}"
+    );
+    assert_ne!(
+        w1_rgb, w4_rgb,
+        "W1 (1v2 Cobalt) and W4 (1v4 Amethyst) accent stripes must differ: {w1_rgb:?} vs {w4_rgb:?}"
     );
     Ok(())
 }
