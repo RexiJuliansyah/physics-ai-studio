@@ -714,3 +714,50 @@ fn cli_arena_flag_defaults_to_chamfered_and_supports_decagon() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn hardening_script_path_is_relative_to_match() -> Result<(), Box<dyn std::error::Error>> {
+    let root = unique_temp_dir("script_path")?;
+    let preset = root.join("presets");
+    let other = root.join("other");
+    fs::create_dir(&preset)?;
+    fs::create_dir(&other)?;
+    let mut cfg = default_colosseum_match(48209);
+    let weapon = &mut cfg.contestants.first_mut().ok_or("missing fighter")?.weapon;
+    weapon.script_source = None;
+    weapon.script_path = Some("behavior.rhai".into());
+    fs::write(preset.join("match.json"), serde_json::to_vec(&cfg)?)?;
+    fs::write(preset.join("behavior.rhai"), "fn on_tick(ctx) {}")?;
+    fs::write(
+        other.join("behavior.rhai"),
+        "fn on_tick(ctx) { ctx.add_damage(1); }",
+    )?;
+    let hunt = |cwd: &std::path::Path| -> Result<String, Box<dyn std::error::Error>> {
+        let output = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+            .current_dir(cwd)
+            .args(["hunt", "--seeds", "1", "--max-ticks", "3", "--match"])
+            .arg(preset.join("match.json"))
+            .arg("--out")
+            .arg(root.join("report.json"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: HuntReport = serde_json::from_slice(&fs::read(root.join("report.json"))?)?;
+        Ok(report
+            .reports
+            .first()
+            .ok_or("missing seed")?
+            .final_state_hash
+            .clone())
+    };
+    let expected = hunt(&preset)?;
+    assert_eq!(hunt(&other)?, expected);
+    fs::write(root.join("Cargo.toml"), "[workspace]")?;
+    fs::rename(preset.join("behavior.rhai"), root.join("behavior.rhai"))?;
+    assert_eq!(hunt(&other)?, expected);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

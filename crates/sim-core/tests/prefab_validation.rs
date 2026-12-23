@@ -260,3 +260,94 @@ fn prefab_validator_rejects_non_finite_and_invalid_contestants() {
         Err(SimError::InvalidContestant { .. })
     ));
 }
+
+#[test]
+fn hardening_spawn_outside_closed_ring() {
+    let mut cfg = default_colosseum_match_with_arena(1, ArenaPreset::Decagon);
+    cfg.arena.connections.retain(|c| c.to_node != "spawn_east");
+    for n in &mut cfg.arena.nodes {
+        if n.id == "spawn_east" {
+            n.anchor_position = Some([9.0, 0.0]);
+        }
+    }
+    let err = validate_match_config(&cfg).expect_err("outside spawn must be unreachable");
+    assert!(
+        matches!(
+            &err,
+            SimError::UnreachableSpawn { spawn, barrier }
+                if spawn == "spawn_east" && barrier == "ring_main"
+        ),
+        "expected UnreachableSpawn for outside spawn_east, got: {err:?}"
+    );
+}
+
+#[test]
+fn hardening_spawn_overlapping_ring_wall_reports_prefab_overlap() {
+    let mut cfg = default_colosseum_match_with_arena(1, ArenaPreset::Decagon);
+    cfg.arena.connections.retain(|c| c.to_node != "spawn_east");
+    for n in &mut cfg.arena.nodes {
+        if n.id == "spawn_east" {
+            // Ring inner_radius = 6.0, outer_radius = 6.5, pit radius = 1.1:
+            // center at x = 6.2 intersects the stone ring wall instead of lying outside it.
+            n.anchor_position = Some([6.2, 0.0]);
+        }
+    }
+    let err = validate_match_config(&cfg).expect_err("wall-overlapping spawn must be rejected");
+    assert!(
+        matches!(
+            &err,
+            SimError::PrefabOverlap {
+                first_id,
+                second_id,
+                ..
+            } if (first_id == "ring_main" && second_id == "spawn_east")
+                || (first_id == "spawn_east" && second_id == "ring_main")
+        ),
+        "expected PrefabOverlap when spawn pit intersects ring wall, got: {err:?}"
+    );
+}
+
+#[test]
+fn hardening_cog_partition_between_spawn_pits() {
+    let mut cfg = default_colosseum_match(1);
+    // Five tangent cogs span the eleven-meter playable height.
+    for i in -2_i16..=2 {
+        cfg.arena.nodes.push(PrefabNode {
+            id: format!("divider_{i}"),
+            rotation_deg: 0.0,
+            anchor_position: Some([0.0, f32::from(i) * 2.2]),
+            prefab: PrefabKind::RotatingIronCog {
+                radius: 1.1,
+                teeth: 8,
+                angular_speed: 1.0,
+                contact_damage: 1.0,
+            },
+        });
+    }
+    let err = validate_match_config(&cfg).expect_err("wall of cogs disconnects spawn pits");
+    assert!(err.to_string().contains("unreachable"), "{err}");
+    assert!(
+        validate_and_compile_arena(&cfg.arena).is_err(),
+        "arena-only validation must detect a closed partition"
+    );
+    cfg.arena.nodes.retain(|n| n.id != "divider_0");
+    validate_match_config(&cfg).expect("opening in the partition reconnects both sides");
+}
+
+#[test]
+fn spawn_with_clearance_inside_a_decagon_corner_is_reachable() {
+    let mut cfg = default_colosseum_match_with_arena(1, ArenaPreset::Decagon);
+    cfg.arena.connections.retain(|c| c.to_node != "spawn_east");
+    for node in &mut cfg.arena.nodes {
+        match &mut node.prefab {
+            PrefabKind::ColosseumRing { wall_thickness, .. } => *wall_thickness = 0.1,
+            PrefabKind::StoneSpawnPit { radius, .. } if node.id == "spawn_east" => {
+                // The disk is outside the incircle but inside both adjacent wall planes.
+                node.anchor_position = Some([6.3, 2.0]);
+                *radius = 0.06;
+            }
+            _ => {}
+        }
+    }
+    validate_and_compile_arena(&cfg.arena).expect("valid decagon corner spawn");
+}

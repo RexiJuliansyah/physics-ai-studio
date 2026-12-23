@@ -97,6 +97,15 @@ pub enum SimError {
         node_id: String,
     },
 
+    /// A closed boundary or an obstacle partition separates a spawn from the playable interior.
+    #[error("unreachable spawn `{spawn}`: outside or disconnected from `{barrier}`")]
+    UnreachableSpawn {
+        /// Spawn pit that cannot be reached.
+        spawn: String,
+        /// Boundary or destination spawn identifying the disconnected region.
+        barrier: String,
+    },
+
     /// The arena contains no `StoneSpawnPit` prefab for spawning contestants.
     #[error("arena must contain at least one stone_spawn_pit prefab")]
     MissingSpawnPit,

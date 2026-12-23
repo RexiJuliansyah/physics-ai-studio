@@ -9,9 +9,6 @@
 #   indexing_slicing = "warn"
 #   pedantic = { level = "warn", priority = -1 }
 
-# Minimum Supported Rust Version (aligned with workspace Cargo.toml rust-version)
-msrv = "1.88"
-
 # Keep production simulation & scripting panic-free while allowing ergonomic test assertions
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true

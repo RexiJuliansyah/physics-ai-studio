@@ -1,5 +1,7 @@
 //! Modular prefab port definitions, deterministic port-snapping, and overlap validation.
 
+mod navigation;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{FRAC_1_SQRT_2, PI, SQRT_2, TAU};
 
@@ -240,8 +242,22 @@ pub fn prefab_ports(prefab: &PrefabKind) -> Vec<PortSpec> {
 /// # Errors
 /// Returns [`SimError`] if dimensions are invalid/non-finite, node IDs collide, port connections
 /// are invalid or cyclic, prefabs overlap or intersect a ring wall, prefabs exceed arena bounds,
-/// or no `StoneSpawnPit` exists.
+/// spawn pits are missing, or their centers are disconnected.
 pub fn validate_and_compile_arena(config: &ArenaConfig) -> Result<CompiledArena, SimError> {
+    let arena = compile_geometry(config)?;
+    // Without a roster, check connectivity of the pit centers. Match validation also
+    // accounts for each contestant's effective body radius.
+    let pits: Vec<_> = arena
+        .prefabs
+        .values()
+        .filter(|p| matches!(p.prefab, PrefabKind::StoneSpawnPit { .. }))
+        .map(|pit| (pit, 0.0))
+        .collect();
+    navigation::validate_routes(&arena, &pits)?;
+    Ok(arena)
+}
+
+fn compile_geometry(config: &ArenaConfig) -> Result<CompiledArena, SimError> {
     validate_arena_header(config)?;
     let nodes_by_id = index_and_validate_nodes(&config.nodes)?;
     let incoming = validate_connections(config, &nodes_by_id)?;
@@ -279,9 +295,10 @@ pub fn validate_match_config(config: &MatchConfig) -> Result<CompiledArena, SimE
         });
     }
 
-    let compiled = validate_and_compile_arena(&config.arena)?;
+    let compiled = compile_geometry(&config.arena)?;
     let script_engine = WeaponScriptEngine::new();
 
+    let mut spawns = Vec::new();
     let mut seen_contestants = BTreeSet::new();
     for contestant in &config.contestants {
         if contestant.id.trim().is_empty() {
@@ -321,11 +338,17 @@ pub fn validate_match_config(config: &MatchConfig) -> Result<CompiledArena, SimE
             contestant.overrides.as_ref(),
             radius,
         )?;
+        let scale = contestant
+            .overrides
+            .as_ref()
+            .map_or(1.0, FighterOverride::effective_size_scale);
+        spawns.push((spawn_node, contestant.weapon.body_radius * scale));
         if let Some(source) = &contestant.weapon.script_source {
             let _ = script_engine.compile(&contestant.weapon.id, source)?;
         }
     }
 
+    navigation::validate_routes(&compiled, &spawns)?;
     Ok(compiled)
 }
 
@@ -646,18 +669,18 @@ fn check_pair_clearance(a: &ResolvedPrefab, b: &ResolvedPrefab) -> Result<(), Si
             PrefabKind::ColosseumRing {
                 outer_radius,
                 wall_thickness,
-                ..
+                segments,
             },
             PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. },
-        ) => check_ring_and_interior(a, *outer_radius, *wall_thickness, b, dist),
+        ) => check_ring_and_interior(a, *outer_radius, *wall_thickness, *segments, b, dist),
         (
             PrefabKind::StoneSpawnPit { .. } | PrefabKind::RotatingIronCog { .. },
             PrefabKind::ColosseumRing {
                 outer_radius,
                 wall_thickness,
-                ..
+                segments,
             },
-        ) => check_ring_and_interior(b, *outer_radius, *wall_thickness, a, dist),
+        ) => check_ring_and_interior(b, *outer_radius, *wall_thickness, *segments, a, dist),
         (
             PrefabKind::ChamferedSquare {
                 half_extent,
@@ -692,12 +715,33 @@ fn check_ring_and_interior(
     ring: &ResolvedPrefab,
     outer_radius: f32,
     wall_thickness: f32,
+    segments: u16,
     other: &ResolvedPrefab,
     dist: f32,
 ) -> Result<(), SimError> {
     let inner_radius = outer_radius - wall_thickness;
     let fits_inside = dist + other.bounding_radius <= inner_radius + GEOM_EPS;
     let fits_outside = dist >= outer_radius + other.bounding_radius - GEOM_EPS;
+    if !fits_inside && matches!(other.prefab, PrefabKind::StoneSpawnPit { .. }) {
+        // outer_radius is the apothem. A pit near a polygon corner may clear every
+        // wall even if its disk lies outside the inscribed circle.
+        let dx = other.position[0] - ring.position[0];
+        let dy = other.position[1] - ring.position[1];
+        let step = TAU / f32::from(segments);
+        let inside = (0..segments).all(|side| {
+            let (sin, cos) = (ring.rotation_rad + f32::from(side) * step).sin_cos();
+            dx * cos + dy * sin + other.bounding_radius <= inner_radius + GEOM_EPS
+        });
+        if inside {
+            return Ok(());
+        }
+        if fits_outside {
+            return Err(SimError::UnreachableSpawn {
+                spawn: other.id.clone(),
+                barrier: ring.id.clone(),
+            });
+        }
+    }
     if !fits_inside && !fits_outside {
         let overlap_in = (dist + other.bounding_radius) - inner_radius;
         let overlap_out = (outer_radius + other.bounding_radius) - dist;
@@ -1030,6 +1074,12 @@ fn check_chamfered_and_interior(
         .iter()
         .any(|&(n_out, dist)| rel[0] * n_out[0] + rel[1] * n_out[1] > dist);
     if outside_outer && min_outer_dist >= other.bounding_radius - GEOM_EPS {
+        if matches!(other.prefab, PrefabKind::StoneSpawnPit { .. }) {
+            return Err(SimError::UnreachableSpawn {
+                spawn: other.id.clone(),
+                barrier: sq.id.clone(),
+            });
+        }
         return Ok(());
     }
 

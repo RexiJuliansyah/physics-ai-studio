@@ -1,6 +1,7 @@
 //! Phase 1 CLI entry point for schema export, match validation, Seed Hunter, render, tournament, and Boss Raid mode.
 
 mod raid;
+mod render_cache;
 mod tournament;
 
 use std::fs;
@@ -322,7 +323,7 @@ enum Commands {
         /// Disable `-14 LUFS` loudness normalization on match segments.
         #[arg(long = "no-loudnorm", default_value_t = false)]
         no_loudnorm: bool,
-        /// Skip valid existing `.mp4` segments (> 0 bytes & ffprobe-verified) after validating `results.json`.
+        /// Reuse ffprobe-verified segments whose stored render fingerprint matches the current inputs.
         #[arg(long = "resume", default_value_t = false)]
         resume: bool,
         /// Optional hard cap on simulation ticks per match (useful for fast smoke tests).
@@ -390,7 +391,7 @@ enum Commands {
         /// Disable `-14 LUFS` loudness normalization on wave match segments.
         #[arg(long = "no-loudnorm", default_value_t = false)]
         no_loudnorm: bool,
-        /// Skip valid existing `.mp4` segments (> 0 bytes & ffprobe-verified) after validating `results.json`.
+        /// Reuse ffprobe-verified segments whose stored render fingerprint matches the current inputs.
         #[arg(long = "resume", default_value_t = false)]
         resume: bool,
         /// Optional hard cap on simulation ticks per wave (useful for fast smoke tests).
@@ -1001,17 +1002,11 @@ fn load_match_config(match_path: &Path) -> Result<MatchConfig> {
 }
 
 fn hydrate_weapon_scripts(match_path: &Path, config: &mut MatchConfig) -> Result<()> {
-    let base_dir = match_path.parent().unwrap_or_else(|| Path::new("."));
     for contestant in &mut config.contestants {
         if contestant.weapon.script_source.is_none()
             && let Some(script_path) = &contestant.weapon.script_path
         {
-            let candidate = Path::new(script_path);
-            let resolved = if candidate.is_absolute() || candidate.exists() {
-                candidate.to_path_buf()
-            } else {
-                base_dir.join(candidate)
-            };
+            let resolved = resolve_config_asset(match_path, Path::new(script_path))?;
             let source = fs::read_to_string(&resolved).with_context(|| {
                 format!(
                     "failed to read Rhai script `{}` for weapon `{}`",
@@ -1023,4 +1018,28 @@ fn hydrate_weapon_scripts(match_path: &Path, config: &mut MatchConfig) -> Result
         }
     }
     Ok(())
+}
+
+/// Resolves local preset files first, then assets rooted at a containing workspace.
+fn resolve_config_asset(config: &Path, asset: &Path) -> Result<PathBuf> {
+    if asset.is_absolute() {
+        return Ok(asset.to_owned());
+    }
+    let absolute = std::path::absolute(config)?;
+    let parent = absolute
+        .parent()
+        .context("configuration has no parent directory")?;
+    let local = parent.join(asset);
+    if local.try_exists()? {
+        return Ok(local);
+    }
+    for ancestor in parent.ancestors().skip(1) {
+        if ancestor.join("Cargo.toml").is_file() || ancestor.join("assets").is_dir() {
+            let candidate = ancestor.join(asset);
+            if candidate.try_exists()? {
+                return Ok(candidate);
+            }
+        }
+    }
+    Ok(local)
 }

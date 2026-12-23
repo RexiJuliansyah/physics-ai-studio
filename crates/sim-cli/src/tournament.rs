@@ -11,7 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::render_cache::RenderCache;
 use anyhow::{Context, Result, bail};
+use serde_json::json;
 use sim_core::{
     ArenaPreset, GrandFinalFormat, MatchRecord, PhysicsProfile, TournamentBracket,
     TournamentConfig, TournamentRound, UltimateMode, build_duel_match_with_arena,
@@ -33,6 +35,10 @@ use sim_render::{
 /// `BracketScene::Transition` segments so transitions keep a consistent Colosseum mood without
 /// repeating the `0.0 s` opening horn sting 8–9 times per tournament.
 pub const TRANSITION_BGM_START_ROTATION_SECS: [f32; 4] = [4.0, 8.0, 12.0, 16.0];
+
+/// Default post-KO tail duration (in seconds) applied when `--voice-bank` is active and no explicit
+/// `--post-ko-secs` override is passed, shared between render options and cache fingerprints.
+pub(crate) const DEFAULT_VOICE_POST_KO_SECS: f32 = 2.2;
 
 /// Resolves the deterministic BGM start offset (in seconds) for a tournament segment kind,
 /// wrapping safely against `bgm_duration_secs` when a shorter BGM file is provided.
@@ -485,6 +491,13 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
         hunt_started.elapsed().as_secs_f64()
     );
 
+    let cache = RenderCache::open(
+        &args.out_dir,
+        &json!([config, bracket]),
+        args.bgm.as_deref(),
+        args.voice_bank.as_deref(),
+        [args.bgm_db, args.announcer_db],
+    )?;
     let results_path = args.out_dir.join("results.json");
     let plan = plan_tournament_segments(&bracket);
     if args.resume {
@@ -517,8 +530,15 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
 
     for seg in plan {
         let final_path = args.out_dir.join(&seg.filename);
+        let options = segment_options(args, &bracket, seg.kind)?;
+        let fingerprint = cache.segment(
+            &seg.filename,
+            AspectRatio::Widescreen16x9,
+            bgm_start_secs_for_segment(seg.kind, bgm_duration_secs),
+            &options,
+        )?;
         if args.resume
-            && let Some(dur) = probe_resumable_mp4(&final_path)?
+            && let Some(dur) = fingerprint.reusable(&final_path)?
         {
             println!("SKIP (resume) {} ({dur:.2}s)", seg.filename);
             skipped_count += 1;
@@ -543,7 +563,7 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
                 .with_context(|| format!("failed rendering segment `{}`", seg.filename));
         }
 
-        replace_file_atomic(&tmp_path, &final_path)?;
+        fingerprint.publish(&tmp_path, &final_path)?;
         let dur = probe_media_duration_secs(&final_path).with_context(|| {
             format!("failed probing rendered segment `{}`", final_path.display())
         })?;
@@ -553,7 +573,7 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
     }
 
     let short_entries = if args.export_shorts {
-        render_shorts(&bracket, args, &args.out_dir.join("shorts"))?
+        render_shorts(&bracket, args, &cache, &args.out_dir.join("shorts"))?
     } else {
         Vec::new()
     };
@@ -605,6 +625,36 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+fn segment_options(
+    args: &TournamentCliArgs,
+    bracket: &TournamentBracket,
+    kind: SegmentKind,
+) -> Result<serde_json::Value> {
+    let bank = args.voice_bank.as_deref();
+    let frames = match (kind, args.scene_frames) {
+        (SegmentKind::Match { .. }, _) => {
+            return Ok(json!({
+                "max_ticks": args.max_ticks,
+                "post_ko_secs": args.post_ko_secs.or_else(|| bank.map(|_| DEFAULT_VOICE_POST_KO_SECS)),
+                "sfx_db": args.sfx_db,
+                "loudnorm": args.loudnorm
+            }));
+        }
+        (_, Some(frames)) => frames,
+        (SegmentKind::IntroBracket, None) => sim_render::BRACKET_INTRO_FRAMES,
+        (SegmentKind::Spotlight { match_index }, None) => {
+            let r = bracket
+                .matches
+                .get(match_index)
+                .context("missing spotlight match")?;
+            sim_render::resolve_spotlight_frames(bank, r.round, &r.left_id, &r.right_id)
+        }
+        (SegmentKind::Transition { .. }, None) => sim_render::BRACKET_TRANSITION_FRAMES,
+        (SegmentKind::ChampionPodium, None) => sim_render::CHAMPION_PODIUM_FRAMES,
+    };
+    Ok(json!({"scene_frames":frames}))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -710,7 +760,7 @@ fn render_single_segment(
                 match_banner: Some(banner),
                 post_ko_secs: args
                     .post_ko_secs
-                    .or_else(|| args.voice_bank.as_ref().map(|_| 2.2)),
+                    .or_else(|| args.voice_bank.as_ref().map(|_| DEFAULT_VOICE_POST_KO_SECS)),
                 ..ExportOptions::new(AspectRatio::Widescreen16x9, tmp_path.to_path_buf())
             };
             export_match_to_mp4_with_renderer(renderer, &match_cfg, record.seed, &opts)?;
@@ -878,6 +928,7 @@ pub(crate) fn json_f64(value: f64) -> serde_json::Value {
 fn render_shorts(
     bracket: &TournamentBracket,
     args: &TournamentCliArgs,
+    cache: &RenderCache,
     shorts_dir: &Path,
 ) -> Result<Vec<ShortManifestEntry>> {
     fs::create_dir_all(shorts_dir).with_context(|| {
@@ -892,7 +943,22 @@ fn render_shorts(
     for (index, record) in bracket.matches.iter().enumerate() {
         let filename = short_filename(index, record);
         let final_path = shorts_dir.join(&filename);
-        if args.resume && probe_resumable_mp4(&final_path)?.is_some() {
+        let fingerprint = cache.segment(
+            &filename,
+            AspectRatio::Vertical9x16,
+            TOURNAMENT_MATCH_BGM_START_SECS,
+            &json!({
+                "max_ticks": args.max_ticks,
+                "lead": args.shorts_pre_contact_lead,
+                "tail": args.shorts_post_ko_secs,
+                "hook": args.shorts_hook_callout,
+                "sfx_db": args.sfx_db,
+                "loudnorm": args.loudnorm
+            }),
+        )?;
+        if args.resume
+            && let Some(duration) = fingerprint.reusable(&final_path)?
+        {
             println!(
                 "SKIP (resume) shorts/{}",
                 final_path.file_name().map_or_else(
@@ -900,51 +966,19 @@ fn render_shorts(
                     |n| n.to_string_lossy().into_owned()
                 )
             );
-            let duration = probe_media_duration_secs(&final_path)?;
+
             entries.push(ShortManifestEntry {
                 filename,
                 metrics: manifest_metrics(record, duration, args.voice_bank.as_deref()),
             });
             continue;
         }
-        let mut match_cfg = build_duel_match_with_arena(
-            record.seed,
-            &record.left_id,
-            &record.right_id,
-            bracket.arena,
-        )?;
-        match_cfg.rules.ultimates_enabled = bracket.ultimates;
-        match_cfg.rules.ultimate_mode = bracket.ultimate_mode;
-        match_cfg.physics = bracket.physics;
-        let hook_callout = short_hook_callout(record, args.shorts_hook_callout.as_deref());
-        let opts = ExportOptions {
-            theme: RenderTheme::Colosseum,
-            max_ticks: args.max_ticks,
-            enable_audio: true,
-            voice_bank_dir: args.voice_bank.clone(),
-            bgm_path: args.bgm.clone(),
-            bgm_start_secs: TOURNAMENT_MATCH_BGM_START_SECS,
-            bgm_db: args.bgm_db,
-            sfx_db: args.sfx_db,
-            announcer_db: args.announcer_db,
-            loudnorm: args.loudnorm,
-            intro_announcer: MatchIntroAnnouncer::FightImmediate,
-            match_banner: Some(build_match_banner_text(bracket, record, None)),
-            pre_contact_lead_secs: Some(args.shorts_pre_contact_lead),
-            hook_callout: Some(hook_callout),
-            post_ko_secs: Some(args.shorts_post_ko_secs),
-            ..ExportOptions::new(AspectRatio::Vertical9x16, final_path.clone())
-        };
-        let summary =
-            export_match_to_mp4_with_renderer(&mut renderer, &match_cfg, record.seed, &opts)
-                .with_context(|| format!("failed rendering Short `{}`", final_path.display()))?;
-        println!(
-            "RENDERED shorts/{}",
-            final_path.file_name().map_or_else(
-                || "short.mp4".to_owned(),
-                |n| n.to_string_lossy().into_owned()
-            )
-        );
+        let tmp_path = shorts_dir.join(format!(".tmp_{filename}"));
+        let _ = fs::remove_file(&tmp_path);
+        let summary = render_single_short(&mut renderer, bracket, record, args, &tmp_path)
+            .with_context(|| format!("failed rendering Short `{}`", final_path.display()))?;
+        fingerprint.publish(&tmp_path, &final_path)?;
+        println!("RENDERED shorts/{filename}");
         entries.push(ShortManifestEntry {
             filename,
             metrics: manifest_metrics(
@@ -955,6 +989,50 @@ fn render_shorts(
         });
     }
     Ok(entries)
+}
+
+fn render_single_short(
+    renderer: &mut OffscreenRenderer,
+    bracket: &TournamentBracket,
+    record: &MatchRecord,
+    args: &TournamentCliArgs,
+    tmp_path: &Path,
+) -> Result<sim_render::ExportSummary> {
+    let mut match_cfg = build_duel_match_with_arena(
+        record.seed,
+        &record.left_id,
+        &record.right_id,
+        bracket.arena,
+    )?;
+    match_cfg.rules.ultimates_enabled = bracket.ultimates;
+    match_cfg.rules.ultimate_mode = bracket.ultimate_mode;
+    match_cfg.physics = bracket.physics;
+    let hook_callout = short_hook_callout(record, args.shorts_hook_callout.as_deref());
+    let opts = ExportOptions {
+        theme: RenderTheme::Colosseum,
+        max_ticks: args.max_ticks,
+        enable_audio: true,
+        voice_bank_dir: args.voice_bank.clone(),
+        bgm_path: args.bgm.clone(),
+        bgm_start_secs: TOURNAMENT_MATCH_BGM_START_SECS,
+        bgm_db: args.bgm_db,
+        sfx_db: args.sfx_db,
+        announcer_db: args.announcer_db,
+        loudnorm: args.loudnorm,
+        intro_announcer: MatchIntroAnnouncer::FightImmediate,
+        match_banner: Some(build_match_banner_text(bracket, record, None)),
+        pre_contact_lead_secs: Some(args.shorts_pre_contact_lead),
+        hook_callout: Some(hook_callout),
+        post_ko_secs: Some(args.shorts_post_ko_secs),
+        ..ExportOptions::new(AspectRatio::Vertical9x16, tmp_path.to_path_buf())
+    };
+    match export_match_to_mp4_with_renderer(renderer, &match_cfg, record.seed, &opts) {
+        Ok(summary) => Ok(summary),
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            Err(err.into())
+        }
+    }
 }
 
 fn short_filename(index: usize, record: &MatchRecord) -> String {

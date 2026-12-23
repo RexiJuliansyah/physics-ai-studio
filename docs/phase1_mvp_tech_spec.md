@@ -69,7 +69,7 @@ physics-ai-studio/
 │       ├── Cargo.toml
 │       └── src/main.rs
 ├── assets/
-│   ├── arenas/                 # File JSON arena (colosseum_basic.json)
+│   ├── arenas/                 # Preset match (colosseum_mvp.json)
 │   ├── weapons/                # File JSON & skrip .rhai senjata
 │   ├── sfx/                    # Aset WAV (clack_steel.wav, crush_stone.wav, dll.)
 │   └── fonts/                  # Font bergaya komik/anime untuk pop-up teks
@@ -185,7 +185,9 @@ pub struct WeaponSpec {
 }
 ```
 
-### 4.2 Contoh JSON Arena MVP (`assets/arenas/colosseum_basic.json`)
+### 4.2 Contoh desain awal arena MVP
+
+Contoh berikut menggambarkan rancangan awal. Untuk format yang diterima CLI saat ini, lihat field `arena` pada [preset match MVP](../assets/arenas/colosseum_mvp.json).
 ```json
 {
   "id": "colosseum_basic",
@@ -349,13 +351,13 @@ Untuk mempercepat iterasi dan pengujian otomatis sebelum membangun UI Dioxus di 
 cargo run -p sim-cli -- schema --out docs/schemas
 
 # 2. Memvalidasi blueprint arena + skrip Rhai senjata
-cargo run -p sim-cli -- validate --match assets/arenas/match_mvp.json
+cargo run -p sim-cli -- validate --match assets/arenas/colosseum_mvp.json
 
 # 3. Menjalankan Headless Seed Hunter (uji 200 seed paralel, tampilkan 5 terbaik)
-cargo run -p sim-cli -- hunt --match assets/arenas/match_mvp.json --start-seed 1000 --count 200 --top 5
+cargo run -p sim-cli -- hunt --match assets/arenas/colosseum_mvp.json --start-seed 1000 --seeds 200 --top 5
 
 # 4. Merender seed pilihan ke MP4 60 FPS (format 16:9 atau 9:16)
-cargo run -p sim-cli -- render --match assets/arenas/match_mvp.json --seed 1042 --aspect 16:9 --out out/colosseum_1042.mp4
+cargo run -p sim-cli -- render --match assets/arenas/colosseum_mvp.json --seed 1042 --aspect 16:9 --out out/colosseum_1042.mp4
 ```
 
 ---
@@ -378,7 +380,7 @@ cargo run -p sim-cli -- render --match assets/arenas/match_mvp.json --seed 1042 
 ### Milestone 3 — Headless Seed Hunter & Renderer Cel-Shaded (Hari 10–15)
 * **Deliverable:** Runner paralel `rayon` + kalkulasi *Clutch Drama Score*, serta `sim-render` (`wgpu` + `lyon`) yang mampu mengekspor *frame* PNG tunggal bergaya *cel-shaded* (outline gelap, bayangan, debu, retakan lantai, teks `PARRY!`).
 * **Kriteria Lulus:**
-  * `sim-cli hunt --count 100` selesai dalam **$< 5\text{ detik}$** pada CPU desktop modern.
+  * `sim-cli hunt --seeds 100` selesai dalam **$< 5\text{ detik}$** pada CPU desktop modern.
   * Inspeksi visual PNG memastikan koordinat Y tidak terbalik, *outline* tajam, dan tidak ada artefak *padding* tekstur GPU.
 
 ### Milestone 4 — Pipa Video FFmpeg 60 FPS & Audio Muxing (Hari 16–20)

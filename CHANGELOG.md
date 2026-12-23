@@ -5,6 +5,11 @@ AI agents must append an entry under `[Unreleased]` upon completing any feature,
 
 ## [Unreleased]
 
+### Fixed
+- Resolve match script paths from the JSON location with ancestor asset-root fallback. Validate spawn clearance and connectivity before starting physics.
+- Validate tournament and raid segment reuse, including Shorts, against versioned SHA-256 render input fingerprints, audio content and probed MP4 streams.
+- Align the declared Rust minimum with locked dependencies (1.89), correct the MVP CLI examples and update the architecture delivery roadmap.
+
 ### Added
 - **Tahap 6E — 18 Kuro-Neko Boss Raid Voice Clips (`waves 1–12`, `final_wave`, `phase_two`) & Announcer Wiring (`scripts`, `sim-render`, `assets`):**
   - Added `--only-raid` mode and safe non-destructive defaults (never overwriting existing non-raid WAV files) to `scripts/generate_voice_bank_kuro.py`, and synthesized all 18 stereo `48 kHz` 16-bit PCM Kuro-Neko Boss Raid voice clips (`-1.00 dBFS` peak, `0` clipping, `TEMPO 1.00`) in `assets/voice_bank_kuro/`: `boss_raid.wav`, `wave_1.wav`–`wave_12.wav`, `final_wave.wav`, `phase_two.wav` (`0.890 s`), `raid_cleared.wav`, `boss_wins.wav` (`0.993 s`), and `raiders_win.wav` (`0.986 s`), leaving all 29 legacy clips untouched.

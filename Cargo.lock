@@ -1500,6 +1500,7 @@ dependencies = [
  "anyhow",
  "clap",
  "serde_json",
+ "sha2",
  "sim-core",
  "sim-render",
 ]

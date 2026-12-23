@@ -12,7 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::render_cache::RenderCache;
 use anyhow::{Context, Result, bail};
+use serde_json::json;
 use sim_core::{
     ArenaPreset, BossRaidConfig, BossRaidRun, PhysicsProfile, RaidCarryOverMode, RaidProgressEvent,
     RaidWaveRecord, UltimateMode, build_raid_wave_match, compute_boss_wave_max_hp,
@@ -32,8 +34,8 @@ use sim_render::{
 };
 
 use crate::tournament::{
-    TRANSITION_BGM_START_ROTATION_SECS, format_concat_list, format_youtube_timestamp, json_f64,
-    probe_resumable_mp4, replace_file_atomic, write_file_atomic,
+    DEFAULT_VOICE_POST_KO_SECS, TRANSITION_BGM_START_ROTATION_SECS, format_concat_list,
+    format_youtube_timestamp, json_f64, replace_file_atomic, write_file_atomic,
 };
 
 /// Parsed CLI options for `sim-cli raid`.
@@ -543,6 +545,13 @@ pub fn run_raid_cli(args: &RaidCliArgs) -> Result<()> {
         sim_started.elapsed().as_secs_f64()
     );
 
+    let cache = RenderCache::open(
+        &args.out_dir,
+        &json!([config, run]),
+        args.bgm.as_deref(),
+        args.voice_bank.as_deref(),
+        [args.bgm_db, args.announcer_db],
+    )?;
     let results_path = args.out_dir.join("results.json");
     let plan = plan_raid_segments(&run);
     if args.resume {
@@ -577,8 +586,15 @@ pub fn run_raid_cli(args: &RaidCliArgs) -> Result<()> {
 
     for seg in plan {
         let final_path = args.out_dir.join(&seg.filename);
+        let options = segment_options(args, &config, &run, seg.kind);
+        let fingerprint = cache.segment(
+            &seg.filename,
+            AspectRatio::Widescreen16x9,
+            bgm_start_secs_for_raid_segment(seg.kind, bgm_duration_secs),
+            &options,
+        )?;
         if args.resume
-            && let Some(dur) = probe_resumable_mp4(&final_path)?
+            && let Some(dur) = fingerprint.reusable(&final_path)?
         {
             println!("SKIP (resume) {} ({dur:.2}s)", seg.filename);
             skipped_count += 1;
@@ -604,7 +620,7 @@ pub fn run_raid_cli(args: &RaidCliArgs) -> Result<()> {
                 .with_context(|| format!("failed rendering Raid segment `{}`", seg.filename));
         }
 
-        replace_file_atomic(&tmp_path, &final_path)?;
+        fingerprint.publish(&tmp_path, &final_path)?;
         let dur = probe_media_duration_secs(&final_path).with_context(|| {
             format!(
                 "failed probing rendered Raid segment `{}`",
@@ -623,6 +639,7 @@ pub fn run_raid_cli(args: &RaidCliArgs) -> Result<()> {
             &run,
             bgm_duration_secs,
             args,
+            &cache,
             &args.out_dir.join("shorts"),
         )?
     } else {
@@ -678,6 +695,44 @@ pub fn run_raid_cli(args: &RaidCliArgs) -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+fn segment_options(
+    args: &RaidCliArgs,
+    config: &BossRaidConfig,
+    run: &BossRaidRun,
+    kind: RaidSegmentKind,
+) -> serde_json::Value {
+    let bank = args.voice_bank.as_deref();
+    let frames = match (kind, args.scene_frames) {
+        (RaidSegmentKind::Wave { .. }, _) => {
+            return json!({
+                "max_ticks": args.max_ticks,
+                "post_ko_secs": args.post_ko_secs.or_else(|| bank.map(|_| DEFAULT_VOICE_POST_KO_SECS)),
+                "sfx_db": args.sfx_db,
+                "loudnorm": args.loudnorm
+            });
+        }
+        (_, Some(frames)) => frames,
+        (RaidSegmentKind::RaidIntro, None) => {
+            sim_render::resolve_raid_intro_frames(bank, &config.boss_weapon_id)
+        }
+        (RaidSegmentKind::Spotlight { wave_index }, None) => {
+            sim_render::resolve_raid_spotlight_frames(
+                bank,
+                wave_index,
+                config.waves.len(),
+                &config.boss_weapon_id,
+            )
+        }
+        (RaidSegmentKind::Transition { .. }, None) => sim_render::RAID_TRANSITION_FRAMES,
+        (RaidSegmentKind::RaidFinale, None) => sim_render::resolve_raid_finale_frames(
+            bank,
+            &config.boss_weapon_id,
+            run.stats.boss_cleared_all,
+        ),
+    };
+    json!({"scene_frames":frames})
 }
 
 #[allow(clippy::too_many_lines)]
@@ -785,7 +840,7 @@ fn render_single_raid_segment(
                 match_banner: Some(banner),
                 post_ko_secs: args
                     .post_ko_secs
-                    .or_else(|| args.voice_bank.as_ref().map(|_| 2.2)),
+                    .or_else(|| args.voice_bank.as_ref().map(|_| DEFAULT_VOICE_POST_KO_SECS)),
                 ..ExportOptions::new(AspectRatio::Widescreen16x9, tmp_path.to_path_buf())
             };
             let summary =
@@ -975,6 +1030,7 @@ fn render_raid_shorts(
     run: &BossRaidRun,
     bgm_duration_secs: Option<f64>,
     args: &RaidCliArgs,
+    cache: &RenderCache,
     shorts_dir: &Path,
 ) -> Result<Vec<RaidShortManifestEntry>> {
     fs::create_dir_all(shorts_dir).with_context(|| {
@@ -995,8 +1051,21 @@ fn render_raid_shorts(
     for (wave_pos, record) in run.waves.iter().enumerate() {
         let filename = raid_short_filename(wave_pos, record);
         let final_path = shorts_dir.join(&filename);
+        let fingerprint = cache.segment(
+            &filename,
+            AspectRatio::Vertical9x16,
+            short_bgm_start,
+            &json!({
+                "max_ticks": args.max_ticks,
+                "lead": args.shorts_pre_contact_lead,
+                "tail": args.shorts_post_ko_secs,
+                "hook": args.shorts_hook_callout,
+                "sfx_db": args.sfx_db,
+                "loudnorm": args.loudnorm
+            }),
+        )?;
         if args.resume
-            && let Some(duration) = probe_resumable_mp4(&final_path)?
+            && let Some(duration) = fingerprint.reusable(&final_path)?
         {
             println!("SKIP (resume) shorts/{filename} ({duration:.2}s)");
             entries.push(RaidShortManifestEntry {
@@ -1026,7 +1095,7 @@ fn render_raid_shorts(
             &filename,
         )?;
 
-        replace_file_atomic(&tmp_path, &final_path)?;
+        fingerprint.publish(&tmp_path, &final_path)?;
         let probed_dur = probe_media_duration_secs(&final_path)
             .unwrap_or_else(|_| f64::from(summary.duration_secs));
         println!("RENDERED shorts/{filename} ({probed_dur:.2}s)");

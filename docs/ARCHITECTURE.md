@@ -37,9 +37,17 @@ Dependencies strictly flow downward. Cyclic dependencies or upward imports are f
 ## 4. Data Flow Between Crates
 - **Core -> Render/UI:** `sim-core` emits an immutable `RenderSnapshot` per tick containing flat arrays of body transforms, weapon blade poses, HP/stack counters, passive display tags, ultimate gauge/active-tick state (when enabled), active decals, and discrete `SimEvent`s (`Parry`, `Impact`, `Eliminated`, `ComicText`, `PlaySfx`, `UltimateActivated`, `UltimateEnded`).
 - **UI Preview vs. Final Export:**
-  - *Interactive Preview:* `sim-studio` consumes lightweight `RenderSnapshot` frames for snappy playback and scrubber seeking.
+  - *Interactive Preview (Phase 2 target):* The planned workbench will consume lightweight `RenderSnapshot` frames for snappy playback and scrubber seeking.
   - *Final Export:* `sim-render` drives `sim-core` headless offscreen via `wgpu`, reads back aligned `RGBA8` texture rows (stripping `COPY_BYTES_PER_ROW_ALIGNMENT` padding), and pipes raw bytes into `ffmpeg` stdin.
   - *Visual Invariant (`DESIGN.md`):* All HUD elements and skill FX strictly use the non-neon *Ancient Stone Colosseum* palette; when ultimate mode is OFF for a contestant, `sim-render` hides the ultimate gauge bar completely.
+
+### Batch export and replay
+
+The CLI resolves a relative weapon `script_path` beside the match JSON first, then from ancestor directories containing `Cargo.toml` or `assets/`. Tournament and raid presets select built-in weapons by ID. Their BGM and voice-bank paths are CLI arguments.
+
+Before physics starts, the arena validator checks the interior of closed boundaries. Match validation uses each runner's scaled body radius and tests straight paths or a bounded 64 by 64 flood-fill around cog obstacles. It checks clearance along each grid edge as well as at each endpoint.
+
+Tournament and raid exports store versioned SHA-256 fingerprints under `.render-cache/` in the output directory. Long-form scenes and vertical Shorts have separate entries. Resume checks the requested input fingerprint and probes both streams. Missing metadata causes a fresh render. The audio fingerprint covers the BGM bytes and the sorted WAV bank, including clips chosen during combat.
 
 ## 5. Rhai Sandbox Model
 - Single `rhai::Engine` configured with `set_max_operations(5_000)`, `set_max_call_levels(8)`, and `set_max_expr_depths(16, 8)`.
@@ -85,9 +93,12 @@ Milestone 5 expands the canonical starter roster to **8 weapons** (mapped 1:1 to
 - **Desktop Studio (`sim-studio`, Phase 2):** Exposes a global Ultimates toggle switch in the workbench controls alongside optional per-contestant Boss Mode overrides in the Weapon Roster panel.
 
 ## 7. Delivery Roadmap
-1. **M1–M4 (Completed):** Deterministic `sim-core` physics & prefab port-snapping, weapon-ball combat & Rhai sandbox, parallel headless Seed Hunter, and offscreen WGPU cel-shaded 60 FPS FFmpeg MP4 export.
-2. **M4.5 (Next):** Shorts Safe-Zone HUD, anime weapon Slash Trail, and `--bgm` NCS background music mixing.
-3. **M5:** Weapon Passive & Toggleable Ultimate Skill System (`MatchRules`, `ultimate_override`, Ultimate Gauge, `on_ultimate` / `on_ultimate_end`, `SimEvent::UltimateActivated` / `UltimateEnded`, `--ultimates on|off`) + 8-Weapon Starter Roster (6 Melee + 2 Ranged with deterministic projectile support in `sim-core`).
-4. **M5.5:** Long Video 16:9 Tournament Mode & Bracket Renderer (2-column 70/30 layout, 8-weapon bracket sidebar with `assets/icons/*.svg`, active match gold highlight + `LIVE` badge, and live telemetry box).
-5. **Phase 2:** `sim-studio` Dioxus Desktop 4-zone studio workbench (live preview, AI Arena Architect, Rhai editor, Ultimates toggle switch, Seed Hunter dock, export pipeline).
-6. **Phase 3:** `sim-mcp` server for closed-loop AI validation, headless playtesting, and snapshot inspection.
+
+| Stage | Status | Delivered scope or target |
+| --- | --- | --- |
+| M1 through M4 | Shipped in CLI | Prefab validation, deterministic combat, Rhai sandbox, parallel Seed Hunter, offscreen 60 FPS MP4 export with synchronized SFX. |
+| M4.5 | Shipped in CLI | Vertical 9:16 Shorts, safe-zone HUD, slash trails, hit-stop and BGM mixing. |
+| M5 | Shipped in CLI | Eight starter weapons with passives, ranged projectiles, configurable Classic Ultimates and eight Signature Ultimates. |
+| Tournament and Boss Raid | Shipped in CLI | 16:9 tournament bracket and Boss Raid with 1 to 12 waves and 1 to 8 raiders per wave, standalone Shorts, chapters, resumable segments and Kuro-Neko voice-over. |
+| Phase 2 | Planned | The current `sim-studio` executable is a placeholder. The target is a Dioxus workbench with live preview, arena and weapon editors, Seed Hunter and export controls. |
+| Phase 3 | Planned | MCP server for AI-assisted validation, headless playtesting and snapshot inspection. |
