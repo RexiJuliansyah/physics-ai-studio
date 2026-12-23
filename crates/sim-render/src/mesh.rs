@@ -1483,25 +1483,26 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.044_f32;
-        let slim_ht = (half_thick_m * 0.56).clamp(0.036, 0.048);
+        let w_scale = (half_thick_m / 0.08).clamp(0.65, 2.0);
+        let outline = 0.044_f32 * (1.0 + (w_scale - 1.0) * 0.45);
+        let slim_ht = (half_thick_m * 0.56).clamp(0.028, 0.088);
 
         // Tuck hilt & tsuba tightly against the outer ink rim (`body_r + 0.09`) so the steel blade
         // dominates the silhouette instead of reading like a thick-hilted dagger.
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
-        let grip_len = (length_m * 0.088).clamp(0.145, 0.21);
+        let grip_len = (length_m * 0.088).clamp(0.125, 0.28);
         let x_kashira = x_rim + 0.014;
         let x_tsuba = (x_kashira + grip_len).min(x_tip - 0.35);
         let grip_cx = f32::midpoint(x_kashira, x_tsuba);
-        let grip_half_len = ((x_tsuba - x_kashira) * 0.5).max(0.06);
-        let grip_ht = (slim_ht * 1.16).max(0.052);
-        let tsuba_half_len = 0.030_f32;
-        let tsuba_half_span = (slim_ht * 3.65).clamp(0.155, 0.195);
+        let grip_half_len = ((x_tsuba - x_kashira) * 0.5).max(0.05);
+        let grip_ht = (slim_ht * 1.16).max(0.040 * w_scale);
+        let tsuba_half_len = 0.030_f32 * w_scale;
+        let tsuba_half_span = (slim_ht * 3.65).clamp(0.115, 0.34);
 
         let x_blade_start = x_tsuba + 0.018;
         let blade_span = (x_tip - x_blade_start).max(0.24);
-        let curve_tip = (slim_ht * 3.40).clamp(0.13, 0.22);
+        let curve_tip = (slim_ht * 3.40).clamp(0.095, 0.32);
 
         // 1. Crisp dark ink silhouette for kashira, tsuka grip, sleek tsuba, and curved blade.
         self.push_world_oriented_rect(
@@ -1717,7 +1718,7 @@ impl MeshBuilder {
         let scale = weapon_scale.clamp(0.5, 2.5);
         let prop_scale = 1.0 + (scale - 1.0) * 0.72;
         let outline = 0.085_f32 * (1.0 + (scale - 1.0) * 0.40);
-        let broad_ht = (half_thick_m * 1.25).max(0.14);
+        let broad_ht = (half_thick_m * 1.25).max(0.09);
 
         // Anchor pommel/grip cleanly outside the runner ball's `#1B1917` rim (`body_r + 0.09`).
         let x_rim = start_offset_m + 0.09;
@@ -1860,19 +1861,21 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.08_f32;
-        let blade_ht = half_thick_m.max(0.09);
+        let w_scale = (half_thick_m / 0.10).clamp(0.65, 2.0);
+        let outline = 0.08_f32 * (1.0 + (w_scale - 1.0) * 0.45);
+        let blade_ht = half_thick_m.max(0.06);
 
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
-        let grip_len = (length_m * 0.17).clamp(0.24, 0.34);
-        let x_pommel = x_rim + 0.04;
+        let grip_len = (length_m * 0.17).clamp(0.20, 0.46);
+        let x_pommel = x_rim + 0.04 * w_scale;
         let x_guard = (x_pommel + grip_len).min(x_tip - 0.30);
         let grip_cx = f32::midpoint(x_pommel, x_guard);
-        let grip_half_len = ((x_guard - x_pommel) * 0.5).max(0.08);
-        let grip_ht = 0.068_f32;
-        let guard_half_len = 0.065_f32;
-        let guard_half_span = (blade_ht * 2.15).clamp(0.24, 0.38);
+        let grip_half_len = ((x_guard - x_pommel) * 0.5).max(0.07);
+        let grip_ht = 0.068_f32 * w_scale;
+        let pommel_r = 0.085_f32 * w_scale;
+        let guard_half_len = 0.065_f32 * w_scale;
+        let guard_half_span = (blade_ht * 2.15).clamp(0.16, 0.68);
 
         let x_blade_start = x_guard + 0.03;
         let blade_len = (x_tip - x_blade_start).max(0.22);
@@ -1881,7 +1884,7 @@ impl MeshBuilder {
         self.push_world_circle(
             cam,
             to_world(x_pommel, 0.0),
-            0.085 + outline * 0.85,
+            pommel_r + outline * 0.85,
             12,
             ARENA_INK_OUTLINE,
         );
@@ -1920,7 +1923,13 @@ impl MeshBuilder {
             angle_rad,
             ARENA_LEATHER_GRIP,
         );
-        self.push_world_circle(cam, to_world(x_pommel, 0.0), 0.085, 12, ARENA_BRONZE_GUARD);
+        self.push_world_circle(
+            cam,
+            to_world(x_pommel, 0.0),
+            pommel_r,
+            12,
+            ARENA_BRONZE_GUARD,
+        );
         self.push_world_oriented_rect(
             cam,
             to_world(x_guard, 0.0),
@@ -1971,20 +1980,23 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.08_f32;
+        let w_scale = (half_thick_m / 0.17).clamp(0.65, 2.0);
+        let outline = 0.08_f32 * (1.0 + (w_scale - 1.0) * 0.45);
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
         let shaft_cx = f32::midpoint(x_rim, x_tip - 0.10);
         let shaft_half_len = ((x_tip - 0.10 - x_rim) * 0.5).max(0.15);
-        let shaft_half_thick = 0.072_f32;
+        let shaft_half_thick = 0.072_f32 * w_scale;
+        let pommel_r = 0.095_f32 * w_scale;
+        let socket_ht = 0.14_f32 * w_scale;
         let head_start = (x_tip - length_m * 0.48).max(x_rim + 0.25);
-        let head_span = (half_thick_m * 2.45).clamp(0.38, 0.62);
+        let head_span = (half_thick_m * 2.45).clamp(0.28, 1.15);
 
         // 1. Dark ink silhouette for pommel, shaft, and double-bit axe head.
         self.push_world_circle(
             cam,
             to_world(x_rim + 0.04, 0.0),
-            0.095 + outline,
+            pommel_r + outline,
             12,
             ARENA_INK_OUTLINE,
         );
@@ -2024,7 +2036,7 @@ impl MeshBuilder {
         self.push_world_circle(
             cam,
             to_world(x_rim + 0.04, 0.0),
-            0.095,
+            pommel_r,
             12,
             ARENA_BRONZE_GUARD,
         );
@@ -2056,7 +2068,7 @@ impl MeshBuilder {
             cam,
             to_world(f32::midpoint(head_start, x_tip - 0.10), 0.0),
             (x_tip - 0.10 - head_start).max(0.14) * 0.45,
-            0.14,
+            socket_ht,
             angle_rad,
             accent,
         );
@@ -2082,15 +2094,18 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.075_f32;
+        let w_scale = (half_thick_m / 0.075).clamp(0.65, 2.0);
+        let outline = 0.075_f32 * (1.0 + (w_scale - 1.0) * 0.45);
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
-        let head_len = (length_m * 0.34).clamp(0.45, 0.95);
-        let x_collar = (x_tip - head_len).max(x_rim + 0.35);
+        let head_len = (length_m * 0.34).clamp(0.40, 1.10);
+        let x_collar = (x_tip - head_len).max(x_rim + 0.30);
         let shaft_cx = f32::midpoint(x_rim, x_collar);
         let shaft_half_len = ((x_collar - x_rim) * 0.5).max(0.12);
-        let shaft_half_thick = 0.056_f32;
-        let head_ht = (half_thick_m * 1.9).clamp(0.14, 0.24);
+        let shaft_half_thick = 0.056_f32 * w_scale;
+        let head_ht = (half_thick_m * 1.9).clamp(0.10, 0.42);
+        let butt_r = 0.075_f32 * w_scale;
+        let rib_ht = 0.036_f32 * w_scale;
 
         // 1. Dark ink silhouette.
         self.push_world_oriented_rect(
@@ -2104,7 +2119,7 @@ impl MeshBuilder {
         self.push_world_oriented_rect(
             cam,
             to_world(x_collar, 0.0),
-            0.065 + outline,
+            0.065 * w_scale + outline,
             head_ht * 0.9 + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
@@ -2132,14 +2147,14 @@ impl MeshBuilder {
         self.push_world_circle(
             cam,
             to_world(x_rim + 0.04, 0.0),
-            0.075,
+            butt_r,
             10,
             ARENA_BRONZE_GUARD,
         );
         self.push_world_oriented_rect(
             cam,
             to_world(x_collar, 0.0),
-            0.06,
+            0.06 * w_scale,
             head_ht * 0.82,
             angle_rad,
             PRIMARY,
@@ -2160,7 +2175,7 @@ impl MeshBuilder {
             cam,
             to_world(x_collar + head_len * 0.44, 0.0),
             head_len * 0.30,
-            0.036,
+            rib_ht,
             angle_rad,
             accent,
         );
@@ -2193,7 +2208,7 @@ impl MeshBuilder {
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
         let x_shield_back = x_rim + 0.24;
-        let shield_span = (half_thick_m * 2.15).clamp(0.42, 1.55);
+        let shield_span = (half_thick_m * 2.15).clamp(0.30, 1.55);
         let shield_mid = f32::midpoint(x_shield_back, x_tip);
         let tip_bevel = 0.14 * prop_scale;
 
@@ -2304,7 +2319,7 @@ impl MeshBuilder {
         origin_m: [f32; 2],
         start_offset_m: f32,
         length_m: f32,
-        _half_thick_m: f32,
+        half_thick_m: f32,
         angle_rad: f32,
         accent: LinearColor,
     ) {
@@ -2315,46 +2330,54 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.065_f32;
+        let w_scale = (half_thick_m / 0.12).clamp(0.65, 2.0);
+        let outline = 0.065_f32 * (1.0 + (w_scale - 1.0) * 0.45);
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
         let x_riser = x_rim + length_m * 0.46;
         let x_string = x_rim + 0.12;
-        let limb_span = (length_m * 0.56).clamp(0.45, 0.78);
+        let limb_span = (length_m * 0.56).clamp(0.36, 1.10);
 
         // 1. Bowstring + recurved limbs (ink outline then bronze fill).
         self.push_world_segment(
             cam,
             to_world(x_string, -limb_span),
             to_world(x_string, limb_span),
-            0.036,
+            0.036 * w_scale,
             ON_SURFACE,
         );
         for side in [-1.0_f32, 1.0_f32] {
-            let a = to_world(x_riser, side * 0.06);
+            let a = to_world(x_riser, side * 0.06 * w_scale);
             let b = to_world(x_string, side * limb_span);
-            self.push_world_segment(cam, a, b, 0.11 + outline, ARENA_INK_OUTLINE);
-            self.push_world_segment(cam, a, b, 0.095, ARENA_BRONZE_GUARD);
+            self.push_world_segment(cam, a, b, 0.11 * w_scale + outline, ARENA_INK_OUTLINE);
+            self.push_world_segment(cam, a, b, 0.095 * w_scale, ARENA_BRONZE_GUARD);
         }
 
         // 2. Riser grip handle in leather + accent wrap.
         self.push_world_oriented_rect(
             cam,
             to_world(x_riser, 0.0),
-            0.09 + outline * 0.7,
-            0.16 + outline * 0.7,
+            0.09 * w_scale + outline * 0.7,
+            0.16 * w_scale + outline * 0.7,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
         self.push_world_oriented_rect(
             cam,
             to_world(x_riser, 0.0),
-            0.08,
-            0.15,
+            0.08 * w_scale,
+            0.15 * w_scale,
             angle_rad,
             ARENA_LEATHER_GRIP,
         );
-        self.push_world_oriented_rect(cam, to_world(x_riser, 0.0), 0.05, 0.10, angle_rad, accent);
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_riser, 0.0),
+            0.05 * w_scale,
+            0.10 * w_scale,
+            angle_rad,
+            accent,
+        );
 
         // 3. Nocked arrow shaft + arrowhead pointing cleanly to `x_tip`.
         let arrow_cx = f32::midpoint(x_string, x_tip - 0.14);
@@ -2363,7 +2386,7 @@ impl MeshBuilder {
             cam,
             to_world(arrow_cx, 0.0),
             arrow_hl + 0.04,
-            0.042 + 0.03,
+            0.042 * w_scale + 0.03,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
@@ -2371,16 +2394,18 @@ impl MeshBuilder {
             cam,
             to_world(arrow_cx, 0.0),
             arrow_hl,
-            0.036,
+            0.036 * w_scale,
             angle_rad,
             ARENA_LEATHER_GRIP,
         );
+        let head_w = 0.14 * w_scale;
+        let head_inner_w = 0.095 * w_scale;
         self.push_world_quad_gradient(
             cam,
             [
-                to_world(x_tip - 0.24, -0.14),
+                to_world(x_tip - 0.24, -head_w),
                 to_world(x_tip + 0.04, 0.0),
-                to_world(x_tip - 0.24, 0.14),
+                to_world(x_tip - 0.24, head_w),
                 to_world(x_tip - 0.18, 0.0),
             ],
             [ARENA_INK_OUTLINE; 4],
@@ -2388,9 +2413,9 @@ impl MeshBuilder {
         self.push_world_quad_gradient(
             cam,
             [
-                to_world(x_tip - 0.21, -0.095),
+                to_world(x_tip - 0.21, -head_inner_w),
                 to_world(x_tip, 0.0),
-                to_world(x_tip - 0.21, 0.095),
+                to_world(x_tip - 0.21, head_inner_w),
                 to_world(x_tip - 0.16, 0.0),
             ],
             [ON_SURFACE; 4],
@@ -2406,7 +2431,7 @@ impl MeshBuilder {
         origin_m: [f32; 2],
         start_offset_m: f32,
         length_m: f32,
-        _half_thick_m: f32,
+        half_thick_m: f32,
         angle_rad: f32,
         accent: LinearColor,
     ) {
@@ -2417,14 +2442,15 @@ impl MeshBuilder {
                 origin_m[1] + lx * sin_a + ly * cos_a,
             ]
         };
-        let outline = 0.07_f32;
+        let w_scale = (half_thick_m / 0.08).clamp(0.65, 2.0);
+        let outline = 0.07_f32 * (1.0 + (w_scale - 1.0) * 0.45);
         let x_rim = start_offset_m + 0.09;
         let x_tip = start_offset_m + length_m;
-        let gem_len = (length_m * 0.34).clamp(0.34, 0.52);
-        let x_collar = (x_tip - gem_len).max(x_rim + 0.28);
+        let gem_len = (length_m * 0.34).clamp(0.28, 0.68);
+        let x_collar = (x_tip - gem_len).max(x_rim + 0.24);
         let shaft_cx = f32::midpoint(x_rim, x_collar);
         let shaft_hl = ((x_collar - x_rim) * 0.5).max(0.10);
-        let gem_r = (gem_len * 0.52).clamp(0.18, 0.28);
+        let gem_r = (gem_len * 0.52 * w_scale).clamp(0.14, 0.46);
         let gem_cx = f32::midpoint(x_collar, x_tip);
 
         // 1. Dark ink silhouette.
@@ -2432,15 +2458,15 @@ impl MeshBuilder {
             cam,
             to_world(shaft_cx, 0.0),
             shaft_hl + outline,
-            0.058 + outline,
+            0.058 * w_scale + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
         self.push_world_oriented_rect(
             cam,
             to_world(x_collar, 0.0),
-            0.065 + outline,
-            0.14 + outline,
+            0.065 * w_scale + outline,
+            0.14 * w_scale + outline,
             angle_rad,
             ARENA_INK_OUTLINE,
         );
@@ -2460,11 +2486,18 @@ impl MeshBuilder {
             cam,
             to_world(shaft_cx, 0.0),
             shaft_hl,
-            0.055,
+            0.055 * w_scale,
             angle_rad,
             ARENA_LEATHER_GRIP,
         );
-        self.push_world_oriented_rect(cam, to_world(x_collar, 0.0), 0.06, 0.13, angle_rad, PRIMARY);
+        self.push_world_oriented_rect(
+            cam,
+            to_world(x_collar, 0.0),
+            0.06 * w_scale,
+            0.13 * w_scale,
+            angle_rad,
+            PRIMARY,
+        );
 
         // 3. Flat faceted crystal finial + warm cream inner facet.
         self.push_world_quad_gradient(
@@ -2633,20 +2666,23 @@ impl MeshBuilder {
         let r = body_radius_m;
         let ox = center_m[0] + look_offset_m[0];
         let oy = center_m[1] + look_offset_m[1];
-        let eye_dx = r * 0.30;
+        let (eye_dx, half_w, pad) = if r < 0.50 {
+            (r * 0.27, r * 0.175, (r * 0.055).min(0.03))
+        } else {
+            (r * 0.30, r * 0.19, 0.03)
+        };
         let eye_y = oy - r * 0.04;
-        let half_w = r * 0.19;
         let half_h = r * 0.11;
         let slant = r * 0.09;
 
         // Left sharp inward-slanted eye (outer-top -> inner-bottom).
         let left_outline = [
-            [ox - eye_dx - half_w - 0.03, eye_y + half_h + slant + 0.03],
-            [ox - eye_dx + half_w + 0.03, eye_y + half_h - slant + 0.03],
-            [ox - eye_dx + half_w * 0.72 + 0.03, eye_y - half_h - 0.03],
+            [ox - eye_dx - half_w - pad, eye_y + half_h + slant + pad],
+            [ox - eye_dx + half_w + pad, eye_y + half_h - slant + pad],
+            [ox - eye_dx + half_w * 0.72 + pad, eye_y - half_h - pad],
             [
-                ox - eye_dx - half_w * 0.65 - 0.03,
-                eye_y - half_h + slant * 0.45 - 0.03,
+                ox - eye_dx - half_w * 0.65 - pad,
+                eye_y - half_h + slant * 0.45 - pad,
             ],
         ];
         let left_white = [
@@ -2658,13 +2694,13 @@ impl MeshBuilder {
 
         // Right sharp inward-slanted eye (mirrored).
         let right_outline = [
-            [ox + eye_dx - half_w - 0.03, eye_y + half_h - slant + 0.03],
-            [ox + eye_dx + half_w + 0.03, eye_y + half_h + slant + 0.03],
+            [ox + eye_dx - half_w - pad, eye_y + half_h - slant + pad],
+            [ox + eye_dx + half_w + pad, eye_y + half_h + slant + pad],
             [
-                ox + eye_dx + half_w * 0.65 + 0.03,
-                eye_y - half_h + slant * 0.45 - 0.03,
+                ox + eye_dx + half_w * 0.65 + pad,
+                eye_y - half_h + slant * 0.45 - pad,
             ],
-            [ox + eye_dx - half_w * 0.72 - 0.03, eye_y - half_h - 0.03],
+            [ox + eye_dx - half_w * 0.72 - pad, eye_y - half_h - pad],
         ];
         let right_white = [
             [ox + eye_dx - half_w, eye_y + half_h - slant],
@@ -2816,14 +2852,15 @@ impl MeshBuilder {
     ) {
         let r = body_radius_m.max(0.2);
         let cx = center_m[0];
-        let base_y = center_m[1] + r + 0.05;
-        let width = r * 1.10;
+        let base_y = center_m[1] + r + 0.08;
+        // 1.20x larger regal crown proportion relative to the Boss's scaled body radius.
+        let width = r * 1.32;
         let hw = width * 0.5;
-        let height = r * 0.62;
+        let height = r * 0.74;
         let top_y = base_y + height;
         let band_h = height * 0.30;
         let band_top = base_y + band_h;
-        let pad = 0.045;
+        let pad = 0.055;
 
         let left_spike = [
             [cx - hw, band_top],
@@ -2891,7 +2928,7 @@ impl MeshBuilder {
         } else {
             TEXT_CREAM_LIGHT
         };
-        let jewel_r = (r * 0.085).clamp(0.04, 0.085);
+        let jewel_r = (r * 0.105).clamp(0.05, 0.12);
         for tip in [
             [cx - hw * 0.90, top_y - height * 0.14],
             [cx, top_y],

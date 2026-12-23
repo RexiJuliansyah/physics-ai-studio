@@ -1048,7 +1048,12 @@ impl FxState {
                     seed_phase,
                 );
             }
-            SimEvent::Eliminated { position, .. } => {
+            SimEvent::Eliminated {
+                runner_id,
+                position,
+                ..
+            } => {
+                let elim_pal = resolve_fighter_orb_palette(contestants, runner_id);
                 if snapshot.stats.is_finished {
                     self.shake_intensity = self.shake_intensity.max(self.feel.ko_camera_shake);
                     self.spawn_burst(
@@ -1073,12 +1078,34 @@ impl FxState {
                         *position,
                         [1.0, 0.0],
                         PI,
-                        16,
+                        12,
                         19.0,
                         0.08,
                         18,
                         IMPACT_FLASH_IVORY,
                         seed_phase + 0.3,
+                    );
+                    self.spawn_directional_sparks(
+                        *position,
+                        [1.0, 0.0],
+                        PI,
+                        12,
+                        16.0,
+                        0.09,
+                        22,
+                        elim_pal.ring,
+                        seed_phase + 0.85,
+                    );
+                    self.spawn_directional_sparks(
+                        *position,
+                        [1.0, 0.0],
+                        PI,
+                        6,
+                        13.5,
+                        0.075,
+                        18,
+                        elim_pal.highlight,
+                        seed_phase + 1.4,
                     );
                     self.rings.push(ShockRing {
                         pos: *position,
@@ -1092,6 +1119,16 @@ impl FxState {
                     });
                     self.rings.push(ShockRing {
                         pos: *position,
+                        radius: 0.32,
+                        thickness: 0.09,
+                        expand_speed: 14.0,
+                        ttl: 20,
+                        max_ttl: 20,
+                        is_gold: false,
+                        accent_color: Some(elim_pal.ring),
+                    });
+                    self.rings.push(ShockRing {
+                        pos: *position,
                         radius: 0.25,
                         thickness: 0.075,
                         expand_speed: 16.0,
@@ -1102,8 +1139,8 @@ impl FxState {
                     });
                     self.ko_banner = Some(String::from("KO!"));
                 } else {
-                    // Mid-raid Mini-KO: lighter mini-shatter + transient `"N DOWN!"` callout
-                    // without setting `ko_banner` so the remaining wave plays cleanly.
+                    // Mid-raid Mini-KO: lighter mini-shatter tinted with the eliminated Raider's
+                    // uniform squad color + transient `"N DOWN!"` callout without setting `ko_banner`.
                     self.mini_ko_count = self.mini_ko_count.saturating_add(1);
                     self.shake_intensity = self.shake_intensity.max(self.feel.mini_ko_camera_shake);
                     self.spawn_burst(
@@ -1128,12 +1165,34 @@ impl FxState {
                         *position,
                         [1.0, 0.0],
                         PI,
-                        8,
+                        6,
                         15.5,
                         0.07,
                         14,
                         IMPACT_FLASH_IVORY,
                         seed_phase + 0.3,
+                    );
+                    self.spawn_directional_sparks(
+                        *position,
+                        [1.0, 0.0],
+                        PI,
+                        10,
+                        14.0,
+                        0.085,
+                        18,
+                        elim_pal.ring,
+                        seed_phase + 0.9,
+                    );
+                    self.spawn_directional_sparks(
+                        *position,
+                        [1.0, 0.0],
+                        PI,
+                        4,
+                        12.0,
+                        0.07,
+                        15,
+                        elim_pal.highlight,
+                        seed_phase + 1.5,
                     );
                     self.rings.push(ShockRing {
                         pos: *position,
@@ -1144,6 +1203,16 @@ impl FxState {
                         max_ttl: 18,
                         is_gold: true,
                         accent_color: None,
+                    });
+                    self.rings.push(ShockRing {
+                        pos: *position,
+                        radius: 0.28,
+                        thickness: 0.075,
+                        expand_speed: 12.5,
+                        ttl: 15,
+                        max_ttl: 15,
+                        is_gold: false,
+                        accent_color: Some(elim_pal.ring),
                     });
                     self.rings.push(ShockRing {
                         pos: *position,

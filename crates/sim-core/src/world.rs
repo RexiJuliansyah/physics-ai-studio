@@ -37,7 +37,8 @@ use crate::projectile::{
 };
 use crate::schema::{
     DEFAULT_HP_SIZE_ALPHA, FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE,
-    MIN_FIGHTER_SIZE_SCALE, MatchConfig, PhysicsProfile, PrefabKind, WeaponArchetype, is_exact_one,
+    MIN_FIGHTER_SIZE_SCALE, MatchConfig, PhysicsProfile, PrefabKind, WeaponArchetype, is_exact_f32,
+    is_exact_one,
 };
 use crate::script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS,
@@ -3361,7 +3362,11 @@ fn spawn_single_contestant(
         let alpha = ov
             .and_then(|o| o.hp_size_alpha)
             .unwrap_or(DEFAULT_HP_SIZE_ALPHA);
-        let scaled = w.base_hp * size_scale.powf(alpha);
+        let scaled = if is_exact_f32(alpha, 0.0) {
+            w.base_hp
+        } else {
+            w.base_hp * size_scale.powf(alpha)
+        };
         if is_exact_one(role_hp_mult) {
             scaled
         } else {

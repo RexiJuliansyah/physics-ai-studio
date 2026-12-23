@@ -24,7 +24,12 @@ use sim_render::hitstop::{
     HitstopTier, MINI_KO_HITSTOP_FRAMES, build_expanded_timeline, classify_tick_hitstop,
 };
 use sim_render::mesh::MeshBuilder;
-use sim_render::palette::{ON_SURFACE, orb_palette_hue_deg, resolve_contestant_orb_palettes};
+use sim_render::palette::{
+    BOSS_HUE_CONTRAST_MIN_DEG, ON_SURFACE, RAIDER_SQUAD_1V2_COBALT, RAIDER_SQUAD_1V3_EMERALD,
+    RAIDER_SQUAD_1V4_AMETHYST, hue_distance_deg, orb_palette_for_weapon, orb_palette_hue_deg,
+    raider_squad_palette_for_boss, raider_squad_palettes_for_boss, resolve_contestant_orb_palettes,
+    resolve_fighter_orb_palette,
+};
 use sim_render::{
     AnnouncerTrack, ArenaInteriorBounds, AspectRatio, AudioTrack, Camera2D, FxState,
     OffscreenRenderer, RaidFinaleSceneSpec, RaidIntroSceneSpec, RaidSpotlightSceneSpec,
@@ -454,7 +459,7 @@ fn arrow_glyphs_render_non_blank_and_four_clone_hues_stay_widely_separated() -> 
         "`<` glyph must emit visible triangles"
     );
 
-    // Verify 4 identical Raider weapons spread evenly (~90 deg apart) without colliding.
+    // Verify 4 identical FFA (`FighterRole::Normal`) clones spread evenly (~90 deg apart).
     let katana = starter_weapon_catalog()
         .into_iter()
         .find(|w| w.id == "demon_katana")
@@ -465,8 +470,8 @@ fn arrow_glyphs_render_non_blank_and_four_clone_hues_stay_widely_separated() -> 
             spawn_node_id: format!("spawn_{i}"),
             weapon: katana.clone(),
             ultimate_override: None,
-            team_id: Some(RAIDER_TEAM_ID),
-            role: FighterRole::Raider,
+            team_id: None,
+            role: FighterRole::Normal,
             overrides: None,
         })
         .collect();
@@ -947,6 +952,223 @@ fn smooth_60fps_feel_eliminates_arena_shake_and_isolates_orb_jitter_in_1v1_and_1
     assert!(fx_mini.is_hitstop_active());
     assert!(fx_mini.shake_intensity > 0.4);
     assert!(fx_mini.camera_punch_px[0].hypot(fx_mini.camera_punch_px[1]) >= 4.0);
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn uniform_raider_squad_palettes_differ_across_1v2_1v3_1v4_and_respect_boss_hue_guard() -> TestResult
+{
+    let catalog = starter_weapon_catalog();
+    let find_weapon = |id: &str| -> Result<sim_core::WeaponConfig, Box<dyn std::error::Error>> {
+        catalog
+            .iter()
+            .find(|w| w.id == id)
+            .cloned()
+            .ok_or_else(|| format!("missing weapon {id}").into())
+    };
+
+    // 1. Executioner Axe Boss: 1v2=Cobalt, 1v3=Emerald, 1v4=Amethyst, all Raiders uniform per wave.
+    let axe = find_weapon("executioner_axe")?;
+    let wave_rosters: [(usize, Vec<&str>, sim_render::palette::OrbPalette); 3] = [
+        (
+            2,
+            vec!["colosseum_gladius", "primal_spear"],
+            RAIDER_SQUAD_1V2_COBALT,
+        ),
+        (
+            3,
+            vec!["aegis_shield", "arcane_wand", "dragon_slayer"],
+            RAIDER_SQUAD_1V3_EMERALD,
+        ),
+        (
+            4,
+            vec!["demon_katana", "aegis_shield", "titan_bow", "arcane_wand"],
+            RAIDER_SQUAD_1V4_AMETHYST,
+        ),
+    ];
+
+    let mut squad_hexes = Vec::new();
+    for (count, raider_ids, expected_pal) in &wave_rosters {
+        let mut contestants = vec![ContestantConfig {
+            id: "boss_executioner_axe".to_owned(),
+            spawn_node_id: "spawn_boss".to_owned(),
+            weapon: axe.clone(),
+            ultimate_override: None,
+            team_id: Some(BOSS_TEAM_ID),
+            role: FighterRole::RaidBoss,
+            overrides: None,
+        }];
+        for (idx, wid) in raider_ids.iter().enumerate() {
+            contestants.push(ContestantConfig {
+                id: format!("raider_{}_{wid}", idx + 1),
+                spawn_node_id: format!("spawn_raider_{idx}"),
+                weapon: find_weapon(wid)?,
+                ultimate_override: None,
+                team_id: Some(RAIDER_TEAM_ID),
+                role: FighterRole::Raider,
+                overrides: None,
+            });
+        }
+        let ordered: Vec<&str> = contestants.iter().map(|c| c.id.as_str()).collect();
+        let cmap: BTreeMap<&str, &ContestantConfig> =
+            contestants.iter().map(|c| (c.id.as_str(), c)).collect();
+        let resolved = resolve_contestant_orb_palettes(&ordered, &cmap);
+
+        // Boss retains its canonical weapon palette.
+        assert_eq!(
+            resolved["boss_executioner_axe"],
+            orb_palette_for_weapon(&axe.id, &axe.color_hex)
+        );
+        // Every Raider in this wave shares the exact same uniform squad palette.
+        for raider in &contestants[1..] {
+            assert_eq!(
+                resolved[raider.id.as_str()],
+                *expected_pal,
+                "1v{count} Raider {} must share uniform squad palette",
+                raider.id
+            );
+            assert_eq!(
+                resolve_fighter_orb_palette(&contestants, &raider.id),
+                *expected_pal,
+                "resolve_fighter_orb_palette must agree with resolve_contestant_orb_palettes"
+            );
+        }
+        squad_hexes.push(expected_pal.hex);
+    }
+    assert_ne!(squad_hexes[0], squad_hexes[1]);
+    assert_ne!(squad_hexes[1], squad_hexes[2]);
+    assert_ne!(squad_hexes[0], squad_hexes[2]);
+
+    // 2. Boss-Hue Contrast Guard: deterministic >= 50 deg separation and mutual distinctness for
+    //    every starter weapon (specifically verifying blue `aegis_shield` and purple `arcane_wand`).
+    for weapon in &catalog {
+        let boss_pal = orb_palette_for_weapon(&weapon.id, &weapon.color_hex);
+        let boss_hue = orb_palette_hue_deg(boss_pal);
+        let [p2, p3, p4] = raider_squad_palettes_for_boss(boss_pal);
+        assert_eq!(p2, raider_squad_palette_for_boss(2, boss_pal));
+        assert_eq!(p3, raider_squad_palette_for_boss(3, boss_pal));
+        assert_eq!(p4, raider_squad_palette_for_boss(4, boss_pal));
+        assert_ne!(
+            p2.hex, p3.hex,
+            "1v2 & 1v3 must differ for Boss {}",
+            weapon.id
+        );
+        assert_ne!(
+            p3.hex, p4.hex,
+            "1v3 & 1v4 must differ for Boss {}",
+            weapon.id
+        );
+        assert_ne!(
+            p2.hex, p4.hex,
+            "1v2 & 1v4 must differ for Boss {}",
+            weapon.id
+        );
+        for (tier, pal) in [("1v2", p2), ("1v3", p3), ("1v4", p4)] {
+            let d = hue_distance_deg(boss_hue, orb_palette_hue_deg(pal));
+            assert!(
+                d >= BOSS_HUE_CONTRAST_MIN_DEG,
+                "Boss {} ({boss_hue:.1} deg) vs {tier} {} ({:.1} deg): hue distance {d:.1} < 50 deg",
+                weapon.id,
+                pal.hex,
+                orb_palette_hue_deg(pal)
+            );
+        }
+    }
+
+    // Explicitly verify blue Aegis Shield shifts 1v2 off Cobalt and purple Arcane Wand shifts 1v4 off Amethyst.
+    let aegis_pal = orb_palette_for_weapon("aegis_shield", "#7A8491");
+    assert_ne!(
+        raider_squad_palette_for_boss(2, aegis_pal),
+        RAIDER_SQUAD_1V2_COBALT,
+        "Aegis Shield (blue) Boss must trigger guard on 1v2 Cobalt"
+    );
+    let wand_pal = orb_palette_for_weapon("arcane_wand", "#86628E");
+    assert_ne!(
+        raider_squad_palette_for_boss(4, wand_pal),
+        RAIDER_SQUAD_1V4_AMETHYST,
+        "Arcane Wand (purple) Boss must trigger guard on 1v4 Amethyst"
+    );
+
+    // 3. Standard 1v1 (`FighterRole::Normal`, no Boss) preserves exact per-weapon palettes.
+    let duel = sim_core::build_duel_match(7, "demon_katana", "aegis_shield")?;
+    let duel_ids: Vec<&str> = duel.contestants.iter().map(|c| c.id.as_str()).collect();
+    let duel_map: BTreeMap<&str, &ContestantConfig> = duel
+        .contestants
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    let duel_pals = resolve_contestant_orb_palettes(&duel_ids, &duel_map);
+    assert_eq!(
+        duel_pals["demon_katana"],
+        orb_palette_for_weapon("demon_katana", "#3D4F63")
+    );
+    assert_eq!(
+        duel_pals["aegis_shield"],
+        orb_palette_for_weapon("aegis_shield", "#7A8491")
+    );
+
+    // 4. Option B (fixed arena_scale=1.00, Boss 1.45x, Raiders 0.78x) emits squad-colored shatter
+    //    particles on Mini-KO and keeps 9:16 Shorts safe-zone 100% leak-free.
+    let mut opt_b = preset_s7_boss_raid_config();
+    opt_b.boss_base_overrides.size_scale = Some(sim_core::DEFAULT_BOSS_SIZE_SCALE);
+    opt_b.boss_base_overrides.role_hp_mult = Some(3.05);
+    for wave in &mut opt_b.waves {
+        wave.arena_scale = Some(1.00);
+        wave.raider_overrides = Some(sim_core::default_raider_override_for_squad(
+            wave.raider_weapon_ids.len(),
+        ));
+    }
+    let w4_match = build_raid_wave_match(&opt_b, 3, 2026, None, None)?;
+    let compiled = CompiledMatch::try_new(&w4_match)?;
+    let mut world = SimulationWorld::from_compiled(&compiled, 2026)?;
+    let mut snap = world.step_tick();
+    snap.bodies[0].enraged = true;
+    snap.bodies[1].hp = 0.0;
+    snap.bodies[1].eliminated = true;
+    snap.stats.is_finished = false;
+    snap.events = vec![SimEvent::Eliminated {
+        tick: snap.tick,
+        runner_id: w4_match.contestants[1].id.clone(),
+        killer_id: Some(w4_match.contestants[0].id.clone()),
+        position: [1.5, 1.0],
+    }];
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &w4_match.contestants);
+    assert!(
+        fx.particles
+            .iter()
+            .any(|p| p.color == Some(RAIDER_SQUAD_1V4_AMETHYST.ring)),
+        "1v4 Raider Mini-KO shatter particles must use uniform Royal Amethyst squad color"
+    );
+
+    let mut r9 = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark),
+    )?;
+    let rgba9 =
+        r9.render_frame_with_banner(&w4_match.arena, &w4_match.contestants, &snap, &fx, None)?;
+    let bg = [rgba9[8], rgba9[9], rgba9[10]];
+    for y in 1270..1498 {
+        for x in 901..1080 {
+            let off = (y * 1080 + x) * 4;
+            assert_eq!(
+                [rgba9[off], rgba9[off + 1], rgba9[off + 2]],
+                bg,
+                "Option B 9:16 Raider HUD leaked past x=900 at ({x}, {y})"
+            );
+        }
+    }
+    for y in 1477..1920 {
+        for x in 0..1080 {
+            let off = (y * 1080 + x) * 4;
+            assert_eq!(
+                [rgba9[off], rgba9[off + 1], rgba9[off + 2]],
+                bg,
+                "Option B 9:16 Raider HUD leaked below y=1476 at ({x}, {y})"
+            );
+        }
+    }
 
     Ok(())
 }

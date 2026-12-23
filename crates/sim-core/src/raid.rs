@@ -19,7 +19,7 @@ use crate::prefab::boundary_inner_vertices;
 use crate::schema::{
     ArenaPreset, BOSS_TEAM_ID, ContestantConfig, DEFAULT_HP_SIZE_ALPHA, FighterOverride,
     FighterRole, MatchConfig, MatchRules, PhysicsProfile, RAIDER_TEAM_ID, SCHEMA_VERSION,
-    arena_for_raid, is_exact_one,
+    arena_for_raid, arena_for_raid_with_radii, is_exact_f32, is_exact_one,
 };
 use crate::snapshot::SimEvent;
 use crate::tournament::{MAX_TOURNAMENT_MATCH_DURATION_SECS, SeedHuntParams};
@@ -47,6 +47,32 @@ pub const DEFAULT_RAID_MAX_DURATION_SECS: f32 = 42.0;
 
 /// Default number of candidate seeds evaluated per Raid wave when no override is pinned.
 pub const DEFAULT_RAID_MAX_ATTEMPTS: u32 = 32;
+
+/// Default Giant Boss body size multiplier for Option B Progressive Swarm Raids (`1.45×`).
+pub const DEFAULT_BOSS_SIZE_SCALE: f32 = 1.45;
+
+/// Returns the Option B Progressive Swarm Raider `size_scale` for `raider_count` fighters
+/// (`0.85` for 1v2, `0.82` for 1v3, `0.78` for 1v4+).
+#[must_use]
+pub const fn default_raider_size_scale(raider_count: usize) -> f32 {
+    match raider_count {
+        0..=2 => 0.85,
+        3 => 0.82,
+        _ => 0.78,
+    }
+}
+
+/// Builds the canonical Option B Raider [`FighterOverride`] for a squad of `raider_count`:
+/// progressive agile body scale (`0.85 / 0.82 / 0.78`) with `hp_size_alpha = 0.0` so every
+/// Raider retains its exact Season 2 `base_hp` while receiving size-compensated physics.
+#[must_use]
+pub fn default_raider_override_for_squad(raider_count: usize) -> FighterOverride {
+    FighterOverride {
+        size_scale: Some(default_raider_size_scale(raider_count)),
+        hp_size_alpha: Some(0.0),
+        ..FighterOverride::default()
+    }
+}
 
 const fn default_true() -> bool {
     true
@@ -151,8 +177,8 @@ pub struct RaidWaveConfig {
     pub label: String,
     /// 2..=4 starter weapon IDs comprising the Raider Squad for this wave.
     pub raider_weapon_ids: Vec<String>,
-    /// Optional arena geometry scale factor (`0.8..=2.0`); defaults to `1.0` (1v2),
-    /// `1.15` (1v3), or `1.20` (1v4) when omitted.
+    /// Optional arena geometry scale factor (`0.8..=2.0`); defaults to fixed `1.00` across all
+    /// wave sizes (Option B uniform framing) when omitted.
     #[serde(default)]
     pub arena_scale: Option<f32>,
     /// Optional per-wave Boss overrides merged on top of [`BossRaidConfig::boss_base_overrides`].
@@ -164,15 +190,10 @@ pub struct RaidWaveConfig {
 }
 
 impl RaidWaveConfig {
-    /// Resolves the effective arena scale factor (`1.0` for 1v2, `1.15` for 1v3, `1.20` for 1v4).
+    /// Resolves the effective arena scale factor (defaults to uniform `1.00` for Option B).
     #[must_use]
     pub fn effective_arena_scale(&self) -> f32 {
-        let default_scale = match self.raider_weapon_ids.len() {
-            0..=2 => 1.0,
-            3 => 1.15,
-            _ => 1.20,
-        };
-        self.arena_scale.unwrap_or(default_scale)
+        self.arena_scale.unwrap_or(1.0)
     }
 }
 
@@ -481,15 +502,32 @@ pub fn build_raid_wave_match(
         boss_ov.initial_ult_gauge = Some(gauge);
     }
     let eff_boss_radius = boss_weapon.body_radius * boss_ov.effective_size_scale();
+    let raider_ov = config.effective_raider_overrides_for_wave(wave_index);
+    let raider_size_scale = raider_ov.effective_size_scale();
+    let mut raider_weapons = Vec::with_capacity(wave.raider_weapon_ids.len());
+    let mut max_raider_radius = 0.55_f32 * raider_size_scale;
+    for weapon_id in &wave.raider_weapon_ids {
+        let weapon = catalog
+            .iter()
+            .find(|w| w.id == *weapon_id)
+            .cloned()
+            .ok_or_else(|| SimError::UnknownWeaponId {
+                id: weapon_id.clone(),
+                available: available.clone(),
+            })?;
+        max_raider_radius = max_raider_radius.max(weapon.body_radius * raider_size_scale);
+        raider_weapons.push(weapon);
+    }
 
-    let arena = arena_for_raid(
+    let arena = arena_for_raid_with_radii(
         config.arena,
         wave.effective_arena_scale(),
         wave.raider_weapon_ids.len(),
         eff_boss_radius,
+        max_raider_radius,
     )?;
 
-    let mut contestants = Vec::with_capacity(1 + wave.raider_weapon_ids.len());
+    let mut contestants = Vec::with_capacity(1 + raider_weapons.len());
     contestants.push(ContestantConfig {
         id: format!("boss_{}", boss_weapon.id),
         spawn_node_id: "spawn_boss".to_owned(),
@@ -500,19 +538,10 @@ pub fn build_raid_wave_match(
         overrides: (!boss_ov.is_identity()).then_some(boss_ov),
     });
 
-    let raider_ov = config.effective_raider_overrides_for_wave(wave_index);
-    let mut seen_raider_weapons: BTreeMap<&str, usize> = BTreeMap::new();
-    for (idx, weapon_id) in wave.raider_weapon_ids.iter().enumerate() {
-        let mut weapon = catalog
-            .iter()
-            .find(|w| w.id == *weapon_id)
-            .cloned()
-            .ok_or_else(|| SimError::UnknownWeaponId {
-                id: weapon_id.clone(),
-                available: available.clone(),
-            })?;
+    let mut seen_raider_weapons: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, mut weapon) in raider_weapons.into_iter().enumerate() {
         // Alternate spin direction on duplicate raider weapons so clones clash naturally.
-        let count = seen_raider_weapons.entry(weapon_id.as_str()).or_insert(0);
+        let count = seen_raider_weapons.entry(weapon.id.clone()).or_insert(0);
         if *count % 2 == 1 {
             weapon.initial_angular_velocity = -weapon.initial_angular_velocity;
         }
@@ -558,7 +587,11 @@ pub fn compute_boss_wave_max_hp(config: &BossRaidConfig, wave_index: usize) -> f
         base_hp * role_hp_mult
     } else {
         let alpha = ov.hp_size_alpha.unwrap_or(DEFAULT_HP_SIZE_ALPHA);
-        let scaled = base_hp * s.powf(alpha);
+        let scaled = if is_exact_f32(alpha, 0.0) {
+            base_hp
+        } else {
+            base_hp * s.powf(alpha)
+        };
         if is_exact_one(role_hp_mult) {
             scaled
         } else {

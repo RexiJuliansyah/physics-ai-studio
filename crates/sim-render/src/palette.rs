@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use sim_core::ContestantConfig;
+use sim_core::{BOSS_TEAM_ID, ContestantConfig, FighterRole, RAIDER_TEAM_ID};
 
 /// RGBA color in linear floating-point space (`0.0..=1.0`).
 pub type LinearColor = [f32; 4];
@@ -333,16 +333,217 @@ fn clone_hue_shift_deg(clone_idx: u32, total_clones: u32) -> f32 {
     }
 }
 
+/// Minimum circular HSV hue separation in degrees enforced between a Raid Boss orb and the
+/// uniform Raider Squad faction color (`50°`).
+pub const BOSS_HUE_CONTRAST_MIN_DEG: f32 = 50.0;
+
+/// Uniform grounded Colosseum Raider Squad palette for `1v2` waves (**Cobalt Steel Blue**, `#3B7DD8`).
+pub const RAIDER_SQUAD_1V2_COBALT: OrbPalette = OrbPalette::from_srgb(
+    [0x3B, 0x7D, 0xD8],
+    [0x2B, 0x5E, 0xA8],
+    [0x9B, 0xC3, 0xF5],
+    "#3B7DD8",
+);
+
+/// Uniform grounded Colosseum Raider Squad palette for `1v3` waves (**Emerald Jade**, `#32B374`).
+pub const RAIDER_SQUAD_1V3_EMERALD: OrbPalette = OrbPalette::from_srgb(
+    [0x32, 0xB3, 0x74],
+    [0x23, 0x84, 0x55],
+    [0x8F, 0xE0, 0xB5],
+    "#32B374",
+);
+
+/// Uniform grounded Colosseum Raider Squad palette for `1v4+` waves (**Royal Amethyst**, `#8A4FC7`).
+pub const RAIDER_SQUAD_1V4_AMETHYST: OrbPalette = OrbPalette::from_srgb(
+    [0x8A, 0x4F, 0xC7],
+    [0x69, 0x36, 0xA0],
+    [0xCB, 0xA3, 0xF0],
+    "#8A4FC7",
+);
+
+/// Grounded Colosseum Boss-Hue Guard fallback #1 (**Deep Teal**, `#248F99`).
+pub const RAIDER_SQUAD_FALLBACK_TEAL: OrbPalette = OrbPalette::from_srgb(
+    [0x24, 0x8F, 0x99],
+    [0x1B, 0x6E, 0x78],
+    [0x86, 0xD3, 0xDB],
+    "#248F99",
+);
+
+/// Grounded Colosseum Boss-Hue Guard fallback #2 (**Burnished Ochre/Amber**, `#C98A2E`).
+pub const RAIDER_SQUAD_FALLBACK_OCHRE: OrbPalette = OrbPalette::from_srgb(
+    [0xC9, 0x8A, 0x2E],
+    [0x9E, 0x69, 0x1E],
+    [0xF0, 0xC6, 0x7F],
+    "#C98A2E",
+);
+
+/// Grounded Colosseum Boss-Hue Guard fallback #3 (**Crimson Slate**, `#B83E4A`).
+pub const RAIDER_SQUAD_FALLBACK_CRIMSON: OrbPalette = OrbPalette::from_srgb(
+    [0xB8, 0x3E, 0x4A],
+    [0x8E, 0x2C, 0x36],
+    [0xE8, 0x96, 0x9E],
+    "#B83E4A",
+);
+
+/// Returns the shortest circular distance in degrees (`0.0..=180.0`) between two HSV hues.
+#[must_use]
+pub fn hue_distance_deg(a_deg: f32, b_deg: f32) -> f32 {
+    let diff = (a_deg - b_deg).rem_euclid(360.0);
+    diff.min(360.0 - diff)
+}
+
+/// Resolves the deterministic uniform grounded Colosseum Raider Squad palettes for
+/// `[1v2, 1v3, 1v4+]` relative to `boss_palette`, enforcing the Boss-Hue Contrast Guard.
+///
+/// Primary assignments are **Cobalt Steel Blue** (`1v2`), **Emerald Jade** (`1v3`), and
+/// **Royal Amethyst** (`1v4+`). Whenever any tier falls within `< 50°` of `boss_palette`,
+/// it deterministically shifts to the unused grounded fallback (**Deep Teal**, **Burnished Ochre**,
+/// **Crimson Slate**) farthest from the Boss while keeping all three wave tiers mutually distinct.
+#[must_use]
+pub fn raider_squad_palettes_for_boss(boss_palette: OrbPalette) -> [OrbPalette; 3] {
+    let boss_hue = orb_palette_hue_deg(boss_palette);
+    let primaries = [
+        RAIDER_SQUAD_1V2_COBALT,
+        RAIDER_SQUAD_1V3_EMERALD,
+        RAIDER_SQUAD_1V4_AMETHYST,
+    ];
+    let fallbacks = [
+        RAIDER_SQUAD_FALLBACK_TEAL,
+        RAIDER_SQUAD_FALLBACK_OCHRE,
+        RAIDER_SQUAD_FALLBACK_CRIMSON,
+    ];
+
+    let mut assigned: [Option<OrbPalette>; 3] = [None, None, None];
+    let mut used_fallbacks = [false; 3];
+
+    // Pass 1: keep every primary tier that already satisfies >= 50 deg Boss contrast.
+    for (slot, &primary) in assigned.iter_mut().zip(primaries.iter()) {
+        if hue_distance_deg(orb_palette_hue_deg(primary), boss_hue) >= BOSS_HUE_CONTRAST_MIN_DEG {
+            *slot = Some(primary);
+        }
+    }
+
+    // Pass 2: fill any guarded tier with the unused grounded fallback farthest from the Boss
+    // (tie-breaking by greatest minimum hue separation from already-assigned tiers).
+    for (tier_idx, primary) in primaries.into_iter().enumerate() {
+        if assigned.get(tier_idx).copied().flatten().is_some() {
+            continue;
+        }
+        let mut best_fb_idx: Option<usize> = None;
+        let mut best_score = (-1.0_f32, -1.0_f32);
+        for (fb_idx, (&cand, &is_used)) in fallbacks.iter().zip(used_fallbacks.iter()).enumerate() {
+            if is_used {
+                continue;
+            }
+            let cand_hue = orb_palette_hue_deg(cand);
+            let boss_dist = hue_distance_deg(cand_hue, boss_hue);
+            let min_peer_dist = assigned
+                .iter()
+                .flatten()
+                .map(|peer| hue_distance_deg(cand_hue, orb_palette_hue_deg(*peer)))
+                .fold(180.0_f32, f32::min);
+            // Strongly prefer candidates >= 50 deg from the Boss, then farthest from Boss & peers.
+            let tier_bonus = if boss_dist >= BOSS_HUE_CONTRAST_MIN_DEG {
+                1000.0
+            } else {
+                0.0
+            };
+            let score = (tier_bonus + boss_dist, min_peer_dist);
+            if best_fb_idx.is_none()
+                || score.0 > best_score.0 + 1e-4
+                || ((score.0 - best_score.0).abs() <= 1e-4 && score.1 > best_score.1 + 1e-4)
+            {
+                best_fb_idx = Some(fb_idx);
+                best_score = score;
+            }
+        }
+        let chosen = if let Some(fb_idx) = best_fb_idx
+            && let Some(used_slot) = used_fallbacks.get_mut(fb_idx)
+            && let Some(&fb_pal) = fallbacks.get(fb_idx)
+        {
+            *used_slot = true;
+            fb_pal
+        } else {
+            primary
+        };
+        if let Some(slot) = assigned.get_mut(tier_idx) {
+            *slot = Some(chosen);
+        }
+    }
+
+    [
+        assigned[0].unwrap_or(RAIDER_SQUAD_1V2_COBALT),
+        assigned[1].unwrap_or(RAIDER_SQUAD_1V3_EMERALD),
+        assigned[2].unwrap_or(RAIDER_SQUAD_1V4_AMETHYST),
+    ]
+}
+
+/// Returns the uniform grounded Colosseum Raider Squad [`OrbPalette`] for a wave with
+/// `raider_count` Raiders (`2` -> Cobalt, `3` -> Emerald, `4+` -> Amethyst, guarded vs `boss_palette`).
+#[must_use]
+pub fn raider_squad_palette_for_boss(raider_count: usize, boss_palette: OrbPalette) -> OrbPalette {
+    let [p2, p3, p4] = raider_squad_palettes_for_boss(boss_palette);
+    match raider_count {
+        0..=2 => p2,
+        3 => p3,
+        _ => p4,
+    }
+}
+
+fn is_boss_contestant(cfg: &ContestantConfig) -> bool {
+    cfg.role == FighterRole::RaidBoss || cfg.team_id == Some(BOSS_TEAM_ID)
+}
+
+fn is_raider_contestant(cfg: &ContestantConfig) -> bool {
+    cfg.role == FighterRole::Raider || cfg.team_id == Some(RAIDER_TEAM_ID)
+}
+
 /// Resolves per-contestant [`OrbPalette`] entries in deterministic `ordered_ids` order (west -> east).
 ///
-/// When multiple fighters share the same `weapon.id`, 2-fighter mirror matches keep the `+165°`
-/// complementary shift, while 3+ clones space evenly around `360° / clone_count` so all Raiders
-/// stay visually distinct.
+/// - In Boss Raid matches (any [`FighterRole::RaidBoss`] or [`FighterRole::Raider`] present), the
+///   Boss keeps its canonical weapon palette while all Raiders share one uniform grounded Colosseum
+///   squad palette keyed by squad size (`1v2` Cobalt, `1v3` Emerald, `1v4+` Amethyst) with the
+///   deterministic `>= 50°` Boss-Hue Contrast Guard.
+/// - In standard `1v1` and free-for-all matches (`FighterRole::Normal`), preserves the exact
+///   per-weapon palette and `+165°` / `360° / N` clone hue-spread behavior.
 #[must_use]
 pub fn resolve_contestant_orb_palettes<'a>(
     ordered_ids: &[&'a str],
     contestant_map: &BTreeMap<&'a str, &ContestantConfig>,
 ) -> BTreeMap<&'a str, OrbPalette> {
+    let boss_cfg = ordered_ids
+        .iter()
+        .filter_map(|id| contestant_map.get(id).copied())
+        .find(|cfg| is_boss_contestant(cfg));
+    let raider_count = ordered_ids
+        .iter()
+        .filter_map(|id| contestant_map.get(id).copied())
+        .filter(|cfg| is_raider_contestant(cfg))
+        .count();
+
+    if boss_cfg.is_some() || raider_count > 0 {
+        let boss_pal = boss_cfg.map_or_else(
+            || orb_palette_for_weapon("executioner_axe", "#C25B3E"),
+            |cfg| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex),
+        );
+        let squad_pal = raider_squad_palette_for_boss(raider_count.max(2), boss_pal);
+        let mut out: BTreeMap<&'a str, OrbPalette> = BTreeMap::new();
+        for &id in ordered_ids {
+            let Some(cfg) = contestant_map.get(id) else {
+                continue;
+            };
+            let pal = if is_boss_contestant(cfg) {
+                orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex)
+            } else if is_raider_contestant(cfg) {
+                squad_pal
+            } else {
+                orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex)
+            };
+            out.insert(id, pal);
+        }
+        return out;
+    }
+
     let mut weapon_totals: BTreeMap<&str, u32> = BTreeMap::new();
     for &id in ordered_ids {
         if let Some(cfg) = contestant_map.get(id) {
@@ -375,12 +576,36 @@ pub fn resolve_contestant_orb_palettes<'a>(
 }
 
 /// Resolves the [`OrbPalette`] for a single `runner_id` from the match's `contestants` slice,
-/// honoring the same clone hue-spread convention as [`resolve_contestant_orb_palettes`].
+/// honoring both Boss Raid uniform Raider squad palettes and 1v1 / FFA clone hue spread.
 #[must_use]
 pub fn resolve_fighter_orb_palette(
     contestants: &[ContestantConfig],
     runner_id: &str,
 ) -> OrbPalette {
+    let boss_cfg = contestants.iter().find(|cfg| is_boss_contestant(cfg));
+    let raider_count = contestants
+        .iter()
+        .filter(|cfg| is_raider_contestant(cfg))
+        .count();
+
+    if boss_cfg.is_some() || raider_count > 0 {
+        let boss_pal = boss_cfg.map_or_else(
+            || orb_palette_for_weapon("executioner_axe", "#C25B3E"),
+            |cfg| orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex),
+        );
+        let squad_pal = raider_squad_palette_for_boss(raider_count.max(2), boss_pal);
+        if let Some(cfg) = contestants.iter().find(|c| c.id == runner_id) {
+            return if is_boss_contestant(cfg) {
+                orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex)
+            } else if is_raider_contestant(cfg) {
+                squad_pal
+            } else {
+                orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex)
+            };
+        }
+        return orb_palette_for_weapon(runner_id, "#D99B4E");
+    }
+
     let mut weapon_totals: BTreeMap<&str, u32> = BTreeMap::new();
     for cfg in contestants {
         let total = weapon_totals.entry(cfg.weapon.id.as_str()).or_insert(0);

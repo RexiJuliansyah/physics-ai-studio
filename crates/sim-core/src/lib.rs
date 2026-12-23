@@ -40,11 +40,12 @@ pub use projectile::{
     PROJECTILE_PARRY_GAUGE_BONUS, ProjectileKind, ProjectileSpawnRequest, ProjectileState,
 };
 pub use raid::{
-    BossRaidConfig, BossRaidRun, DEFAULT_RAID_MAX_ATTEMPTS, DEFAULT_RAID_MAX_DURATION_SECS,
-    DEFAULT_RAID_MIN_DURATION_SECS, EvaluatedRaidWave, MAX_RAID_WAVES, MAX_RAIDERS_PER_WAVE,
-    MIN_RAID_WAVES, MIN_RAIDERS_PER_WAVE, RaidCarryOverMode, RaidProgressEvent, RaidRunStats,
-    RaidWaveConfig, RaidWaveRecord, SurvivalHealMode, boss_raid_config_schema,
-    build_raid_wave_match, compute_boss_wave_max_hp, derive_raid_candidate_seed,
+    BossRaidConfig, BossRaidRun, DEFAULT_BOSS_SIZE_SCALE, DEFAULT_RAID_MAX_ATTEMPTS,
+    DEFAULT_RAID_MAX_DURATION_SECS, DEFAULT_RAID_MIN_DURATION_SECS, EvaluatedRaidWave,
+    MAX_RAID_WAVES, MAX_RAIDERS_PER_WAVE, MIN_RAID_WAVES, MIN_RAIDERS_PER_WAVE, RaidCarryOverMode,
+    RaidProgressEvent, RaidRunStats, RaidWaveConfig, RaidWaveRecord, SurvivalHealMode,
+    boss_raid_config_schema, build_raid_wave_match, compute_boss_wave_max_hp,
+    default_raider_override_for_squad, default_raider_size_scale, derive_raid_candidate_seed,
     evaluate_raid_wave_seed, run_boss_raid, run_boss_raid_with_max_ticks,
     run_boss_raid_with_progress,
 };
@@ -57,8 +58,8 @@ pub use schema::{
     MAX_ULTIMATE_DURATION_TICKS, MIN_FIGHTER_SIZE_SCALE, MatchConfig, MatchRules, PassiveSkillSpec,
     PhysicsProfile, PortConnection, PortKind, PrefabKind, PrefabNode, RAIDER_TEAM_ID,
     SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_config_schema,
-    arena_for_preset, arena_for_raid, default_colosseum_match, default_colosseum_match_with_arena,
-    match_config_schema, weapon_config_schema,
+    arena_for_preset, arena_for_raid, arena_for_raid_with_radii, default_colosseum_match,
+    default_colosseum_match_with_arena, match_config_schema, weapon_config_schema,
 };
 pub use script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_BONUS_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS,

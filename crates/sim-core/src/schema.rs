@@ -11,10 +11,10 @@ use crate::units::{DEFAULT_ARENA_HEIGHT_METERS, DEFAULT_ARENA_WIDTH_METERS};
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Minimum clamped body size multiplier for [`FighterOverride::size_scale`].
-pub const MIN_FIGHTER_SIZE_SCALE: f32 = 0.70;
+pub const MIN_FIGHTER_SIZE_SCALE: f32 = 0.65;
 
 /// Maximum clamped body size multiplier for [`FighterOverride::size_scale`].
-pub const MAX_FIGHTER_SIZE_SCALE: f32 = 1.55;
+pub const MAX_FIGHTER_SIZE_SCALE: f32 = 1.80;
 
 /// Default exponent `alpha` linking body `size_scale` to HP (`hp_mult = size_scale^alpha`).
 pub const DEFAULT_HP_SIZE_ALPHA: f32 = 1.5;
@@ -413,7 +413,7 @@ impl FighterRole {
 /// without introducing any `powf` or extra floating-point multiplications.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct FighterOverride {
-    /// Body size multiplier, clamped to `0.70..=1.55` (default `1.0`).
+    /// Body size multiplier, clamped to `0.65..=1.80` (default `1.0`).
     /// Drives linked HP (`s^alpha`) and 4 physics compensations (`weapon_len = s^0.45`,
     /// `mass = s^1.0`, `spin_speed = s^-0.25`, `move_speed = s^-0.15`).
     #[serde(default)]
@@ -662,21 +662,28 @@ pub fn arena_for_preset(preset: ArenaPreset, include_center_cog: bool) -> ArenaC
 
 /// Builds a validated, scaled modular [`ArenaConfig`] for a 1vN Champion Boss Raid wave.
 ///
-/// Scales `width_meters`, `height_meters`, and boundary dimensions proportionally by
-/// `arena_scale` while keeping `wall_thickness = 0.5 m` constant. Places `spawn_boss` on the
-/// west flank (sized to `1.1_f32.max(boss_radius + 0.15)`) and `raider_count` (`1..=4`)
-/// non-overlapping `spawn_raider_{i}` pits on a symmetric east-facing arc aimed at the Boss.
+/// Delegates to [`arena_for_raid_with_radii`] using a standard Raider body radius baseline
+/// (`0.70 m`), ensuring all starter weapons fit cleanly at `arena_scale = 1.00`.
 ///
 /// # Errors
 /// Returns [`SimError::InvalidDimensions`] if `arena_scale`, `raider_count`, or `boss_radius`
 /// are outside valid bounds.
-#[allow(clippy::cast_precision_loss)]
 pub fn arena_for_raid(
     preset: ArenaPreset,
     arena_scale: f32,
     raider_count: usize,
     boss_radius: f32,
 ) -> Result<ArenaConfig, SimError> {
+    arena_for_raid_with_radii(preset, arena_scale, raider_count, boss_radius, 0.70)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn validate_raid_arena_inputs(
+    arena_scale: f32,
+    raider_count: usize,
+    boss_radius: f32,
+    max_raider_radius: f32,
+) -> Result<(), SimError> {
     if !arena_scale.is_finite() || !(0.8..=2.0).contains(&arena_scale) {
         return Err(SimError::InvalidDimensions {
             field: "arena_scale",
@@ -695,6 +702,35 @@ pub fn arena_for_raid(
             value: boss_radius,
         });
     }
+    if !max_raider_radius.is_finite() || max_raider_radius <= 0.0 || max_raider_radius > 2.0 {
+        return Err(SimError::InvalidDimensions {
+            field: "max_raider_radius",
+            value: max_raider_radius,
+        });
+    }
+    Ok(())
+}
+
+/// Builds a validated, scaled modular [`ArenaConfig`] for a 1vN Champion Boss Raid wave
+/// sized explicitly for both `boss_radius` (up to `size_scale = 1.80`) and `max_raider_radius`.
+///
+/// Scales `width_meters`, `height_meters`, and boundary dimensions proportionally by
+/// `arena_scale` while keeping `wall_thickness = 0.5 m` constant. Places `spawn_boss` on the
+/// west flank (`radius = max(1.1, boss_radius + 0.15)`) and `raider_count` (`1..=4`)
+/// non-overlapping `spawn_raider_{i}` pits (`radius = max(0.85, max_raider_radius + 0.15)`)
+/// on a symmetric east-facing arc aimed at the Boss.
+///
+/// # Errors
+/// Returns [`SimError::InvalidDimensions`] if `arena_scale`, `raider_count`, `boss_radius`,
+/// or `max_raider_radius` are outside valid bounds.
+pub fn arena_for_raid_with_radii(
+    preset: ArenaPreset,
+    arena_scale: f32,
+    raider_count: usize,
+    boss_radius: f32,
+    max_raider_radius: f32,
+) -> Result<ArenaConfig, SimError> {
+    validate_raid_arena_inputs(arena_scale, raider_count, boss_radius, max_raider_radius)?;
 
     let wall_thickness = DEFAULT_CHAMFERED_WALL_THICKNESS;
     let (id, boundary_prefab, inner_h) = match preset {
@@ -745,8 +781,8 @@ pub fn arena_for_raid(
         },
     });
 
-    let raider_pit_radius = 1.1_f32;
-    let arc_radius = (inner_h - raider_pit_radius - 0.45).min(inner_h * 0.68);
+    let raider_pit_radius = (max_raider_radius + 0.15).max(0.85);
+    let arc_radius = (inner_h - raider_pit_radius - 0.45).min(inner_h * 0.70);
     let angles_deg: &[f32] = match raider_count {
         1 => &[0.0],
         2 => &[-35.0, 35.0],

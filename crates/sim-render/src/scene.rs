@@ -74,6 +74,35 @@ fn effective_body_radius(body: &BodySnapshot, cfg: &ContestantConfig) -> f32 {
     }
 }
 
+fn body_size_ratio(body: &BodySnapshot, cfg: &ContestantConfig) -> f32 {
+    let body_r = effective_body_radius(body, cfg);
+    if (body_r - cfg.weapon.body_radius).abs() < 1e-4 {
+        1.0
+    } else {
+        (body_r / cfg.weapon.body_radius.max(0.1)).clamp(0.60, 2.0)
+    }
+}
+
+fn effective_base_weapon_length(body: &BodySnapshot, cfg: &ContestantConfig) -> f32 {
+    let ratio = body_size_ratio(body, cfg);
+    if (ratio - 1.0).abs() < 1e-4 {
+        cfg.weapon.weapon_length
+    } else {
+        cfg.weapon.weapon_length * ratio.powf(0.45)
+    }
+}
+
+fn orb_ink_outline_m(is_boss: bool, size_ratio: f32) -> f32 {
+    if is_boss {
+        // 1.33x bolder dark ink outline for commanding Giant Boss silhouette.
+        0.12
+    } else if size_ratio < 0.95 {
+        (0.09 * size_ratio).max(0.072)
+    } else {
+        0.09
+    }
+}
+
 /// Returns the rendered weapon length in world meters (leaves `sim-core` physics hitboxes untouched).
 #[must_use]
 pub fn weapon_visual_length(
@@ -1732,20 +1761,19 @@ fn draw_drop_shadows(
             draw_pos[1] + DROP_SHADOW_OFFSET_M[1],
         ];
         let body_r = effective_body_radius(body, cfg);
+        let size_ratio = body_size_ratio(body, cfg);
+        let base_wlen = effective_base_weapon_length(body, cfg);
         mesh.push_world_circle(cam, shadow_pos, body_r, 24, shadow_color);
-        let blade_len = weapon_visual_length(
-            cfg.weapon.archetype,
-            cfg.weapon.weapon_length,
-            body.weapon_scale,
-        );
+        let blade_len = weapon_visual_length(cfg.weapon.archetype, base_wlen, body.weapon_scale);
         let shadow_half_t = if cfg.weapon.archetype == WeaponArchetype::RapidSlash {
-            cfg.weapon.weapon_thickness * 0.40
+            cfg.weapon.weapon_thickness * 0.40 * size_ratio
         } else {
             weapon_visual_half_thickness(
                 cfg.weapon.archetype,
                 cfg.weapon.weapon_thickness,
                 body.weapon_scale,
-            ) * 1.10
+            ) * size_ratio
+                * 1.10
         };
         mesh.push_world_blade(
             cam,
@@ -2032,18 +2060,11 @@ fn draw_weapon_slash_trails(
                 continue;
             }
 
-            let outer_r0 = body_r
-                + weapon_visual_length(
-                    cfg.weapon.archetype,
-                    cfg.weapon.weapon_length,
-                    s0.weapon_scale,
-                );
-            let outer_r1 = body_r
-                + weapon_visual_length(
-                    cfg.weapon.archetype,
-                    cfg.weapon.weapon_length,
-                    s1.weapon_scale,
-                );
+            let base_wlen = effective_base_weapon_length(body, cfg);
+            let outer_r0 =
+                body_r + weapon_visual_length(cfg.weapon.archetype, base_wlen, s0.weapon_scale);
+            let outer_r1 =
+                body_r + weapon_visual_length(cfg.weapon.archetype, base_wlen, s1.weapon_scale);
             let substeps = ((delta.abs() / 0.14).ceil() as u32).clamp(1, 8);
 
             for sub in 0..substeps {
@@ -2144,55 +2165,86 @@ fn draw_runner_and_weapon(
 ) {
     let accent = palette.ring;
     let body_r = effective_body_radius(body, cfg);
-    let blade_len = weapon_visual_length(
-        cfg.weapon.archetype,
-        cfg.weapon.weapon_length,
-        body.weapon_scale,
-    );
+    let size_ratio = body_size_ratio(body, cfg);
+    let base_wlen = effective_base_weapon_length(body, cfg);
+    let blade_len = weapon_visual_length(cfg.weapon.archetype, base_wlen, body.weapon_scale);
     let blade_half_t = weapon_visual_half_thickness(
         cfg.weapon.archetype,
         cfg.weapon.weapon_thickness,
         body.weapon_scale,
-    );
-    let outline_m = 0.09;
-
-    // 0. Boss grounded bronze-gold rim aura + Phase 2 Enrage dual pulsing ring (strictly non-neon).
+    ) * size_ratio;
     let is_boss = body.role == FighterRole::RaidBoss || cfg.role == FighterRole::RaidBoss;
+    let outline_m = orb_ink_outline_m(is_boss, size_ratio);
+
+    // 0. Boss grounded bronze-gold rim aura + Phase 2 Enrage dual pulsing ring (strictly non-neon,
+    //    framed with dark ink contrast halos so they pop crisply over Warm Sandstone floor).
     if is_boss {
-        let breath = ((tick as f32) * 0.14).sin() * 0.025;
+        let breath = ((tick as f32) * 0.14).sin() * 0.028;
+        let aura_in = body_r + outline_m + 0.015;
+        let aura_mid = aura_in + 0.115 + breath;
+        let aura_out = aura_mid + 0.065;
+        // Outer dark ink separator framing the bronze-gold Boss aura on warm sandstone.
         mesh.push_world_ring(
             cam,
             draw_pos,
-            body_r + outline_m + 0.02,
-            body_r + outline_m + 0.10 + breath,
-            32,
-            with_alpha(GOLD_ACCENT, 0.56),
+            aura_out,
+            aura_out + 0.045,
+            36,
+            with_alpha(ARENA_INK_OUTLINE, 0.56),
         );
         mesh.push_world_ring(
             cam,
             draw_pos,
-            body_r + outline_m + 0.10 + breath,
-            body_r + outline_m + 0.14 + breath,
-            32,
-            with_alpha(BRONZE_BORDER, 0.58),
+            aura_in,
+            aura_mid,
+            36,
+            with_alpha(GOLD_ACCENT, 0.84),
+        );
+        mesh.push_world_ring(
+            cam,
+            draw_pos,
+            aura_mid,
+            aura_out,
+            36,
+            with_alpha(BRONZE_BORDER, 0.88),
         );
         if body.enraged {
-            let enrage_pulse = ((tick as f32) * 0.30).sin() * 0.045;
+            let enrage_pulse = ((tick as f32) * 0.30).sin() * 0.05;
+            let r_gold_in = body_r * 1.15 + enrage_pulse * 0.6;
+            let r_gold_out = body_r * 1.24 + enrage_pulse * 0.6;
+            let r_crim_in = body_r * 1.27 + enrage_pulse;
+            let r_crim_out = body_r * 1.41 + enrage_pulse;
             mesh.push_world_ring(
                 cam,
                 draw_pos,
-                body_r * 1.24 + enrage_pulse,
-                body_r * 1.35 + enrage_pulse,
-                32,
-                with_alpha(BADGE_ELIM_RED, 0.80),
+                r_crim_out,
+                r_crim_out + 0.045,
+                36,
+                with_alpha(ARENA_INK_OUTLINE, 0.65),
             );
             mesh.push_world_ring(
                 cam,
                 draw_pos,
-                body_r * 1.15 + enrage_pulse * 0.6,
-                body_r * 1.22 + enrage_pulse * 0.6,
-                32,
-                with_alpha(GOLD_ACCENT, 0.82),
+                r_crim_in,
+                r_crim_out,
+                36,
+                with_alpha(BADGE_ELIM_RED, 0.94),
+            );
+            mesh.push_world_ring(
+                cam,
+                draw_pos,
+                r_gold_out,
+                r_crim_in,
+                36,
+                with_alpha(ARENA_INK_OUTLINE, 0.52),
+            );
+            mesh.push_world_ring(
+                cam,
+                draw_pos,
+                r_gold_in,
+                r_gold_out,
+                36,
+                with_alpha(GOLD_ACCENT, 0.95),
             );
         }
     }
@@ -2247,7 +2299,7 @@ fn draw_runner_and_weapon(
                 body_r,
                 blade_len,
                 blade_half_t,
-                body.weapon_scale,
+                body.weapon_scale * size_ratio,
                 body.weapon_angle,
                 accent,
             );
@@ -2292,7 +2344,7 @@ fn draw_runner_and_weapon(
                 body_r,
                 blade_len,
                 blade_half_t,
-                body.weapon_scale,
+                body.weapon_scale * size_ratio,
                 body.weapon_angle,
                 accent,
             );
@@ -2323,7 +2375,8 @@ fn draw_runner_and_weapon(
 
     let speed = body.velocity[0].hypot(body.velocity[1]);
     let look_offset = if speed > 0.35 {
-        let scale = (body_r * 0.09) / speed;
+        let look_frac = if body_r < 0.50 { 0.065 } else { 0.09 };
+        let scale = (body_r * look_frac) / speed;
         [body.velocity[0] * scale, body.velocity[1] * scale]
     } else {
         [0.0, 0.0]
@@ -2418,6 +2471,8 @@ fn draw_runner_hp_readouts(
             continue;
         };
         let body_r = effective_body_radius(body, cfg);
+        let is_boss = body.role == FighterRole::RaidBoss || cfg.role == FighterRole::RaidBoss;
+        let outline_m = orb_ink_outline_m(is_boss, body_size_ratio(body, cfg));
         let hp_ratio = if body.max_hp > 0.0 {
             (body.hp / body.max_hp).clamp(0.0, 1.0)
         } else {
@@ -2437,8 +2492,10 @@ fn draw_runner_hp_readouts(
         // the deterministic hit-flash micro scale-pop so HP drops stay immediately legible.
         let draw_pos = body.position;
         let center_px = cam.world_to_screen_px(draw_pos);
-        let rim_bottom_px = cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - 0.09])[1];
-        let raw_top_y = cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - 0.16])[1];
+        let rim_bottom_px =
+            cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - outline_m])[1];
+        let raw_top_y =
+            cam.world_to_screen_px([draw_pos[0], draw_pos[1] - body_r - outline_m - 0.07])[1];
 
         let base_px = cam.meters_to_px(0.088).clamp(4.4, 6.1);
         let flash_ticks = fx.hit_flash_by_runner.get(&body.id).copied().unwrap_or(0);
@@ -3453,6 +3510,22 @@ fn draw_raid_raider_mini_card(
         );
     }
 
+    // Crisp top squad faction accent header stripe inside card bounds so 1v2/1v3/1v4 uniform
+    // Raider faction colors read immediately alongside each Raider's distinct weapon badge.
+    let header_col = if body.eliminated {
+        if is_colosseum { BADGE_ELIM_RED } else { ERROR }
+    } else {
+        accent
+    };
+    mesh.push_screen_rect(
+        cam,
+        ix + 5.0,
+        iy + 2.5,
+        (iw - 7.5).max(8.0),
+        4.0,
+        header_col,
+    );
+
     let label = cfg
         .map_or(body.id.as_str(), |c| c.weapon.display_name.as_str())
         .to_ascii_uppercase();
@@ -3990,11 +4063,11 @@ fn draw_hud_raid_9x16(
     let dmg_px = 2.4_f32;
     let dmg_w = MeshBuilder::screen_text_width(&readout.dmg_label, dmg_px);
     let phase_pill_w = if boss.enraged { 132.0_f32 } else { 0.0 };
-    let title_max_w = (cw - dmg_w - phase_pill_w - 26.0).max(120.0);
+    let title_max_w = (cw - dmg_w - phase_pill_w - 34.0).max(120.0);
     let title_px = MeshBuilder::fit_screen_text_size(&title_str, title_max_w, 3.1).clamp(1.8, 3.1);
     mesh.push_screen_text(cam, &title_str, cx, card_y + 16.0, title_px, name_col, None);
     if boss.enraged {
-        let px = cr - dmg_w - phase_pill_w - 14.0;
+        let px = cr - dmg_w - phase_pill_w - 22.0;
         let py = card_y + 14.0;
         let ph = 26.0_f32;
         mesh.push_screen_rect(

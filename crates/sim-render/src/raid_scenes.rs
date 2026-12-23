@@ -22,7 +22,8 @@ use crate::palette::{
     ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, BADGE_ELIM_RED, BADGE_WIN_GREEN, BG_SANDSTONE_DARK,
     BRONZE_BORDER, GOLD_ACCENT, HUD_HP_AMBER_HIGHLIGHT, HUD_HP_HIGHLIGHT, HUD_HP_RED_HIGHLIGHT,
     HUD_TRACK_STONE, LinearColor, PARCHMENT_CREAM_TINT, PARCHMENT_IVORY, PARCHMENT_SHADOW,
-    TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL, with_alpha,
+    TEXT_CREAM_LIGHT, TEXT_DARK_CHARCOAL, orb_palette_for_weapon, raider_squad_palette_for_boss,
+    with_alpha,
 };
 use crate::tournament_scenes::{
     archetype_label, draw_card_corner_brackets, draw_champion_particles, draw_framed_box,
@@ -616,7 +617,8 @@ pub fn build_raid_intro_scene_mesh(
             None,
         );
 
-        // Raider weapon mini-icons + display names inside wave row.
+        // Raider weapon mini-icons + display names inside wave row (uniform squad color).
+        let squad_acc = raid_wave_raider_accent(catalog, boss_id, wave.raider_weapon_ids.len());
         let r_names: Vec<String> = wave
             .raider_weapon_ids
             .iter()
@@ -628,7 +630,6 @@ pub fn build_raid_intro_scene_mesh(
         for (ri, rid) in wave.raider_weapon_ids.iter().enumerate() {
             let ix = wx + 22.0 + (ri as f32) * (icon_s + 10.0);
             let r_arch = weapon_archetype(catalog, rid);
-            let r_acc = weapon_accent(catalog, rid);
             draw_framed_box(
                 mesh,
                 cam,
@@ -637,10 +638,10 @@ pub fn build_raid_intro_scene_mesh(
                 icon_s,
                 icon_s,
                 2.0,
-                BRONZE_BORDER,
+                squad_acc,
                 BG_SANDSTONE_DARK,
             );
-            mesh.push_weapon_icon_badge(cam, ix, icon_y, icon_s, r_arch, r_acc, false);
+            mesh.push_weapon_icon_badge(cam, ix, icon_y, icon_s, r_arch, squad_acc, false);
         }
         let text_x = wx + 28.0 + (wave.raider_weapon_ids.len() as f32) * (icon_s + 10.0);
         let text_w = (wx + ww - 20.0 - text_x).max(80.0);
@@ -847,13 +848,13 @@ pub fn build_raid_spotlight_scene_mesh(
     let cell_w = (right_w - pad_x * 2.0 - gap * ((cols - 1) as f32)) / (cols as f32);
     let cell_h = (card_h - pad_top - 34.0 - gap * ((rows - 1) as f32)) / (rows as f32);
 
+    let squad_acc = raid_wave_raider_accent(catalog, boss_id, wave.raider_weapon_ids.len());
     for (idx, rid) in wave.raider_weapon_ids.iter().enumerate() {
         let col = idx % cols;
         let row = idx / cols;
         let cx = rx + pad_x + (col as f32) * (cell_w + gap);
         let cy = card_y + pad_top + (row as f32) * (cell_h + gap);
         let r_arch = weapon_archetype(catalog, rid);
-        let r_acc = weapon_accent(catalog, rid);
         let r_name = weapon_display_name(catalog, rid).to_ascii_uppercase();
 
         draw_parchment_card(
@@ -864,14 +865,14 @@ pub fn build_raid_spotlight_scene_mesh(
             cell_w,
             cell_h,
             2.5,
-            r_acc,
+            squad_acc,
             PARCHMENT_CREAM_TINT,
             4.0,
             enter,
         );
         let med_r = if cols == 1 { 68.0_f32 } else { 54.0_f32 };
         let med_center = [cx + cell_w * 0.5, cy + med_r + 28.0];
-        draw_octagonal_stone_medallion(mesh, cam, med_center, med_r, r_arch, r_acc, true);
+        draw_octagonal_stone_medallion(mesh, cam, med_center, med_r, r_arch, squad_acc, true);
 
         let name_font_px = MeshBuilder::fit_screen_text_size(&r_name, cell_w - 28.0, 2.9);
         mesh.push_screen_text_centered(
@@ -1156,6 +1157,8 @@ pub fn build_raid_transition_scene_mesh(
         );
 
         let r_cnt = next_wave.raider_weapon_ids.len().max(1);
+        let next_squad_acc =
+            raid_wave_raider_accent(catalog, boss_id, next_wave.raider_weapon_ids.len());
         let card_gap = 20.0_f32;
         let card_w = ((nw - 80.0) - card_gap * ((r_cnt - 1) as f32)) / (r_cnt as f32);
         for (idx, rid) in next_wave.raider_weapon_ids.iter().enumerate() {
@@ -1163,7 +1166,6 @@ pub fn build_raid_transition_scene_mesh(
             let ry = ny + 84.0;
             let rh = 150.0_f32;
             let r_arch = weapon_archetype(catalog, rid);
-            let r_acc = weapon_accent(catalog, rid);
             let r_name = weapon_display_name(catalog, rid).to_ascii_uppercase();
             draw_parchment_card(
                 mesh,
@@ -1173,7 +1175,7 @@ pub fn build_raid_transition_scene_mesh(
                 card_w,
                 rh,
                 2.5,
-                r_acc,
+                next_squad_acc,
                 PARCHMENT_CREAM_TINT,
                 3.0,
                 1.0,
@@ -1189,10 +1191,10 @@ pub fn build_raid_transition_scene_mesh(
                 ic_s,
                 ic_s,
                 2.0,
-                BRONZE_BORDER,
+                next_squad_acc,
                 BG_SANDSTONE_DARK,
             );
-            mesh.push_weapon_icon_badge(cam, ic_x, ic_y, ic_s, r_arch, r_acc, true);
+            mesh.push_weapon_icon_badge(cam, ic_x, ic_y, ic_s, r_arch, next_squad_acc, true);
             let tx = ic_x + ic_s + 18.0;
             let tw = (rx + card_w - 16.0 - tx).max(40.0);
             let name_font_px = MeshBuilder::fit_screen_text_size(&r_name, tw, 2.5);
@@ -1398,6 +1400,18 @@ pub fn build_raid_finale_scene_mesh(
 // ============================================================================
 // Internal Shared Scene Helpers
 // ============================================================================
+
+fn raid_wave_raider_accent(
+    catalog: &std::collections::BTreeMap<String, sim_core::WeaponConfig>,
+    boss_weapon_id: &str,
+    raider_count: usize,
+) -> LinearColor {
+    let boss_hex = catalog
+        .get(boss_weapon_id)
+        .map_or("#C25B3E", |w| w.color_hex.as_str());
+    let boss_pal = orb_palette_for_weapon(boss_weapon_id, boss_hex);
+    raider_squad_palette_for_boss(raider_count, boss_pal).hud
+}
 
 fn mesh_cam_guard(cam: Camera2D) -> Camera2D {
     cam

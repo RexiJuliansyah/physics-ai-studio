@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use sim_core::{
-    ArenaPreset, BOSS_TEAM_ID, BossRaidConfig, CompiledMatch, DEFAULT_HP_SIZE_ALPHA,
-    FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE, MIN_FIGHTER_SIZE_SCALE, PhysicsProfile,
-    RAIDER_TEAM_ID, RaidCarryOverMode, RaidProgressEvent, RaidWaveConfig, SeedHuntParams, SimEvent,
-    SimulationWorld, SurvivalHealMode, arena_for_raid, boss_raid_config_schema, build_duel_match,
-    build_raid_wave_match, evaluate_raid_wave_seed, run_boss_raid_with_max_ticks,
-    run_boss_raid_with_progress, starter_weapon_catalog, validate_match_config,
+    ArenaPreset, BOSS_TEAM_ID, BossRaidConfig, CompiledMatch, DEFAULT_BOSS_SIZE_SCALE,
+    DEFAULT_HP_SIZE_ALPHA, FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE,
+    MIN_FIGHTER_SIZE_SCALE, PhysicsProfile, RAIDER_TEAM_ID, RaidCarryOverMode, RaidProgressEvent,
+    RaidWaveConfig, SeedHuntParams, SimEvent, SimulationWorld, SurvivalHealMode, arena_for_raid,
+    arena_for_raid_with_radii, boss_raid_config_schema, build_duel_match, build_raid_wave_match,
+    default_raider_override_for_squad, default_raider_size_scale, evaluate_raid_wave_seed,
+    run_boss_raid_with_max_ticks, run_boss_raid_with_progress, starter_weapon_catalog,
+    validate_match_config,
 };
 
 fn baseline_four_wave_raid(carry_over: RaidCarryOverMode, role_hp_mult: f32) -> BossRaidConfig {
@@ -571,6 +573,104 @@ fn fighter_override_weapon_caps_and_flat_scaling_bounds_hold() {
         );
         if snap.stats.is_finished {
             break;
+        }
+    }
+}
+
+#[test]
+fn option_b_swarm_helpers_size_bounds_and_zero_hp_alpha_keep_base_hp_with_physics_scaling() {
+    assert!((MIN_FIGHTER_SIZE_SCALE - 0.65).abs() < 1e-6);
+    assert!((MAX_FIGHTER_SIZE_SCALE - 1.80).abs() < 1e-6);
+    assert!((DEFAULT_BOSS_SIZE_SCALE - 1.45).abs() < 1e-6);
+    assert!((default_raider_size_scale(2) - 0.85).abs() < 1e-6);
+    assert!((default_raider_size_scale(3) - 0.82).abs() < 1e-6);
+    assert!((default_raider_size_scale(4) - 0.78).abs() < 1e-6);
+
+    let catalog = starter_weapon_catalog();
+    let katana = catalog
+        .iter()
+        .find(|w| w.id == "demon_katana")
+        .expect("demon_katana");
+
+    let mut cfg = baseline_four_wave_raid(RaidCarryOverMode::ResetPerWave, 3.0);
+    cfg.boss_base_overrides.size_scale = Some(DEFAULT_BOSS_SIZE_SCALE);
+    for wave in &mut cfg.waves {
+        wave.arena_scale = None;
+        assert!(
+            (wave.effective_arena_scale() - 1.00).abs() < 1e-6,
+            "Option B default arena_scale must be 1.00 across all wave sizes"
+        );
+        wave.raider_overrides = Some(default_raider_override_for_squad(
+            wave.raider_weapon_ids.len(),
+        ));
+    }
+    cfg.validate().expect("Option B 4-wave raid must validate");
+
+    // Verify W4 (1v4 at arena_scale=1.00, Boss 1.45x, Raiders 0.78x with hp_size_alpha=0.0):
+    let w4_match = build_raid_wave_match(&cfg, 3, 20_264, None, None).expect("build w4");
+    validate_match_config(&w4_match).expect("valid w4 match");
+    let mut world = SimulationWorld::try_new(&w4_match).expect("world w4");
+    let snap0 = world.snapshot();
+
+    let raider_katana = snap0
+        .bodies
+        .iter()
+        .find(|b| b.id.contains("demon_katana"))
+        .expect("raider katana");
+    // HP stays exact Season 2 base_hp when hp_size_alpha == 0.0.
+    assert!(
+        (raider_katana.max_hp - katana.base_hp).abs() < 1e-5,
+        "Raider with hp_size_alpha=0.0 must keep exact base_hp {}, got {}",
+        katana.base_hp,
+        raider_katana.max_hp
+    );
+    assert!(
+        (raider_katana.hp - katana.base_hp).abs() < 1e-5,
+        "Raider starting HP must match base_hp"
+    );
+    // Body radius scales by 0.78x.
+    assert!(
+        (raider_katana.body_radius - katana.body_radius * 0.78).abs() < 1e-4,
+        "Raider body_radius must scale by 0.78x"
+    );
+    // Agile speed ceiling scales by 0.78^-0.15 (> 13.5 m/s).
+    let expected_min_speed = 7.0_f32 * 0.78_f32.powf(-0.15);
+    let expected_max_speed = 13.5_f32 * 0.78_f32.powf(-0.15);
+    let mut saw_faster_than_classic_floor = false;
+    for _ in 0..180 {
+        let snap = world.step_tick();
+        if let Some(r) = snap.bodies.iter().find(|b| b.id.contains("demon_katana")) {
+            if r.eliminated {
+                break;
+            }
+            let spd = r.velocity[0].hypot(r.velocity[1]);
+            assert!(
+                spd <= expected_max_speed + 0.08,
+                "Raider speed {spd:.3} exceeded 0.78^-0.15 cap {expected_max_speed:.3}"
+            );
+            if spd >= expected_min_speed - 0.1 {
+                saw_faster_than_classic_floor = true;
+            }
+        }
+    }
+    assert!(
+        saw_faster_than_classic_floor,
+        "Raider speed compensation 0.78^-0.15 must stay active"
+    );
+}
+
+#[test]
+fn arena_for_raid_at_fixed_scale_1_00_supports_boss_up_to_1_80_vs_swarm_raiders() {
+    let max_boss_r = 0.66_f32 * 1.80; // Aegis Shield @ 1.80x = 1.188 m
+    for preset in [ArenaPreset::ChamferedSquare, ArenaPreset::Decagon] {
+        for (raider_count, raider_scale) in [(2_usize, 0.85_f32), (3, 0.82), (4, 0.78)] {
+            let max_raider_r = 0.66_f32 * raider_scale;
+            let arena =
+                arena_for_raid_with_radii(preset, 1.00, raider_count, max_boss_r, max_raider_r)
+                    .expect("arena_for_raid_with_radii");
+            sim_core::validate_and_compile_arena(&arena).unwrap_or_else(|err| {
+                panic!("fixed 1.00x arena failed for {preset} 1v{raider_count}: {err}")
+            });
         }
     }
 }
