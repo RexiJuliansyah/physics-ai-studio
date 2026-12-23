@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::error::SimError;
 use crate::hunter::{CompiledMatch, EvaluatedSeed, SeedEvalTarget, evaluate_seed_detailed};
 use crate::prefab::boundary_inner_vertices;
-use crate::schema::{ArenaPreset, PhysicsProfile, PrefabKind, arena_for_preset};
+use crate::schema::{ArenaPreset, PhysicsProfile, PrefabKind, UltimateMode, arena_for_preset};
 use crate::units::FIXED_DT;
 use crate::weapons::{build_duel_match_with_arena, starter_weapon_catalog};
 
@@ -127,6 +127,9 @@ pub struct TournamentConfig {
     /// Whether weapon Ultimate Skills are enabled across all tournament matches (default `true`).
     #[serde(default = "default_ultimates_enabled")]
     pub ultimates: bool,
+    /// Selects between `Classic` stat-boost ultimates (default) and 8-weapon `Signature` ultimates.
+    #[serde(default)]
+    pub ultimate_mode: UltimateMode,
     /// Grand Final series format (`"bo3"` or `"bo1"`, default `"bo3"`).
     #[serde(default)]
     pub grand_final_format: GrandFinalFormat,
@@ -217,6 +220,10 @@ impl TournamentConfig {
         hash_str(&mut hasher, self.title.trim());
         hasher.update(self.tournament_seed.to_le_bytes());
         hasher.update([u8::from(self.ultimates)]);
+        if self.ultimate_mode != UltimateMode::Classic {
+            hasher.update(b"ult_mode:");
+            hash_str(&mut hasher, self.ultimate_mode.as_str());
+        }
         hash_str(&mut hasher, self.grand_final_format.as_str());
         hash_str(&mut hasher, self.physics.as_str());
         hash_arena_preset(&mut hasher, self.arena);
@@ -467,6 +474,9 @@ pub struct TournamentBracket {
     pub tournament_seed: u64,
     /// Whether Ultimate Skills were enabled across all matches.
     pub ultimates: bool,
+    /// Ultimate Skill mode used across all matches (`classic` or `signature`).
+    #[serde(default)]
+    pub ultimate_mode: UltimateMode,
     /// Grand Final series format (`"bo3"` or `"bo1"`).
     pub grand_final_format: GrandFinalFormat,
     /// Physics tuning profile used for all matches in this bracket.
@@ -693,6 +703,7 @@ pub fn run_tournament_with_max_ticks(
         title: config.title.trim().to_owned(),
         tournament_seed: config.tournament_seed,
         ultimates: config.ultimates,
+        ultimate_mode: config.ultimate_mode,
         grand_final_format: config.grand_final_format,
         physics: config.physics,
         arena: config.arena,
@@ -719,6 +730,7 @@ fn hunt_and_play_match(
 ) -> Result<MatchRecord, SimError> {
     let mut match_cfg = build_duel_match_with_arena(0, left_id, right_id, config.arena)?;
     match_cfg.rules.ultimates_enabled = config.ultimates;
+    match_cfg.rules.ultimate_mode = config.ultimate_mode;
     match_cfg.physics = config.physics;
     let compiled = CompiledMatch::try_new(&match_cfg)?;
     let max_ticks =

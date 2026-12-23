@@ -14,8 +14,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use sim_core::{
     ArenaPreset, GrandFinalFormat, MatchRecord, PhysicsProfile, TournamentBracket,
-    TournamentConfig, TournamentRound, build_duel_match_with_arena, run_tournament_with_max_ticks,
-    starter_weapon_catalog,
+    TournamentConfig, TournamentRound, UltimateMode, build_duel_match_with_arena,
+    run_tournament_with_max_ticks, starter_weapon_catalog,
 };
 use sim_render::{
     AspectRatio, BracketSceneMode, BracketSceneSpec, ChampionSceneSpec, DEFAULT_POST_KO_TICKS,
@@ -85,6 +85,8 @@ pub struct TournamentCliArgs {
     pub resume: bool,
     /// Optional hard cap on simulation ticks per match (useful for fast smoke tests).
     pub max_ticks: Option<u64>,
+    /// Optional ultimate mode override (`classic` or `signature`).
+    pub ultimate_mode: Option<UltimateMode>,
     /// Optional physics profile override (`bouncy` or `classic`; defaults to config `bouncy`).
     pub physics: Option<PhysicsProfile>,
     /// Optional arena preset override (`chamfered` or `decagon`; defaults to config `chamfered`).
@@ -447,6 +449,9 @@ pub fn run_tournament_cli(args: &TournamentCliArgs) -> Result<()> {
             args.config.display()
         )
     })?;
+    if let Some(mode) = args.ultimate_mode {
+        config.ultimate_mode = mode;
+    }
     if let Some(physics) = args.physics {
         config.physics = physics;
     }
@@ -683,6 +688,7 @@ fn render_single_segment(
                 )
             })?;
             match_cfg.rules.ultimates_enabled = bracket.ultimates;
+            match_cfg.rules.ultimate_mode = bracket.ultimate_mode;
             match_cfg.physics = bracket.physics;
             let prior_score = prior_gf_score_before(bracket, match_index);
             let banner = build_match_banner_text(bracket, record, prior_score);
@@ -908,6 +914,7 @@ fn render_shorts(
             bracket.arena,
         )?;
         match_cfg.rules.ultimates_enabled = bracket.ultimates;
+        match_cfg.rules.ultimate_mode = bracket.ultimate_mode;
         match_cfg.physics = bracket.physics;
         let hook_callout = short_hook_callout(record, args.shorts_hook_callout.as_deref());
         let opts = ExportOptions {
@@ -1263,6 +1270,7 @@ mod tests {
             title: "Season 1 Championship".to_owned(),
             tournament_seed: 202_601,
             ultimates: true,
+            ultimate_mode: UltimateMode::Classic,
             grand_final_format: gf_format,
             physics: sim_core::PhysicsProfile::default(),
             arena: sim_core::ArenaPreset::default(),

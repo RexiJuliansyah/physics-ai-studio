@@ -136,9 +136,11 @@ fn legacy_json_deserializes_with_ultimates_off_and_schema_includes_new_fields()
     // Truth table for effective_ultimate_enabled.
     let rules_off = MatchRules {
         ultimates_enabled: false,
+        ..MatchRules::default()
     };
     let rules_on = MatchRules {
         ultimates_enabled: true,
+        ..MatchRules::default()
     };
     let mut c = legacy.contestants[0].clone();
     c.ultimate_override = None;

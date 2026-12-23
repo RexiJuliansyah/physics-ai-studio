@@ -31,6 +31,7 @@ fn sample_bo1_config(seed: u64) -> TournamentConfig {
         title: "Smoke Test Cup".to_owned(),
         tournament_seed: seed,
         ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Classic,
         grand_final_format: GrandFinalFormat::Bo1,
         physics: sim_core::PhysicsProfile::default(),
         arena: sim_core::ArenaPreset::default(),

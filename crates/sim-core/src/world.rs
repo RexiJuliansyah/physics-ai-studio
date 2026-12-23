@@ -2,7 +2,7 @@
 //! with active weapon colliders, combat resolution, and sandboxed Rhai hooks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f32::consts::{SQRT_2, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -37,13 +37,18 @@ use crate::projectile::{
 };
 use crate::schema::{
     DEFAULT_HP_SIZE_ALPHA, FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE,
-    MIN_FIGHTER_SIZE_SCALE, MatchConfig, PhysicsProfile, PrefabKind, WeaponArchetype, is_exact_f32,
-    is_exact_one,
+    MIN_FIGHTER_SIZE_SCALE, MatchConfig, PhysicsProfile, PrefabKind, UltimateMode, WeaponArchetype,
+    is_exact_f32, is_exact_one,
 };
 use crate::script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_PROJECTILE_DAMAGE_BONUS,
     MAX_WEAPON_SCALE, MIN_EFFECTIVE_DAMAGE, MIN_WEAPON_SCALE, SanitizedScriptActions, ScriptHook,
     ScriptRunOutcome, ScriptStateSnapshot, WeaponScriptEngine,
+};
+use crate::signature::{
+    ActiveSignatureState, SIGNATURE_MICRO_IFRAME_TICKS, SignatureEffectSnapshot, SignatureKind,
+    SignaturePhase, SignatureProjectileMeta, circle_in_cone, multi_hit_decay,
+    steer_velocity_toward,
 };
 use crate::snapshot::{
     BodySnapshot, MatchStats, PrefabSnapshot, RenderSnapshot, ScriptDiagnostic, SimEvent,
@@ -150,6 +155,7 @@ struct RunnerState {
     min_speed: f32,
     max_speed: f32,
     ov: RunnerOverrideState,
+    signature: Option<ActiveSignatureState>,
     script: Option<Arc<CompiledWeaponScript>>,
     script_disabled: bool,
 }
@@ -232,6 +238,7 @@ struct ArenaBoundary {
 /// through a single [`ChaCha8Rng`] seeded from [`MatchConfig::seed`].
 pub struct SimulationWorld {
     physics: PhysicsProfile,
+    ultimate_mode: UltimateMode,
     gravity: Vector,
     max_duration_secs: f32,
     initial_contestants: usize,
@@ -266,6 +273,11 @@ pub struct SimulationWorld {
     projectiles: BTreeMap<u64, ProjectileState>,
     next_projectile_id: u64,
     projectiles_spawned_this_tick: BTreeMap<String, u32>,
+    next_signature_cast_id: u64,
+    signature_target_cooldowns: BTreeMap<(String, String), u32>,
+    signature_cast_hit_counts: BTreeMap<(u64, String), u8>,
+    signature_projectiles: BTreeMap<u64, SignatureProjectileMeta>,
+    active_signature_effects: Vec<SignatureEffectSnapshot>,
     hit_stop_ticks: u32,
     tick_events: Vec<SimEvent>,
     tick_warnings: Vec<ScriptDiagnostic>,
@@ -342,6 +354,7 @@ impl SimulationWorld {
 
         Ok(Self {
             physics: config.physics,
+            ultimate_mode: config.rules.ultimate_mode,
             gravity: Vector::new(compiled.gravity[0], compiled.gravity[1]),
             max_duration_secs: config.max_duration_secs,
             initial_contestants: runners.len(),
@@ -376,6 +389,11 @@ impl SimulationWorld {
             projectiles: BTreeMap::new(),
             next_projectile_id: 1,
             projectiles_spawned_this_tick: BTreeMap::new(),
+            next_signature_cast_id: 1,
+            signature_target_cooldowns: BTreeMap::new(),
+            signature_cast_hit_counts: BTreeMap::new(),
+            signature_projectiles: BTreeMap::new(),
+            active_signature_effects: Vec::new(),
             hit_stop_ticks: 0,
             tick_events: Vec::new(),
             tick_warnings: Vec::new(),
@@ -451,6 +469,9 @@ impl SimulationWorld {
         }
 
         self.decrement_wall_slam_primes();
+        if !self.signature_target_cooldowns.is_empty() {
+            decrement_cooldowns(&mut self.signature_target_cooldowns);
+        }
         self.step_projectiles();
         self.update_enrage_states();
         self.update_ultimates();
@@ -549,6 +570,8 @@ impl SimulationWorld {
             events: self.tick_events.clone(),
             script_warnings: self.tick_warnings.clone(),
             stats: self.stats.clone(),
+            ultimate_mode: self.ultimate_mode,
+            signature_effects: self.active_signature_effects.clone(),
         }
     }
 
@@ -1510,6 +1533,10 @@ impl SimulationWorld {
     }
 
     fn update_ultimates(&mut self) {
+        if self.ultimate_mode == UltimateMode::Signature {
+            self.update_signature_ultimates();
+            return;
+        }
         let runner_ids: Vec<String> = self.runners.keys().cloned().collect();
         for runner_id in runner_ids {
             let Some((enabled, eliminated, active_ticks, gauge, duration_ticks, ult_name)) =
@@ -1579,6 +1606,1599 @@ impl SimulationWorld {
                 });
                 let _ = self.invoke_runner_hook(&runner_id, ScriptHook::OnUltimate, pos, None);
             }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn update_signature_ultimates(&mut self) {
+        self.active_signature_effects.clear();
+        let runner_ids: Vec<String> = self.runners.keys().cloned().collect();
+
+        for runner_id in runner_ids {
+            let Some((
+                enabled,
+                eliminated,
+                active_ticks,
+                gauge,
+                duration_ticks,
+                archetype,
+                enraged,
+                weapon_angle,
+                ult_name,
+            )) = self.runners.get(&runner_id).map(|r| {
+                (
+                    r.ultimate_enabled,
+                    r.eliminated,
+                    r.ultimate_active_ticks,
+                    r.ultimate_gauge,
+                    r.ultimate_duration_ticks,
+                    r.archetype,
+                    r.ov.enraged,
+                    r.weapon_angle,
+                    r.ultimate_name.clone(),
+                )
+            })
+            else {
+                continue;
+            };
+            if !enabled || eliminated {
+                continue;
+            }
+
+            let pos = self.runner_position(&runner_id).unwrap_or([0.0, 0.0]);
+            if active_ticks == 0 && gauge >= 100.0 {
+                let kind = SignatureKind::from_archetype(archetype);
+                let total_ticks = duration_ticks.max(kind.total_duration_ticks());
+                let cast_id = self.next_signature_cast_id;
+                self.next_signature_cast_id = self.next_signature_cast_id.saturating_add(1);
+
+                let locked_target = if kind == SignatureKind::GuillotineRampage {
+                    self.lowest_hp_living_opponent_id(&runner_id)
+                } else {
+                    self.nearest_living_opponent_id(&runner_id)
+                        .map(str::to_owned)
+                };
+                let aim_angle = locked_target
+                    .as_deref()
+                    .and_then(|tid| self.runner_position(tid))
+                    .map_or(weapon_angle, |tp| (tp[1] - pos[1]).atan2(tp[0] - pos[0]));
+
+                if let Some(runner) = self.runners.get_mut(&runner_id) {
+                    runner.ultimate_gauge = 0.0;
+                    runner.ultimate_active_ticks = total_ticks;
+                    runner.ultimate_activations = runner.ultimate_activations.saturating_add(1);
+                    runner.clear_ultimate_bonuses();
+                    runner.signature = Some(ActiveSignatureState {
+                        cast_id,
+                        kind,
+                        elapsed_ticks: 0,
+                        total_ticks,
+                        locked_target,
+                        origin: pos,
+                        end_pos: pos,
+                        base_angle: weapon_angle,
+                        aim_angle,
+                        marked_targets: BTreeSet::new(),
+                        secondary_hit_targets: BTreeSet::new(),
+                        shots_fired: 0,
+                        empowered: enraged,
+                    });
+                }
+                self.stats.total_ultimate_activations =
+                    self.stats.total_ultimate_activations.saturating_add(1);
+                if let Some(entry) = self
+                    .stats
+                    .ultimate_activations_by_runner
+                    .get_mut(&runner_id)
+                {
+                    *entry = entry.saturating_add(1);
+                }
+                self.tick_events.push(SimEvent::UltimateActivated {
+                    tick: self.tick,
+                    runner_id: runner_id.clone(),
+                    ultimate_name: ult_name,
+                    duration_ticks: total_ticks,
+                    position: pos,
+                });
+            }
+
+            let has_sig = self
+                .runners
+                .get(&runner_id)
+                .is_some_and(|r| !r.eliminated && r.signature.is_some());
+            if !has_sig {
+                continue;
+            }
+
+            let finished = self.step_runner_signature(&runner_id);
+            if finished {
+                let end_pos = self.runner_position(&runner_id).unwrap_or(pos);
+                let mut scale_reverted = false;
+                if let Some(runner) = self.runners.get_mut(&runner_id) {
+                    let prev_scale = runner.weapon_scale;
+                    runner.ultimate_active_ticks = 0;
+                    runner.signature = None;
+                    runner.clear_ultimate_bonuses();
+                    scale_reverted = (runner.weapon_scale - prev_scale).abs() > 1e-5;
+                }
+                if scale_reverted {
+                    self.sync_single_weapon_shape(&runner_id);
+                }
+                self.tick_events.push(SimEvent::UltimateEnded {
+                    tick: self.tick,
+                    runner_id,
+                    position: end_pos,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn step_runner_signature(&mut self, runner_id: &str) -> bool {
+        let Some(mut sig) = self
+            .runners
+            .get_mut(runner_id)
+            .and_then(|r| r.signature.take())
+        else {
+            return true;
+        };
+
+        let elapsed = sig.elapsed_ticks;
+        let total = sig.total_ticks.max(1);
+        let pos = self.runner_position(runner_id).unwrap_or(sig.origin);
+        let (body_r, base_len, damage_mult, bonus_damage_mult, heal_mult, enraged) = self
+            .runners
+            .get(runner_id)
+            .map_or((0.55, 1.5, 1.0, 1.0, 1.0, false), |r| {
+                (
+                    r.body_radius,
+                    r.base_weapon_length,
+                    r.ov.damage_mult,
+                    r.ov.bonus_damage_mult,
+                    r.ov.heal_mult,
+                    r.ov.enraged,
+                )
+            });
+        sig.empowered = sig.empowered || enraged;
+
+        let effect = match sig.kind {
+            SignatureKind::CycloneVolley => {
+                self.step_sig_cyclone_volley(runner_id, &mut sig, elapsed, pos, body_r, damage_mult)
+            }
+            SignatureKind::TripleSkewer => {
+                self.step_sig_triple_skewer(runner_id, &mut sig, elapsed, pos, body_r, base_len)
+            }
+            SignatureKind::GladiatorCrescent => self.step_sig_gladiator_crescent(
+                runner_id,
+                &mut sig,
+                elapsed,
+                pos,
+                body_r,
+                damage_mult,
+                heal_mult,
+            ),
+            SignatureKind::IaidoFlashCut => {
+                self.step_sig_iaido_flash_cut(runner_id, &mut sig, elapsed, pos, body_r)
+            }
+            SignatureKind::SeismicCleave => {
+                self.step_sig_seismic_cleave(runner_id, &mut sig, elapsed, pos, body_r, base_len)
+            }
+            SignatureKind::AegisBastionNova => {
+                self.step_sig_aegis_bastion_nova(runner_id, &mut sig, elapsed, pos, body_r)
+            }
+            SignatureKind::StarfallRicochet => self.step_sig_starfall_ricochet(
+                runner_id,
+                &mut sig,
+                elapsed,
+                pos,
+                body_r,
+                damage_mult,
+            ),
+            SignatureKind::GuillotineRampage => self.step_sig_guillotine_rampage(
+                runner_id,
+                &mut sig,
+                elapsed,
+                pos,
+                body_r,
+                base_len,
+                bonus_damage_mult,
+            ),
+        };
+
+        self.active_signature_effects.push(effect);
+
+        sig.elapsed_ticks = elapsed.saturating_add(1);
+        let remaining = total.saturating_sub(sig.elapsed_ticks);
+        if let Some(runner) = self.runners.get_mut(runner_id) {
+            runner.ultimate_active_ticks = remaining;
+            if remaining > 0 {
+                runner.signature = Some(sig);
+            }
+        }
+        remaining == 0
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn step_sig_cyclone_volley(
+        &mut self,
+        runner_id: &str,
+        sig: &mut ActiveSignatureState,
+        elapsed: u32,
+        pos: [f32; 2],
+        body_r: f32,
+        damage_mult: f32,
+    ) -> SignatureEffectSnapshot {
+        const TELEGRAPH: u32 = 10;
+        const ACTIVE_LEN: u32 = 36;
+        const ARROW_COUNT: u8 = 10;
+
+        if elapsed == 0
+            && let Some((tid, tpos, _)) =
+                self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+        {
+            sig.locked_target = Some(tid);
+            sig.base_angle = (tpos[1] - pos[1]).atan2(tpos[0] - pos[0]);
+            // Light ranger backstep away from close-range rushers during wind-up.
+            let away = normalize_or_fallback(pos[0] - tpos[0], pos[1] - tpos[1]);
+            self.apply_runner_impulse(runner_id, [away[0] * 6.0, away[1] * 6.0]);
+        }
+
+        if elapsed < TELEGRAPH {
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::CycloneVolley,
+                SignaturePhase::Telegraph,
+                (elapsed as f32) / (TELEGRAPH as f32),
+                pos,
+                pos,
+                sig.base_angle,
+                body_r + 1.15,
+                0,
+                sig.empowered,
+            );
+        }
+
+        let active_t = elapsed - TELEGRAPH;
+        if active_t < ACTIVE_LEN {
+            let prog = (active_t as f32) / (ACTIVE_LEN as f32);
+            let spin_angle = (sig.base_angle + prog * TAU).rem_euclid(TAU);
+            if let Some(runner) = self.runners.get_mut(runner_id) {
+                runner.weapon_angle = spin_angle;
+            }
+            let expected_shots = u8::try_from((active_t * u32::from(ARROW_COUNT)) / ACTIVE_LEN)
+                .unwrap_or(ARROW_COUNT)
+                .saturating_add(1)
+                .min(ARROW_COUNT);
+            if sig.shots_fired < expected_shots {
+                let fire_angle =
+                    sig.base_angle + (f32::from(sig.shots_fired) / f32::from(ARROW_COUNT)) * TAU;
+                let (s, c) = fire_angle.sin_cos();
+                let dmg = if is_exact_one(damage_mult) {
+                    13.5
+                } else {
+                    13.5 * damage_mult
+                };
+                self.spawn_signature_projectile(
+                    runner_id,
+                    ProjectileKind::Arrow,
+                    pos,
+                    [c, s],
+                    24.5,
+                    dmg,
+                    0.25,
+                    105,
+                    2,
+                    SignatureProjectileMeta {
+                        cast_id: sig.cast_id,
+                        piercing: false,
+                        ignore_blade_parry: false,
+                        homing_rate_rad_per_sec: 1.05,
+                        knockback_impulse: 4.5,
+                        hit_targets: BTreeSet::new(),
+                    },
+                );
+                sig.shots_fired = sig.shots_fired.saturating_add(1);
+            }
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::CycloneVolley,
+                SignaturePhase::Active,
+                prog,
+                pos,
+                pos,
+                spin_angle,
+                body_r + 1.35,
+                sig.shots_fired,
+                sig.empowered,
+            );
+        }
+
+        let det_prog = ((elapsed - TELEGRAPH - ACTIVE_LEN) as f32 / 2.0).clamp(0.0, 1.0);
+        make_sig_effect(
+            runner_id,
+            SignatureKind::CycloneVolley,
+            SignaturePhase::Detonate,
+            det_prog,
+            pos,
+            pos,
+            sig.base_angle,
+            body_r + 1.45,
+            sig.shots_fired,
+            sig.empowered,
+        )
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn step_sig_triple_skewer(
+        &mut self,
+        runner_id: &str,
+        sig: &mut ActiveSignatureState,
+        elapsed: u32,
+        pos: [f32; 2],
+        body_r: f32,
+        base_len: f32,
+    ) -> SignatureEffectSnapshot {
+        const TELEGRAPH: u32 = 10;
+        const DASH_END: u32 = 18;
+        const THRUST_TICKS: [u32; 3] = [19, 29, 39];
+
+        if let Some((tid, tpos, _)) =
+            self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+        {
+            sig.locked_target = Some(tid);
+            sig.aim_angle = (tpos[1] - pos[1]).atan2(tpos[0] - pos[0]);
+            sig.end_pos = tpos;
+        }
+        if let Some(runner) = self.runners.get_mut(runner_id) {
+            runner.weapon_angle = sig.aim_angle.rem_euclid(TAU);
+        }
+
+        if elapsed < TELEGRAPH {
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::TripleSkewer,
+                SignaturePhase::Telegraph,
+                (elapsed as f32) / (TELEGRAPH as f32),
+                pos,
+                sig.end_pos,
+                sig.aim_angle,
+                body_r + base_len * 1.35,
+                0,
+                sig.empowered,
+            );
+        }
+
+        if elapsed == TELEGRAPH {
+            self.set_runner_ult_scale_bonus(runner_id, 0.55);
+            sig.origin = pos;
+        }
+
+        if elapsed < DASH_END {
+            if let Some((_, tpos, tr)) =
+                self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+            {
+                let dx = tpos[0] - pos[0];
+                let dy = tpos[1] - pos[1];
+                let dist = dx.hypot(dy);
+                let stop_dist = body_r + tr + 0.60;
+                if dist > stop_dist + 0.05 {
+                    let step = ((dist - stop_dist) * 0.42).min(0.65);
+                    let dir = [dx / dist, dy / dist];
+                    let next_pos = self.clamp_point_inside_arena(
+                        [pos[0] + dir[0] * step, pos[1] + dir[1] * step],
+                        body_r,
+                    );
+                    self.teleport_runner_clamped(runner_id, next_pos, [dir[0] * 9.5, dir[1] * 9.5]);
+                }
+            }
+            let cur = self.runner_position(runner_id).unwrap_or(pos);
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::TripleSkewer,
+                SignaturePhase::Active,
+                ((elapsed - TELEGRAPH) as f32) / ((DASH_END - TELEGRAPH) as f32),
+                sig.origin,
+                cur,
+                sig.aim_angle,
+                body_r + base_len * 1.55,
+                0,
+                sig.empowered,
+            );
+        }
+
+        let reach = body_r + base_len * 1.55 + 0.55;
+        for (idx, &t_tick) in THRUST_TICKS.iter().enumerate() {
+            if elapsed == t_tick {
+                let thrust_num = u8::try_from(idx + 1).unwrap_or(1);
+                sig.shots_fired = thrust_num;
+                let (sin_a, cos_a) = sig.aim_angle.sin_cos();
+                let dir = [cos_a, sin_a];
+                let tip = [pos[0] + dir[0] * reach, pos[1] + dir[1] * reach];
+                let dmg = match thrust_num {
+                    1 => 9.0,
+                    2 => 10.5,
+                    _ => 13.0,
+                };
+                let kb = if thrust_num == 3 { 9.5 } else { 3.2 };
+                for eid in self.living_enemy_ids(runner_id) {
+                    if let (Some(epos), Some(er)) = (
+                        self.runner_position(&eid),
+                        self.runners.get(&eid).map(|r| r.body_radius),
+                    ) {
+                        let hit_r = er + 0.50;
+                        if point_to_segment_dist_sq(epos, pos, tip) <= hit_r * hit_r {
+                            let _ = self.apply_signature_damage(
+                                runner_id, &eid, dmg, epos, dir, kb, None, true,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let active_thrust = THRUST_TICKS
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, t)| elapsed >= **t)
+            .map_or(0_u8, |(i, _)| u8::try_from(i + 1).unwrap_or(1));
+        let since_thrust = THRUST_TICKS
+            .iter()
+            .rev()
+            .find(|t| elapsed >= **t)
+            .map_or(0, |t| elapsed - *t);
+        let phase = if elapsed >= 46 {
+            SignaturePhase::Detonate
+        } else {
+            SignaturePhase::Active
+        };
+        let prog = if phase == SignaturePhase::Detonate {
+            ((elapsed - 46) as f32 / 6.0).clamp(0.0, 1.0)
+        } else {
+            ((since_thrust as f32) / 10.0).clamp(0.0, 1.0)
+        };
+        let (sin_a, cos_a) = sig.aim_angle.sin_cos();
+        make_sig_effect(
+            runner_id,
+            SignatureKind::TripleSkewer,
+            phase,
+            prog,
+            pos,
+            [pos[0] + cos_a * reach, pos[1] + sin_a * reach],
+            sig.aim_angle,
+            reach,
+            active_thrust,
+            sig.empowered,
+        )
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+    fn step_sig_gladiator_crescent(
+        &mut self,
+        runner_id: &str,
+        sig: &mut ActiveSignatureState,
+        elapsed: u32,
+        pos: [f32; 2],
+        body_r: f32,
+        damage_mult: f32,
+        heal_mult: f32,
+    ) -> SignatureEffectSnapshot {
+        const TELEGRAPH: u32 = 10;
+        const WAVE_TICKS: [u32; 2] = [12, 26];
+
+        if let Some((tid, tpos, _)) =
+            self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+        {
+            sig.locked_target = Some(tid);
+            sig.aim_angle = (tpos[1] - pos[1]).atan2(tpos[0] - pos[0]);
+            sig.end_pos = tpos;
+        }
+
+        if elapsed == 0 {
+            let heal = if is_exact_one(heal_mult) {
+                3.5
+            } else {
+                3.5 * heal_mult
+            };
+            self.heal_runner_direct(runner_id, heal, pos);
+        }
+
+        if elapsed < TELEGRAPH {
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::GladiatorCrescent,
+                SignaturePhase::Telegraph,
+                (elapsed as f32) / (TELEGRAPH as f32),
+                pos,
+                sig.end_pos,
+                sig.aim_angle,
+                body_r + 1.4,
+                0,
+                sig.empowered,
+            );
+        }
+
+        for (idx, &w_tick) in WAVE_TICKS.iter().enumerate() {
+            if elapsed == w_tick {
+                sig.shots_fired = u8::try_from(idx + 1).unwrap_or(1);
+                let (sin_a, cos_a) = sig.aim_angle.sin_cos();
+                if let Some(runner) = self.runners.get_mut(runner_id) {
+                    runner.weapon_angle = sig.aim_angle.rem_euclid(TAU);
+                }
+                let dmg = if is_exact_one(damage_mult) {
+                    10.5
+                } else {
+                    10.5 * damage_mult
+                };
+                self.spawn_signature_projectile(
+                    runner_id,
+                    ProjectileKind::CrescentSlash,
+                    pos,
+                    [cos_a, sin_a],
+                    18.5,
+                    dmg,
+                    0.55,
+                    62,
+                    0,
+                    SignatureProjectileMeta {
+                        cast_id: sig.cast_id,
+                        piercing: true,
+                        ignore_blade_parry: true,
+                        homing_rate_rad_per_sec: 0.0,
+                        knockback_impulse: 5.5,
+                        hit_targets: BTreeSet::new(),
+                    },
+                );
+            }
+        }
+
+        let phase = if elapsed >= 40 {
+            SignaturePhase::Detonate
+        } else {
+            SignaturePhase::Active
+        };
+        let prog = if phase == SignaturePhase::Detonate {
+            ((elapsed - 40) as f32 / 6.0).clamp(0.0, 1.0)
+        } else {
+            ((elapsed - TELEGRAPH) as f32 / 30.0).clamp(0.0, 1.0)
+        };
+        make_sig_effect(
+            runner_id,
+            SignatureKind::GladiatorCrescent,
+            phase,
+            prog,
+            pos,
+            sig.end_pos,
+            sig.aim_angle,
+            body_r + 1.5,
+            sig.shots_fired,
+            sig.empowered,
+        )
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn step_sig_iaido_flash_cut(
+        &mut self,
+        runner_id: &str,
+        sig: &mut ActiveSignatureState,
+        elapsed: u32,
+        pos: [f32; 2],
+        body_r: f32,
+    ) -> SignatureEffectSnapshot {
+        const TELEGRAPH: u32 = 11;
+        const DETONATE_TICK: u32 = 23;
+
+        if elapsed < TELEGRAPH {
+            if let Some((tid, tpos, _)) =
+                self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+            {
+                sig.locked_target = Some(tid);
+                sig.aim_angle = (tpos[1] - pos[1]).atan2(tpos[0] - pos[0]);
+                sig.end_pos = tpos;
+            }
+            sig.origin = pos;
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::IaidoFlashCut,
+                SignaturePhase::Telegraph,
+                (elapsed as f32) / (TELEGRAPH as f32),
+                pos,
+                sig.end_pos,
+                sig.aim_angle,
+                body_r + 1.2,
+                0,
+                sig.empowered,
+            );
+        }
+
+        if elapsed == TELEGRAPH {
+            sig.origin = pos;
+            let (dir, desired_dist) = if let Some((_, tpos, tr)) =
+                self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+            {
+                let dx = tpos[0] - pos[0];
+                let dy = tpos[1] - pos[1];
+                let d = dx.hypot(dy);
+                let dir = normalize_or_fallback(dx, dy);
+                sig.aim_angle = dir[1].atan2(dir[0]);
+                (dir, (d + tr + body_r + 1.6).min(6.2))
+            } else {
+                let (s, c) = sig.aim_angle.sin_cos();
+                ([c, s], 4.5)
+            };
+
+            let raw_end = [
+                pos[0] + dir[0] * desired_dist,
+                pos[1] + dir[1] * desired_dist,
+            ];
+            let clamped_end = self.clamp_point_inside_arena(raw_end, body_r);
+            sig.end_pos = clamped_end;
+            self.teleport_runner_clamped(runner_id, clamped_end, [dir[0] * 7.5, dir[1] * 7.5]);
+            if let Some(runner) = self.runners.get_mut(runner_id) {
+                runner.weapon_angle = (sig.aim_angle + PI).rem_euclid(TAU);
+            }
+
+            for eid in self.living_enemy_ids(runner_id) {
+                if let (Some(epos), Some(er)) = (
+                    self.runner_position(&eid),
+                    self.runners.get(&eid).map(|r| r.body_radius),
+                ) {
+                    let hit_r = er + body_r + 0.55;
+                    if point_to_segment_dist_sq(epos, sig.origin, sig.end_pos) <= hit_r * hit_r {
+                        sig.marked_targets.insert(eid);
+                    }
+                }
+            }
+        }
+
+        if elapsed < DETONATE_TICK {
+            let prog = ((elapsed - TELEGRAPH) as f32) / ((DETONATE_TICK - TELEGRAPH) as f32);
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::IaidoFlashCut,
+                SignaturePhase::Active,
+                prog,
+                sig.origin,
+                sig.end_pos,
+                sig.aim_angle,
+                body_r,
+                u8::try_from(sig.marked_targets.len()).unwrap_or(u8::MAX),
+                sig.empowered,
+            );
+        }
+
+        if elapsed == DETONATE_TICK {
+            let marked: Vec<String> = sig.marked_targets.iter().cloned().collect();
+            let (s, c) = sig.aim_angle.sin_cos();
+            let perp = [-s, c];
+            for eid in marked {
+                if self.is_runner_eliminated(&eid) {
+                    continue;
+                }
+                let target_pos = self.runner_position(&eid).unwrap_or(sig.end_pos);
+                let low_hp = self
+                    .runners
+                    .get(&eid)
+                    .is_some_and(|r| r.max_hp > 0.0 && (r.hp / r.max_hp) <= 0.45);
+                let dmg = if low_hp { 23.0 } else { 18.0 };
+                let _ = self.apply_signature_damage(
+                    runner_id, &eid, dmg, target_pos, perp, 8.0, None, false,
+                );
+            }
+        }
+
+        let det_len = sig.total_ticks.saturating_sub(DETONATE_TICK).max(1);
+        let det_prog = ((elapsed - DETONATE_TICK) as f32 / (det_len as f32)).clamp(0.0, 1.0);
+        make_sig_effect(
+            runner_id,
+            SignatureKind::IaidoFlashCut,
+            SignaturePhase::Detonate,
+            det_prog,
+            sig.origin,
+            sig.end_pos,
+            sig.aim_angle,
+            body_r + 0.9,
+            u8::try_from(sig.marked_targets.len()).unwrap_or(u8::MAX),
+            sig.empowered,
+        )
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn step_sig_seismic_cleave(
+        &mut self,
+        runner_id: &str,
+        sig: &mut ActiveSignatureState,
+        elapsed: u32,
+        pos: [f32; 2],
+        body_r: f32,
+        base_len: f32,
+    ) -> SignatureEffectSnapshot {
+        const TELEGRAPH: u32 = 12;
+        const SWEEP_END: u32 = 30;
+        const CONE_START: u32 = 24;
+
+        if elapsed == 0 {
+            self.set_runner_ult_scale_bonus(runner_id, 0.65);
+        }
+
+        if elapsed < TELEGRAPH {
+            if let Some((tid, tpos, _)) =
+                self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+            {
+                sig.locked_target = Some(tid);
+                sig.aim_angle = (tpos[1] - pos[1]).atan2(tpos[0] - pos[0]);
+            }
+            if let Some(runner) = self.runners.get_mut(runner_id) {
+                runner.weapon_angle = (sig.aim_angle - FRAC_PI_2).rem_euclid(TAU);
+            }
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::SeismicCleave,
+                SignaturePhase::Telegraph,
+                (elapsed as f32) / (TELEGRAPH as f32),
+                pos,
+                pos,
+                sig.aim_angle,
+                body_r + base_len * 1.65,
+                0,
+                sig.empowered,
+            );
+        }
+
+        let blade_scale = self.runners.get(runner_id).map_or(1.65, |r| r.weapon_scale);
+        let cleave_reach = body_r + base_len * blade_scale + 0.40;
+
+        if elapsed < SWEEP_END {
+            let prog = ((elapsed - TELEGRAPH) as f32) / ((SWEEP_END - TELEGRAPH) as f32);
+            if let Some(runner) = self.runners.get_mut(runner_id) {
+                runner.weapon_angle = (sig.aim_angle - FRAC_PI_2 + prog * PI).rem_euclid(TAU);
+            }
+            for eid in self.living_enemy_ids(runner_id) {
+                if sig.marked_targets.contains(&eid) {
+                    continue;
+                }
+                if let (Some(epos), Some(er)) = (
+                    self.runner_position(&eid),
+                    self.runners.get(&eid).map(|r| r.body_radius),
+                ) && circle_in_cone(pos, sig.aim_angle, FRAC_PI_2, cleave_reach, epos, er)
+                {
+                    let dir = normalize_or_fallback(epos[0] - pos[0], epos[1] - pos[1]);
+                    if self
+                        .apply_signature_damage(runner_id, &eid, 17.5, epos, dir, 14.0, None, true)
+                    {
+                        sig.marked_targets.insert(eid);
+                    }
+                }
+            }
+        }
+
+        if elapsed >= CONE_START {
+            let cone_len = sig.total_ticks.saturating_sub(CONE_START).max(1);
+            let cone_prog = ((elapsed - CONE_START) as f32 / (cone_len as f32)).clamp(0.0, 1.0);
+            let cone_radius = 1.4 + 3.8 * (cone_prog * 2.0).min(1.0);
+            if elapsed <= CONE_START + 12 {
+                for eid in self.living_enemy_ids(runner_id) {
+                    if sig.secondary_hit_targets.contains(&eid) {
+                        continue;
+                    }
+                    if let (Some(epos), Some(er)) = (
+                        self.runner_position(&eid),
+                        self.runners.get(&eid).map(|r| r.body_radius),
+                    ) && circle_in_cone(pos, sig.aim_angle, 0.74, cone_radius, epos, er)
+                    {
+                        let dir = normalize_or_fallback(epos[0] - pos[0], epos[1] - pos[1]);
+                        let dmg = if sig.marked_targets.contains(&eid) {
+                            6.0
+                        } else {
+                            10.5
+                        };
+                        if self.apply_signature_damage(
+                            runner_id, &eid, dmg, epos, dir, 15.5, None, true,
+                        ) {
+                            sig.secondary_hit_targets.insert(eid);
+                        }
+                    }
+                }
+            }
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::SeismicCleave,
+                SignaturePhase::Detonate,
+                cone_prog,
+                pos,
+                pos,
+                sig.aim_angle,
+                cone_radius,
+                1,
+                sig.empowered,
+            );
+        }
+
+        let prog =
+            ((elapsed - TELEGRAPH) as f32 / ((CONE_START - TELEGRAPH) as f32)).clamp(0.0, 1.0);
+        make_sig_effect(
+            runner_id,
+            SignatureKind::SeismicCleave,
+            SignaturePhase::Active,
+            prog,
+            pos,
+            pos,
+            sig.aim_angle,
+            cleave_reach,
+            0,
+            sig.empowered,
+        )
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn step_sig_aegis_bastion_nova(
+        &mut self,
+        runner_id: &str,
+        sig: &mut ActiveSignatureState,
+        elapsed: u32,
+        pos: [f32; 2],
+        body_r: f32,
+    ) -> SignatureEffectSnapshot {
+        const TELEGRAPH: u32 = 9;
+        const FORTRESS_END: u32 = 39;
+        const NOVA_RADIUS: f32 = 4.6;
+
+        if elapsed == TELEGRAPH {
+            if let Some(runner) = self.runners.get_mut(runner_id) {
+                runner.damage_reduction = 0.65;
+                runner.body_thorns = 2.0 * runner.ov.thorns_mult;
+            }
+            self.set_runner_ult_scale_bonus(runner_id, 0.40);
+        }
+
+        if elapsed < TELEGRAPH {
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::AegisBastionNova,
+                SignaturePhase::Telegraph,
+                (elapsed as f32) / (TELEGRAPH as f32),
+                pos,
+                pos,
+                sig.base_angle,
+                body_r + 1.35,
+                0,
+                sig.empowered,
+            );
+        }
+
+        if elapsed < FORTRESS_END {
+            let fortress_r = body_r + 1.55;
+            self.destroy_enemy_projectiles_in_radius(runner_id, pos, fortress_r);
+            let prog = ((elapsed - TELEGRAPH) as f32) / ((FORTRESS_END - TELEGRAPH) as f32);
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::AegisBastionNova,
+                SignaturePhase::Active,
+                prog,
+                pos,
+                pos,
+                sig.base_angle + prog * 1.2,
+                fortress_r,
+                0,
+                sig.empowered,
+            );
+        }
+
+        if elapsed == FORTRESS_END {
+            self.destroy_enemy_projectiles_in_radius(runner_id, pos, NOVA_RADIUS);
+            for eid in self.living_enemy_ids(runner_id) {
+                if let (Some(epos), Some(er)) = (
+                    self.runner_position(&eid),
+                    self.runners.get(&eid).map(|r| r.body_radius),
+                ) {
+                    let dx = epos[0] - pos[0];
+                    let dy = epos[1] - pos[1];
+                    if dx.hypot(dy) <= NOVA_RADIUS + er {
+                        let dir = normalize_or_fallback(dx, dy);
+                        let _ = self.apply_signature_damage(
+                            runner_id,
+                            &eid,
+                            15.5,
+                            epos,
+                            dir,
+                            17.5,
+                            Some(26),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
+        let det_len = sig.total_ticks.saturating_sub(FORTRESS_END).max(1);
+        let det_prog = ((elapsed - FORTRESS_END) as f32 / (det_len as f32)).clamp(0.0, 1.0);
+        make_sig_effect(
+            runner_id,
+            SignatureKind::AegisBastionNova,
+            SignaturePhase::Detonate,
+            det_prog,
+            pos,
+            pos,
+            sig.base_angle,
+            body_r + 1.4 + (NOVA_RADIUS - body_r - 1.4) * det_prog,
+            1,
+            sig.empowered,
+        )
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn step_sig_starfall_ricochet(
+        &mut self,
+        runner_id: &str,
+        sig: &mut ActiveSignatureState,
+        elapsed: u32,
+        pos: [f32; 2],
+        body_r: f32,
+        damage_mult: f32,
+    ) -> SignatureEffectSnapshot {
+        const TELEGRAPH: u32 = 10;
+        const FIRE_TICKS: [u32; 4] = [10, 18, 26, 34];
+
+        if let Some((tid, tpos, _)) =
+            self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+        {
+            sig.locked_target = Some(tid);
+            sig.aim_angle = (tpos[1] - pos[1]).atan2(tpos[0] - pos[0]);
+            sig.end_pos = tpos;
+        }
+
+        if elapsed == 0
+            && let Some((_, tpos, _)) =
+                self.resolve_signature_target_pos(runner_id, sig.locked_target.as_deref())
+        {
+            let away = normalize_or_fallback(pos[0] - tpos[0], pos[1] - tpos[1]);
+            self.apply_runner_impulse(runner_id, [away[0] * 5.5, away[1] * 5.5]);
+        }
+
+        if elapsed < TELEGRAPH {
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::StarfallRicochet,
+                SignaturePhase::Telegraph,
+                (elapsed as f32) / (TELEGRAPH as f32),
+                pos,
+                sig.end_pos,
+                sig.aim_angle,
+                body_r + 1.25,
+                0,
+                sig.empowered,
+            );
+        }
+
+        for (idx, &f_tick) in FIRE_TICKS.iter().enumerate() {
+            if elapsed == f_tick {
+                let spread = match idx {
+                    0 => -0.16_f32,
+                    1 => 0.16_f32,
+                    2 => -0.06_f32,
+                    _ => 0.06_f32,
+                };
+                let lead_angle = if let Some(ref tid) = sig.locked_target
+                    && let (Some(tpos), Some(tvel)) =
+                        (self.runner_position(tid), self.runner_velocity(tid))
+                {
+                    let dist = (tpos[0] - pos[0]).hypot(tpos[1] - pos[1]);
+                    let lead_t = (dist / 17.5).clamp(0.0, 0.35);
+                    let lx = tpos[0] + tvel[0] * lead_t * 0.55;
+                    let ly = tpos[1] + tvel[1] * lead_t * 0.55;
+                    (ly - pos[1]).atan2(lx - pos[0])
+                } else {
+                    sig.aim_angle
+                };
+                let (s, c) = (lead_angle + spread).sin_cos();
+                let dmg = if is_exact_one(damage_mult) {
+                    12.5
+                } else {
+                    12.5 * damage_mult
+                };
+                self.spawn_signature_projectile(
+                    runner_id,
+                    ProjectileKind::ArcaneOrb,
+                    pos,
+                    [c, s],
+                    18.0,
+                    dmg,
+                    0.28,
+                    175,
+                    4,
+                    SignatureProjectileMeta {
+                        cast_id: sig.cast_id,
+                        piercing: false,
+                        ignore_blade_parry: false,
+                        homing_rate_rad_per_sec: 2.50,
+                        knockback_impulse: 4.5,
+                        hit_targets: BTreeSet::new(),
+                    },
+                );
+                sig.shots_fired = u8::try_from(idx + 1).unwrap_or(1);
+            }
+        }
+
+        let phase = if elapsed >= 44 {
+            SignaturePhase::Detonate
+        } else {
+            SignaturePhase::Active
+        };
+        let prog = if phase == SignaturePhase::Detonate {
+            ((elapsed - 44) as f32 / 10.0).clamp(0.0, 1.0)
+        } else {
+            ((elapsed - TELEGRAPH) as f32 / 34.0).clamp(0.0, 1.0)
+        };
+        make_sig_effect(
+            runner_id,
+            SignatureKind::StarfallRicochet,
+            phase,
+            prog,
+            pos,
+            sig.end_pos,
+            sig.aim_angle,
+            body_r + 1.35,
+            sig.shots_fired,
+            sig.empowered,
+        )
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
+    fn step_sig_guillotine_rampage(
+        &mut self,
+        runner_id: &str,
+        sig: &mut ActiveSignatureState,
+        elapsed: u32,
+        pos: [f32; 2],
+        body_r: f32,
+        base_len: f32,
+        bonus_damage_mult: f32,
+    ) -> SignatureEffectSnapshot {
+        const TELEGRAPH: u32 = 11;
+        const DASH_END: u32 = 21;
+        const SPIN_END: u32 = 41;
+        const P2_SHOCK_TICK: u32 = 36;
+        const P2_SHOCK_R: f32 = 4.8;
+
+        let target_still_alive = sig
+            .locked_target
+            .as_deref()
+            .is_some_and(|tid| !self.is_runner_eliminated(tid));
+        if !target_still_alive {
+            sig.locked_target = self.lowest_hp_living_opponent_id(runner_id);
+        }
+        if let Some(ref tid) = sig.locked_target
+            && let Some(tpos) = self.runner_position(tid)
+        {
+            sig.aim_angle = (tpos[1] - pos[1]).atan2(tpos[0] - pos[0]);
+            sig.end_pos = tpos;
+        }
+
+        if elapsed < TELEGRAPH {
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::GuillotineRampage,
+                SignaturePhase::Telegraph,
+                (elapsed as f32) / (TELEGRAPH as f32),
+                pos,
+                sig.end_pos,
+                sig.aim_angle,
+                body_r + base_len * 1.35,
+                0,
+                sig.empowered,
+            );
+        }
+
+        if elapsed == TELEGRAPH {
+            sig.origin = pos;
+            self.set_runner_ult_scale_bonus(runner_id, 0.35);
+        }
+
+        if elapsed < DASH_END {
+            if let Some(ref tid) = sig.locked_target
+                && let (Some(tpos), Some(tr)) = (
+                    self.runner_position(tid),
+                    self.runners.get(tid).map(|r| r.body_radius),
+                )
+            {
+                let dx = tpos[0] - pos[0];
+                let dy = tpos[1] - pos[1];
+                let dist = dx.hypot(dy);
+                let stop_dist = body_r + tr + 0.55;
+                if dist > stop_dist + 0.05 {
+                    let step = ((dist - stop_dist) * 0.38).min(0.60);
+                    let dir = [dx / dist, dy / dist];
+                    let next_pos = self.clamp_point_inside_arena(
+                        [pos[0] + dir[0] * step, pos[1] + dir[1] * step],
+                        body_r,
+                    );
+                    self.teleport_runner_clamped(
+                        runner_id,
+                        next_pos,
+                        [dir[0] * 10.0, dir[1] * 10.0],
+                    );
+                }
+            }
+            let cur = self.runner_position(runner_id).unwrap_or(pos);
+            let prog = ((elapsed - TELEGRAPH) as f32) / ((DASH_END - TELEGRAPH) as f32);
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::GuillotineRampage,
+                SignaturePhase::Active,
+                prog * 0.35,
+                sig.origin,
+                cur,
+                sig.aim_angle,
+                body_r + base_len * 1.35,
+                0,
+                sig.empowered,
+            );
+        }
+
+        let blade_scale = self.runners.get(runner_id).map_or(1.35, |r| r.weapon_scale);
+        let cleave_r = body_r + base_len * blade_scale + 0.42;
+
+        if elapsed < SPIN_END {
+            let spin_prog = ((elapsed - DASH_END) as f32) / ((SPIN_END - DASH_END) as f32);
+            let sweep_angle = (sig.aim_angle + spin_prog * TAU).rem_euclid(TAU);
+            if let Some(runner) = self.runners.get_mut(runner_id) {
+                runner.weapon_angle = sweep_angle;
+            }
+            for eid in self.living_enemy_ids(runner_id) {
+                if sig.marked_targets.contains(&eid) {
+                    continue;
+                }
+                if let (Some(epos), Some(er)) = (
+                    self.runner_position(&eid),
+                    self.runners.get(&eid).map(|r| r.body_radius),
+                ) && (epos[0] - pos[0]).hypot(epos[1] - pos[1]) <= cleave_r + er
+                {
+                    let hp_ratio = self.resolve_target_hp_ratio(runner_id, Some(&eid));
+                    let exec_raw = if hp_ratio <= 0.35 {
+                        7.0
+                    } else if hp_ratio <= 0.55 {
+                        3.0
+                    } else {
+                        0.0
+                    };
+                    let exec_bonus = if is_exact_one(bonus_damage_mult) {
+                        exec_raw
+                    } else {
+                        exec_raw * bonus_damage_mult
+                    };
+                    let dir = normalize_or_fallback(epos[0] - pos[0], epos[1] - pos[1]);
+                    if self.apply_signature_damage(
+                        runner_id,
+                        &eid,
+                        10.0 + exec_bonus,
+                        epos,
+                        dir,
+                        11.5,
+                        None,
+                        true,
+                    ) {
+                        sig.marked_targets.insert(eid);
+                    }
+                }
+            }
+
+            if sig.empowered && elapsed == P2_SHOCK_TICK {
+                for eid in self.living_enemy_ids(runner_id) {
+                    if let (Some(epos), Some(er)) = (
+                        self.runner_position(&eid),
+                        self.runners.get(&eid).map(|r| r.body_radius),
+                    ) && (epos[0] - pos[0]).hypot(epos[1] - pos[1]) <= P2_SHOCK_R + er
+                    {
+                        let dir = normalize_or_fallback(epos[0] - pos[0], epos[1] - pos[1]);
+                        let dmg = if sig.marked_targets.contains(&eid) {
+                            4.5
+                        } else {
+                            8.0
+                        };
+                        let _ = self.apply_signature_damage(
+                            runner_id, &eid, dmg, epos, dir, 13.5, None, true,
+                        );
+                    }
+                }
+            }
+
+            return make_sig_effect(
+                runner_id,
+                SignatureKind::GuillotineRampage,
+                SignaturePhase::Active,
+                0.35 + spin_prog * 0.65,
+                pos,
+                pos,
+                sweep_angle,
+                cleave_r,
+                u8::from(sig.empowered && elapsed >= P2_SHOCK_TICK),
+                sig.empowered,
+            );
+        }
+
+        let det_len = sig.total_ticks.saturating_sub(SPIN_END).max(1);
+        let det_prog = ((elapsed - SPIN_END) as f32 / (det_len as f32)).clamp(0.0, 1.0);
+        make_sig_effect(
+            runner_id,
+            SignatureKind::GuillotineRampage,
+            SignaturePhase::Detonate,
+            det_prog,
+            pos,
+            pos,
+            sig.aim_angle,
+            if sig.empowered {
+                cleave_r + 1.8 * det_prog
+            } else {
+                cleave_r
+            },
+            u8::from(sig.empowered),
+            sig.empowered,
+        )
+    }
+
+    fn set_runner_ult_scale_bonus(&mut self, runner_id: &str, bonus: f32) {
+        let mut changed = false;
+        if let Some(runner) = self.runners.get_mut(runner_id) {
+            let prev = runner.weapon_scale;
+            runner.ult_scale_bonus = bonus.clamp(0.0, MAX_WEAPON_SCALE);
+            runner.recompute_effective_stats();
+            changed = (runner.weapon_scale - prev).abs() > 1e-5;
+        }
+        if changed {
+            self.sync_single_weapon_shape(runner_id);
+        }
+    }
+
+    fn heal_runner_direct(&mut self, runner_id: &str, amount: f32, pos: [f32; 2]) {
+        if !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        let mut healed_actual = 0.0_f32;
+        if let Some(runner) = self.runners.get_mut(runner_id)
+            && !runner.eliminated
+        {
+            let next_hp = (runner.hp + amount).min(runner.max_hp);
+            healed_actual = (next_hp - runner.hp).max(0.0);
+            runner.hp = next_hp;
+        }
+        if healed_actual > 1e-3 {
+            self.tick_events.push(SimEvent::Healed {
+                tick: self.tick,
+                runner_id: runner_id.to_owned(),
+                amount: healed_actual,
+                position: pos,
+            });
+        }
+    }
+
+    fn clamp_point_inside_arena(&self, mut pos: [f32; 2], radius: f32) -> [f32; 2] {
+        if !pos[0].is_finite() || !pos[1].is_finite() {
+            pos = self
+                .arena_boundary
+                .as_ref()
+                .map_or([0.0, 0.0], |b| b.center);
+        }
+        let margin = radius + 0.08;
+        if let Some(boundary) = self.arena_boundary.as_ref() {
+            for _ in 0..3 {
+                for plane in &boundary.planes {
+                    let max_proj = (plane.distance - margin).max(0.4);
+                    let [cos_t, sin_t] = plane.outward_normal;
+                    let proj = (pos[0] - boundary.center[0]) * cos_t
+                        + (pos[1] - boundary.center[1]) * sin_t;
+                    if proj > max_proj {
+                        let excess = proj - max_proj;
+                        pos[0] -= cos_t * excess;
+                        pos[1] -= sin_t * excess;
+                    }
+                }
+            }
+        } else {
+            let max_x = (self.arena_half_width - margin).max(0.4);
+            let max_y = (self.arena_half_height - margin).max(0.4);
+            pos[0] = pos[0].clamp(-max_x, max_x);
+            pos[1] = pos[1].clamp(-max_y, max_y);
+        }
+        for (cog_id, &cog_r) in &self.cog_obstacles {
+            let cog_pos = self.prefab_position(cog_id).unwrap_or([0.0, 0.0]);
+            let min_dist = cog_r * 0.72 + radius + 0.06;
+            let dx = pos[0] - cog_pos[0];
+            let dy = pos[1] - cog_pos[1];
+            let dist = dx.hypot(dy);
+            if dist.is_finite() && dist < min_dist {
+                let out = normalize_or_fallback(dx, dy);
+                pos[0] = cog_pos[0] + out[0] * min_dist;
+                pos[1] = cog_pos[1] + out[1] * min_dist;
+            }
+        }
+        if let Some(boundary) = self.arena_boundary.as_ref() {
+            for plane in &boundary.planes {
+                let max_proj = (plane.distance - margin).max(0.4);
+                let [cos_t, sin_t] = plane.outward_normal;
+                let proj =
+                    (pos[0] - boundary.center[0]) * cos_t + (pos[1] - boundary.center[1]) * sin_t;
+                if proj > max_proj {
+                    let excess = proj - max_proj;
+                    pos[0] -= cos_t * excess;
+                    pos[1] -= sin_t * excess;
+                }
+            }
+        }
+        pos
+    }
+
+    fn teleport_runner_clamped(&mut self, runner_id: &str, clamped_pos: [f32; 2], vel: [f32; 2]) {
+        if let Some(runner) = self.runners.get(runner_id)
+            && !runner.eliminated
+            && let Some(rb) = self.rigid_body_set.get_mut(runner.body_handle)
+        {
+            rb.set_translation(Vector::new(clamped_pos[0], clamped_pos[1]), true);
+            let vx = sanitize_finite(vel[0], -runner.max_speed, runner.max_speed).unwrap_or(0.0);
+            let vy = sanitize_finite(vel[1], -runner.max_speed, runner.max_speed).unwrap_or(0.0);
+            rb.set_linvel(Vector::new(vx, vy), true);
+        }
+        self.sync_all_weapon_colliders();
+    }
+
+    fn living_enemy_ids(&self, runner_id: &str) -> Vec<String> {
+        self.runners
+            .iter()
+            .filter(|(id, r)| {
+                id.as_str() != runner_id && !r.eliminated && !self.are_allies(runner_id, id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn lowest_hp_living_opponent_id(&self, runner_id: &str) -> Option<String> {
+        let origin = self.runner_position(runner_id)?;
+        let mut best: Option<(String, f32, f32)> = None;
+        for (other_id, other) in &self.runners {
+            if other_id == runner_id || other.eliminated || self.are_allies(runner_id, other_id) {
+                continue;
+            }
+            let Some(other_pos) = self.runner_position(other_id) else {
+                continue;
+            };
+            let dist_sq = (other_pos[0] - origin[0]).hypot(other_pos[1] - origin[1]);
+            let is_better = match &best {
+                None => true,
+                Some((_, best_hp, best_dist)) => match other.hp.total_cmp(best_hp) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => dist_sq < *best_dist,
+                    std::cmp::Ordering::Greater => false,
+                },
+            };
+            if is_better {
+                best = Some((other_id.clone(), other.hp, dist_sq));
+            }
+        }
+        best.map(|(id, _, _)| id)
+    }
+
+    fn resolve_signature_target_pos(
+        &self,
+        runner_id: &str,
+        locked: Option<&str>,
+    ) -> Option<(String, [f32; 2], f32)> {
+        if let Some(tid) = locked
+            && !self.is_runner_eliminated(tid)
+            && !self.are_allies(runner_id, tid)
+            && let (Some(pos), Some(r)) = (
+                self.runner_position(tid),
+                self.runners.get(tid).map(|r| r.body_radius),
+            )
+        {
+            return Some((tid.to_owned(), pos, r));
+        }
+        let nearest = self.nearest_living_opponent_id(runner_id)?.to_owned();
+        let pos = self.runner_position(&nearest)?;
+        let r = self.runners.get(&nearest)?.body_radius;
+        Some((nearest, pos, r))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_signature_damage(
+        &mut self,
+        attacker_id: &str,
+        target_id: &str,
+        raw_damage: f32,
+        contact_pos: [f32; 2],
+        knockback_dir: [f32; 2],
+        knockback_mag: f32,
+        prime_wall_slam_ticks: Option<u32>,
+        enforce_micro_iframe: bool,
+    ) -> bool {
+        if attacker_id == target_id
+            || self.are_allies(attacker_id, target_id)
+            || self.is_runner_eliminated(target_id)
+            || !raw_damage.is_finite()
+            || raw_damage <= 0.0
+        {
+            return false;
+        }
+        let cd_key = (attacker_id.to_owned(), target_id.to_owned());
+        if enforce_micro_iframe && self.signature_target_cooldowns.contains_key(&cd_key) {
+            return false;
+        }
+        self.signature_target_cooldowns
+            .insert(cd_key, SIGNATURE_MICRO_IFRAME_TICKS);
+
+        let att_mult = self
+            .runners
+            .get(attacker_id)
+            .map_or(1.0, |a| a.ov.damage_mult);
+        let scaled = if is_exact_one(att_mult) {
+            raw_damage
+        } else {
+            raw_damage * att_mult
+        };
+        let target_dr = self
+            .runners
+            .get(target_id)
+            .map_or(0.0, |t| t.damage_reduction);
+        let damage = (scaled * (1.0 - target_dr)).clamp(0.0, MAX_EFFECTIVE_DAMAGE);
+        if damage <= 0.0 {
+            return false;
+        }
+
+        let mut eliminated_now = false;
+        if let Some(target) = self.runners.get_mut(target_id) {
+            target.hp = (target.hp - damage).max(0.0);
+            if target.hp <= 0.0 && !target.eliminated {
+                eliminated_now = true;
+            }
+        }
+        if let Some(attacker) = self.runners.get_mut(attacker_id) {
+            attacker.damage_dealt += damage;
+        }
+        self.stats.total_impacts = self.stats.total_impacts.saturating_add(1);
+        if let Some(entry) = self.stats.damage_dealt_by_runner.get_mut(attacker_id) {
+            *entry += damage;
+        }
+        self.tick_events.push(SimEvent::Impact {
+            tick: self.tick,
+            attacker_id: attacker_id.to_owned(),
+            defender_id: target_id.to_owned(),
+            damage,
+            position: contact_pos,
+        });
+
+        let dir = normalize_or_fallback(knockback_dir[0], knockback_dir[1]);
+        self.apply_runner_impulse(target_id, [dir[0] * knockback_mag, dir[1] * knockback_mag]);
+
+        if let Some(prime_ticks) = prime_wall_slam_ticks
+            && !eliminated_now
+        {
+            self.wall_slam_primed.insert(
+                target_id.to_owned(),
+                WallSlamPrime {
+                    attacker_id: attacker_id.to_owned(),
+                    remaining_ticks: prime_ticks,
+                },
+            );
+        }
+
+        if eliminated_now || self.is_runner_hp_depleted(target_id) {
+            let tpos = self.runner_position(target_id).unwrap_or(contact_pos);
+            self.eliminate_runner(target_id, Some(attacker_id), tpos);
+        } else {
+            let charge = self
+                .runners
+                .get(target_id)
+                .map_or(0.0, |r| damage * r.gauge_per_damage_taken);
+            self.charge_ultimate_gauge(target_id, charge);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_signature_projectile(
+        &mut self,
+        owner_id: &str,
+        kind: ProjectileKind,
+        owner_pos: [f32; 2],
+        dir: [f32; 2],
+        speed: f32,
+        damage: f32,
+        radius: f32,
+        ttl_ticks: u32,
+        max_bounces: u8,
+        meta: SignatureProjectileMeta,
+    ) {
+        let global_cap = self.max_active_projectiles();
+        if self.projectiles.len() >= global_cap {
+            return;
+        }
+        let Some((body_radius, proj_bonus)) = self
+            .runners
+            .get(owner_id)
+            .map(|r| (r.body_radius, r.projectile_damage_bonus))
+        else {
+            return;
+        };
+        let unit = normalize_or_fallback(dir[0], dir[1]);
+        let raw_spawn = [
+            owner_pos[0] + unit[0] * (body_radius + radius + 0.10),
+            owner_pos[1] + unit[1] * (body_radius + radius + 0.10),
+        ];
+        let clamped_spawn = self.clamp_point_inside_arena(raw_spawn, radius);
+        let vx = unit[0] * speed;
+        let vy = unit[1] * speed;
+        if !vx.is_finite() || !vy.is_finite() {
+            return;
+        }
+        let id = self.next_projectile_id;
+        self.next_projectile_id = self.next_projectile_id.saturating_add(1);
+        let eff_damage = (damage + proj_bonus).clamp(1.0, MAX_PROJECTILE_DAMAGE);
+        self.projectiles.insert(
+            id,
+            ProjectileState {
+                id,
+                owner_id: owner_id.to_owned(),
+                kind,
+                x: clamped_spawn[0],
+                y: clamped_spawn[1],
+                vx,
+                vy,
+                radius,
+                damage: eff_damage,
+                ttl_ticks,
+                remaining_bounces: max_bounces,
+                bounce_count: 0,
+            },
+        );
+        self.signature_projectiles.insert(id, meta);
+        self.tick_events.push(SimEvent::ProjectileSpawned {
+            tick: self.tick,
+            projectile_id: id,
+            owner_id: owner_id.to_owned(),
+            projectile_kind: kind,
+            position: clamped_spawn,
+            velocity: [vx, vy],
+        });
+    }
+
+    fn destroy_enemy_projectiles_in_radius(
+        &mut self,
+        defender_id: &str,
+        center: [f32; 2],
+        radius: f32,
+    ) {
+        let mut to_remove: Vec<(u64, String, [f32; 2], f32)> = Vec::new();
+        for (&pid, proj) in &self.projectiles {
+            if proj.owner_id == defender_id || self.are_allies(defender_id, &proj.owner_id) {
+                continue;
+            }
+            let dist = (proj.x - center[0]).hypot(proj.y - center[1]);
+            if dist <= radius + proj.radius {
+                let spd = sanitize_finite(proj.vx.hypot(proj.vy), 0.0, MAX_LINEAR_SPEED * 2.0)
+                    .unwrap_or(0.0);
+                to_remove.push((pid, proj.owner_id.clone(), [proj.x, proj.y], spd));
+            }
+        }
+        for (pid, owner_id, pos, spd) in to_remove {
+            self.projectiles.remove(&pid);
+            self.signature_projectiles.remove(&pid);
+            if let Some(defender) = self.runners.get_mut(defender_id) {
+                defender.parry_count = defender.parry_count.saturating_add(1);
+            }
+            self.stats.total_parries = self.stats.total_parries.saturating_add(1);
+            if let Some(entry) = self.stats.parries_by_runner.get_mut(defender_id) {
+                *entry = entry.saturating_add(1);
+            }
+            let (first_id, second_id) = canonical_pair(&owner_id, defender_id);
+            self.tick_events.push(SimEvent::Parry {
+                tick: self.tick,
+                first_id,
+                second_id,
+                position: pos,
+                impact_speed: spd,
+            });
         }
     }
 
@@ -1655,7 +3275,11 @@ impl SimulationWorld {
             spin_speed: runner.weapon_angular_velocity,
             stacks: runner.stacks,
             ultimate_gauge: runner.ultimate_gauge,
-            ultimate_active_ticks: runner.ultimate_active_ticks,
+            ultimate_active_ticks: if self.ultimate_mode == UltimateMode::Signature {
+                0
+            } else {
+                runner.ultimate_active_ticks
+            },
             target_hp_ratio,
             hit_x: contact_pos[0],
             hit_y: contact_pos[1],
@@ -2259,12 +3883,48 @@ impl SimulationWorld {
 
         for id in ids {
             let Some(mut proj) = self.projectiles.remove(&id) else {
+                self.signature_projectiles.remove(&id);
                 continue;
             };
+            let mut sig_meta = self.signature_projectiles.remove(&id);
             if proj.ttl_ticks <= 1 {
                 continue;
             }
             proj.ttl_ticks -= 1;
+
+            // Gentle deterministic homing for `StarfallRicochet` signature orbs.
+            if let Some(ref meta) = sig_meta
+                && meta.homing_rate_rad_per_sec > 0.0
+            {
+                let mut best_dist_sq = f32::INFINITY;
+                let mut best_dir: Option<[f32; 2]> = None;
+                for rid in &runner_ids {
+                    if rid == &proj.owner_id
+                        || self.are_allies(rid, &proj.owner_id)
+                        || self.is_runner_eliminated(rid)
+                    {
+                        continue;
+                    }
+                    if let Some(rpos) = self.runner_position(rid) {
+                        let dx = rpos[0] - proj.x;
+                        let dy = rpos[1] - proj.y;
+                        let dsq = dx * dx + dy * dy;
+                        if dsq.is_finite() && dsq < best_dist_sq {
+                            best_dist_sq = dsq;
+                            best_dir = Some([dx, dy]);
+                        }
+                    }
+                }
+                if let Some(dir) = best_dir {
+                    let steered = steer_velocity_toward(
+                        [proj.vx, proj.vy],
+                        dir,
+                        meta.homing_rate_rad_per_sec * FIXED_DT,
+                    );
+                    proj.vx = steered[0];
+                    proj.vy = steered[1];
+                }
+            }
 
             let prev = [proj.x, proj.y];
             let mut next = [proj.x + proj.vx * FIXED_DT, proj.y + proj.vy * FIXED_DT];
@@ -2272,30 +3932,34 @@ impl SimulationWorld {
                 continue;
             }
 
+            let ignore_blade_parry = sig_meta.as_ref().is_some_and(|m| m.ignore_blade_parry);
             // 1. Check opponent weapon blades (immune to own owner_id and allies).
             let mut parried_by: Option<(String, [f32; 2])> = None;
-            for rid in &runner_ids {
-                if rid == &proj.owner_id || self.are_allies(rid, &proj.owner_id) {
-                    continue;
-                }
-                let Some(runner) = self.runners.get(rid) else {
-                    continue;
-                };
-                if runner.eliminated {
-                    continue;
-                }
-                let Some(rpos) = self.runner_position(rid) else {
-                    continue;
-                };
-                let (sin_w, cos_w) = runner.weapon_angle.sin_cos();
-                let start_r = runner.body_radius;
-                let end_r = runner.body_radius + runner.base_weapon_length * runner.weapon_scale;
-                let blade_a = [rpos[0] + cos_w * start_r, rpos[1] + sin_w * start_r];
-                let blade_b = [rpos[0] + cos_w * end_r, rpos[1] + sin_w * end_r];
-                let hit_r = proj.radius + runner.effective_weapon_thickness() * 0.5;
-                if segment_to_segment_dist_sq(prev, next, blade_a, blade_b) <= hit_r * hit_r {
-                    parried_by = Some((rid.clone(), next));
-                    break;
+            if !ignore_blade_parry {
+                for rid in &runner_ids {
+                    if rid == &proj.owner_id || self.are_allies(rid, &proj.owner_id) {
+                        continue;
+                    }
+                    let Some(runner) = self.runners.get(rid) else {
+                        continue;
+                    };
+                    if runner.eliminated {
+                        continue;
+                    }
+                    let Some(rpos) = self.runner_position(rid) else {
+                        continue;
+                    };
+                    let (sin_w, cos_w) = runner.weapon_angle.sin_cos();
+                    let start_r = runner.body_radius;
+                    let end_r =
+                        runner.body_radius + runner.base_weapon_length * runner.weapon_scale;
+                    let blade_a = [rpos[0] + cos_w * start_r, rpos[1] + sin_w * start_r];
+                    let blade_b = [rpos[0] + cos_w * end_r, rpos[1] + sin_w * end_r];
+                    let hit_r = proj.radius + runner.effective_weapon_thickness() * 0.5;
+                    if segment_to_segment_dist_sq(prev, next, blade_a, blade_b) <= hit_r * hit_r {
+                        parried_by = Some((rid.clone(), next));
+                        break;
+                    }
                 }
             }
             if let Some((defender_id, contact_pos)) = parried_by {
@@ -2321,9 +3985,15 @@ impl SimulationWorld {
             }
 
             // 2. Check opponent runner bodies (immune to own owner_id and allies).
-            let mut hit_target: Option<(String, [f32; 2])> = None;
+            let is_piercing = sig_meta.as_ref().is_some_and(|m| m.piercing);
+            let mut hit_targets: Vec<(String, [f32; 2])> = Vec::new();
             for rid in &runner_ids {
                 if rid == &proj.owner_id || self.are_allies(rid, &proj.owner_id) {
+                    continue;
+                }
+                if let Some(ref meta) = sig_meta
+                    && meta.hit_targets.contains(rid)
+                {
                     continue;
                 }
                 let Some(runner) = self.runners.get(rid) else {
@@ -2337,83 +4007,115 @@ impl SimulationWorld {
                 };
                 let hit_r = runner.body_radius + proj.radius;
                 if point_to_segment_dist_sq(rpos, prev, next) <= hit_r * hit_r {
-                    hit_target = Some((rid.clone(), next));
-                    break;
-                }
-            }
-            if let Some((target_id, contact_pos)) = hit_target {
-                let (target_dr, target_body_thorns) = self
-                    .runners
-                    .get(&target_id)
-                    .map_or((0.0, 0.0), |t| (t.damage_reduction, t.body_thorns));
-                let effective_damage = (proj.damage * (1.0 - target_dr)).max(0.0);
-
-                let mut eliminated_now = false;
-                if let Some(target) = self.runners.get_mut(&target_id) {
-                    target.hp = (target.hp - effective_damage).max(0.0);
-                    if target.hp <= 0.0 && !target.eliminated {
-                        eliminated_now = true;
+                    hit_targets.push((rid.clone(), next));
+                    if !is_piercing {
+                        break;
                     }
                 }
-                if let Some(owner) = self.runners.get_mut(&proj.owner_id) {
-                    owner.damage_dealt += effective_damage;
-                }
-                self.stats.total_impacts = self.stats.total_impacts.saturating_add(1);
-                if let Some(entry) = self.stats.damage_dealt_by_runner.get_mut(&proj.owner_id) {
-                    *entry += effective_damage;
-                }
+            }
+            if !hit_targets.is_empty() {
+                for (target_id, contact_pos) in hit_targets {
+                    if let Some(ref mut meta) = sig_meta {
+                        meta.hit_targets.insert(target_id.clone());
+                    }
+                    let mut raw_proj_dmg = proj.damage;
+                    let mut kb_mag = PROJECTILE_KNOCKBACK_IMPULSE;
+                    if let Some(ref meta) = sig_meta {
+                        kb_mag = meta.knockback_impulse;
+                        let cd_key = (proj.owner_id.clone(), target_id.clone());
+                        if !meta.piercing && self.signature_target_cooldowns.contains_key(&cd_key) {
+                            // Point-blank micro i-frame blocks stacked single-tick volley hits.
+                            raw_proj_dmg = 0.0;
+                        } else {
+                            self.signature_target_cooldowns
+                                .insert(cd_key, SIGNATURE_MICRO_IFRAME_TICKS);
+                            if !meta.piercing {
+                                let cast_key = (meta.cast_id, target_id.clone());
+                                let hit_idx = self
+                                    .signature_cast_hit_counts
+                                    .get(&cast_key)
+                                    .copied()
+                                    .unwrap_or(0);
+                                raw_proj_dmg *= multi_hit_decay(hit_idx);
+                                self.signature_cast_hit_counts
+                                    .insert(cast_key, hit_idx.saturating_add(1));
+                            }
+                        }
+                    }
 
-                let dir = normalize_or_fallback(proj.vx, proj.vy);
-                self.apply_runner_impulse(
-                    &target_id,
-                    [
-                        dir[0] * PROJECTILE_KNOCKBACK_IMPULSE,
-                        dir[1] * PROJECTILE_KNOCKBACK_IMPULSE,
-                    ],
-                );
-
-                let owner_charge = self
-                    .runners
-                    .get(&proj.owner_id)
-                    .map_or(0.0, |r| r.gauge_per_impact * PROJECTILE_HIT_GAUGE_FRACTION);
-                self.charge_ultimate_gauge(&proj.owner_id, owner_charge);
-                if !eliminated_now {
-                    let target_charge = self
+                    let (target_dr, target_body_thorns) = self
                         .runners
                         .get(&target_id)
-                        .map_or(0.0, |r| effective_damage * r.gauge_per_damage_taken);
-                    self.charge_ultimate_gauge(&target_id, target_charge);
-                }
+                        .map_or((0.0, 0.0), |t| (t.damage_reduction, t.body_thorns));
+                    let effective_damage = (raw_proj_dmg * (1.0 - target_dr)).max(0.0);
+                    if effective_damage <= 0.0 {
+                        continue;
+                    }
 
-                self.tick_events.push(SimEvent::ProjectileHit {
-                    tick: self.tick,
-                    projectile_id: proj.id,
-                    owner_id: proj.owner_id.clone(),
-                    target_id: target_id.clone(),
-                    projectile_kind: proj.kind,
-                    damage: effective_damage,
-                    position: contact_pos,
-                });
+                    let mut eliminated_now = false;
+                    if let Some(target) = self.runners.get_mut(&target_id) {
+                        target.hp = (target.hp - effective_damage).max(0.0);
+                        if target.hp <= 0.0 && !target.eliminated {
+                            eliminated_now = true;
+                        }
+                    }
+                    if let Some(owner) = self.runners.get_mut(&proj.owner_id) {
+                        owner.damage_dealt += effective_damage;
+                    }
+                    self.stats.total_impacts = self.stats.total_impacts.saturating_add(1);
+                    if let Some(entry) = self.stats.damage_dealt_by_runner.get_mut(&proj.owner_id) {
+                        *entry += effective_damage;
+                    }
 
-                let _ = self.invoke_runner_hook(
-                    &proj.owner_id,
-                    ScriptHook::OnProjectileHit,
-                    contact_pos,
-                    Some(&target_id),
-                );
+                    let dir = normalize_or_fallback(proj.vx, proj.vy);
+                    self.apply_runner_impulse(&target_id, [dir[0] * kb_mag, dir[1] * kb_mag]);
 
-                if eliminated_now || self.is_runner_hp_depleted(&target_id) {
-                    let tpos = self.runner_position(&target_id).unwrap_or(contact_pos);
-                    self.eliminate_runner(&target_id, Some(&proj.owner_id), tpos);
-                } else if target_body_thorns > 0.0 && !self.is_runner_eliminated(&proj.owner_id) {
-                    self.apply_body_thorns_reflection(
-                        &target_id,
+                    let owner_charge = self
+                        .runners
+                        .get(&proj.owner_id)
+                        .map_or(0.0, |r| r.gauge_per_impact * PROJECTILE_HIT_GAUGE_FRACTION);
+                    self.charge_ultimate_gauge(&proj.owner_id, owner_charge);
+                    if !eliminated_now {
+                        let target_charge = self
+                            .runners
+                            .get(&target_id)
+                            .map_or(0.0, |r| effective_damage * r.gauge_per_damage_taken);
+                        self.charge_ultimate_gauge(&target_id, target_charge);
+                    }
+
+                    self.tick_events.push(SimEvent::ProjectileHit {
+                        tick: self.tick,
+                        projectile_id: proj.id,
+                        owner_id: proj.owner_id.clone(),
+                        target_id: target_id.clone(),
+                        projectile_kind: proj.kind,
+                        damage: effective_damage,
+                        position: contact_pos,
+                    });
+
+                    let _ = self.invoke_runner_hook(
                         &proj.owner_id,
-                        target_body_thorns,
+                        ScriptHook::OnProjectileHit,
                         contact_pos,
+                        Some(&target_id),
                     );
+
+                    if eliminated_now || self.is_runner_hp_depleted(&target_id) {
+                        let tpos = self.runner_position(&target_id).unwrap_or(contact_pos);
+                        self.eliminate_runner(&target_id, Some(&proj.owner_id), tpos);
+                    } else if target_body_thorns > 0.0 && !self.is_runner_eliminated(&proj.owner_id)
+                    {
+                        self.apply_body_thorns_reflection(
+                            &target_id,
+                            &proj.owner_id,
+                            target_body_thorns,
+                            contact_pos,
+                        );
+                    }
                 }
-                continue;
+                if !is_piercing {
+                    continue;
+                }
             }
 
             // 3. Check central cog obstacles (`RotatingIronCog`).
@@ -2544,6 +4246,9 @@ impl SimulationWorld {
                 && proj.vy.is_finite()
             {
                 self.projectiles.insert(id, proj);
+                if let Some(meta) = sig_meta {
+                    self.signature_projectiles.insert(id, meta);
+                }
             }
         }
     }
@@ -2600,6 +4305,7 @@ impl SimulationWorld {
                 was_ultimate_active = true;
                 runner.ultimate_active_ticks = 0;
             }
+            runner.signature = None;
             if let Some(body_col) = self.collider_set.get_mut(runner.body_collider) {
                 body_col.set_enabled(false);
             }
@@ -2620,14 +4326,16 @@ impl SimulationWorld {
                 runner_id: runner_id.to_owned(),
                 position,
             });
-            let _ = self.invoke_runner_hook_inner(
-                runner_id,
-                ScriptHook::OnUltimateEnd,
-                position,
-                None,
-                0.0,
-                true,
-            );
+            if self.ultimate_mode == UltimateMode::Classic {
+                let _ = self.invoke_runner_hook_inner(
+                    runner_id,
+                    ScriptHook::OnUltimateEnd,
+                    position,
+                    None,
+                    0.0,
+                    true,
+                );
+            }
             if let Some(runner) = self.runners.get_mut(runner_id) {
                 runner.clear_ultimate_bonuses();
             }
@@ -2813,6 +4521,33 @@ impl SimulationWorld {
         self.runners
             .get(runner_id)
             .is_none_or(|runner| runner.eliminated)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_sig_effect(
+    runner_id: &str,
+    kind: SignatureKind,
+    phase: SignaturePhase,
+    progress: f32,
+    origin: [f32; 2],
+    target_pos: [f32; 2],
+    angle_rad: f32,
+    radius_m: f32,
+    step_index: u8,
+    empowered: bool,
+) -> SignatureEffectSnapshot {
+    SignatureEffectSnapshot {
+        runner_id: runner_id.to_owned(),
+        kind,
+        phase,
+        progress: progress.clamp(0.0, 1.0),
+        origin,
+        target_pos,
+        angle_rad,
+        radius_m,
+        step_index,
+        empowered,
     }
 }
 
@@ -3269,6 +5004,7 @@ fn spawn_contestants(
             id,
             contestant,
             contestant.effective_ultimate_enabled(&config.rules),
+            config.rules.ultimate_mode,
             config.physics,
             spawn_node,
             body_groups,
@@ -3291,6 +5027,7 @@ fn spawn_single_contestant(
     id: &str,
     contestant: &crate::schema::ContestantConfig,
     ultimate_enabled: bool,
+    ultimate_mode: UltimateMode,
     physics: PhysicsProfile,
     spawn_node: &ResolvedPrefab,
     body_groups: InteractionGroups,
@@ -3444,9 +5181,19 @@ fn spawn_single_contestant(
     );
 
     let ult_spec = w.ultimate.clone().unwrap_or_default();
+    let (ultimate_name, default_ult_duration) = match ultimate_mode {
+        UltimateMode::Classic => (ult_spec.name, ult_spec.duration_ticks),
+        UltimateMode::Signature => {
+            let sig_kind = SignatureKind::from_archetype(w.archetype);
+            (
+                sig_kind.display_name().to_owned(),
+                sig_kind.total_duration_ticks(),
+            )
+        }
+    };
     let ult_duration_ticks = ov
         .and_then(|o| o.ult_duration_ticks)
-        .unwrap_or(ult_spec.duration_ticks);
+        .unwrap_or(default_ult_duration);
     let ult_gain_mult = ov.and_then(|o| o.ult_gain_mult).unwrap_or(1.0);
     let (gauge_per_parry, gauge_per_impact, gauge_per_damage_taken) = if is_exact_one(ult_gain_mult)
     {
@@ -3539,7 +5286,7 @@ fn spawn_single_contestant(
         projectile_damage_bonus: 0.0,
         eliminated: false,
         ultimate_enabled,
-        ultimate_name: ult_spec.name,
+        ultimate_name,
         ultimate_duration_ticks: ult_duration_ticks,
         gauge_per_parry,
         gauge_per_impact,
@@ -3567,6 +5314,7 @@ fn spawn_single_contestant(
             enrage_ult_gain_mult: ov.and_then(|o| o.enrage_ult_gain_mult).unwrap_or(1.0),
             enraged: false,
         },
+        signature: None,
         script: compiled_script,
         script_disabled: false,
     }

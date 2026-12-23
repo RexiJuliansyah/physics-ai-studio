@@ -15,7 +15,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use sim_core::{
     ArenaPreset, BossRaidConfig, BossRaidRun, PhysicsProfile, RaidCarryOverMode, RaidProgressEvent,
-    RaidWaveRecord, build_raid_wave_match, compute_boss_wave_max_hp, run_boss_raid_with_progress,
+    RaidWaveRecord, UltimateMode, build_raid_wave_match, compute_boss_wave_max_hp,
+    run_boss_raid_with_progress,
 };
 use sim_render::{
     AspectRatio, DEFAULT_POST_KO_TICKS, ExportOptions, MatchIntroAnnouncer, OffscreenRenderer,
@@ -59,6 +60,8 @@ pub struct RaidCliArgs {
     pub resume: bool,
     /// Optional hard cap on simulation ticks per wave (useful for fast smoke tests).
     pub max_ticks: Option<u64>,
+    /// Optional ultimate mode override (`classic` or `signature`).
+    pub ultimate_mode: Option<UltimateMode>,
     /// Optional physics profile override (`bouncy` or `classic`).
     pub physics: Option<PhysicsProfile>,
     /// Optional arena preset override (`chamfered` or `decagon`).
@@ -487,6 +490,9 @@ pub fn run_raid_cli(args: &RaidCliArgs) -> Result<()> {
             args.config.display()
         )
     })?;
+    if let Some(mode) = args.ultimate_mode {
+        config.ultimate_mode = mode;
+    }
     if let Some(physics) = args.physics {
         config.physics = physics;
     }
@@ -1251,6 +1257,7 @@ mod tests {
                 stop_on_boss_defeat: true,
             },
             ultimates: true,
+            ultimate_mode: UltimateMode::Classic,
             physics: PhysicsProfile::Bouncy,
             arena: ArenaPreset::ChamferedSquare,
             config_hash: "b".repeat(64),
@@ -1438,6 +1445,7 @@ mod tests {
             raider_base_overrides: sim_core::FighterOverride::default(),
             carry_over: sim_core::RaidCarryOverMode::ResetPerWave,
             ultimates: true,
+            ultimate_mode: UltimateMode::Classic,
             physics: sim_core::PhysicsProfile::Bouncy,
             arena: sim_core::ArenaPreset::ChamferedSquare,
             waves: vec![sim_core::RaidWaveConfig {

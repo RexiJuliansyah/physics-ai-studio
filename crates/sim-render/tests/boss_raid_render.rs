@@ -79,6 +79,7 @@ fn preset_s7_boss_raid_config() -> BossRaidConfig {
         arena: ArenaPreset::ChamferedSquare,
         physics: PhysicsProfile::Bouncy,
         ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Classic,
         raid_seed: 2026,
         carry_over: RaidCarryOverMode::Survival {
             heal_mode: SurvivalHealMode::PctMissingHp { pct: 0.30 },
@@ -152,6 +153,8 @@ fn empty_snapshot(tick: u32, bodies: Vec<BodySnapshot>) -> RenderSnapshot {
         events: Vec::new(),
         script_warnings: Vec::new(),
         stats: MatchStats::default(),
+        ultimate_mode: sim_core::UltimateMode::Classic,
+        signature_effects: Vec::new(),
     }
 }
 
@@ -1765,5 +1768,107 @@ fn raid_1v5_and_1v8_9x16_hud_have_zero_pixels_outside_shorts_safe_zone() -> Test
         );
     }
 
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn signature_vfx_all_eight_weapons_render_cleanly_in_16x9_and_9x16_safe_zone() -> TestResult {
+    use sim_core::{UltimateMode, build_duel_match_with_arena};
+    use sim_render::format_hud_hp_pair;
+
+    // Consistent HUD Max HP rounding matches RaidIntro/RaidSpotlight `.round()` (`1180` vs `1181`).
+    assert_eq!(
+        format_hud_hp_pair(1180.064, 1180.064, false),
+        (1180.0, 1180.0)
+    );
+    assert_eq!(format_hud_hp_pair(0.25, 1180.064, false), (1.0, 1180.0));
+    assert_eq!(format_hud_hp_pair(0.0, 1180.064, true), (0.0, 1180.0));
+
+    let mut r16 = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Widescreen16x9).with_theme(RenderTheme::Colosseum),
+    )?;
+    let mut r9 = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark),
+    )?;
+
+    // 1. Exercise all 8 starter weapons in 1v1 Signature mode (both 16:9 and 9:16).
+    let pairs = [
+        ("titan_bow", "primal_spear"),
+        ("colosseum_gladius", "demon_katana"),
+        ("dragon_slayer", "aegis_shield"),
+        ("arcane_wand", "executioner_axe"),
+    ];
+    for (left, right) in pairs {
+        let mut cfg =
+            build_duel_match_with_arena(48_209, left, right, ArenaPreset::ChamferedSquare)?;
+        cfg.rules.ultimates_enabled = true;
+        cfg.rules.ultimate_mode = UltimateMode::Signature;
+        for c in &mut cfg.contestants {
+            c.overrides = Some(FighterOverride {
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            });
+        }
+        let mut world = SimulationWorld::try_new(&cfg)?;
+        let mut fx = FxState::default();
+        let mut rendered_sig = false;
+        for t in 0..48 {
+            let snap = world.step_tick();
+            fx.update_with_contestants(&snap, &cfg.contestants);
+            if matches!(t, 5 | 15 | 28 | 42) && !snap.signature_effects.is_empty() {
+                rendered_sig = true;
+                let buf16 = r16.render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?;
+                assert_eq!(buf16.len(), 1920 * 1080 * 4);
+                let buf9 = r9.render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?;
+                assert_eq!(buf9.len(), 1080 * 1920 * 4);
+            }
+        }
+        assert!(
+            rendered_sig,
+            "{left} vs {right}: expected active Signature VFX snapshots to render"
+        );
+    }
+
+    // 2. Boss Raid 1v5 W6 with active Signature Ultimates in 9:16 Shorts safe-zone (0 pixel leak).
+    let mut raid_cfg = sample_six_wave_raid_config();
+    raid_cfg.ultimate_mode = UltimateMode::Signature;
+    raid_cfg.boss_base_overrides.initial_ult_gauge = Some(100.0);
+    raid_cfg.boss_base_overrides.enrage_hp_threshold = Some(0.99);
+    raid_cfg.raider_base_overrides.initial_ult_gauge = Some(100.0);
+    let match_cfg = build_raid_wave_match(&raid_cfg, 5, 76_003, Some(1000.0), None)?;
+    let mut world = SimulationWorld::try_new(&match_cfg)?;
+    let mut fx = FxState::default();
+    let mut active_snap = world.snapshot();
+    for _ in 0..26 {
+        active_snap = world.step_tick();
+        fx.update_with_contestants(&active_snap, &match_cfg.contestants);
+    }
+    assert!(
+        !active_snap.signature_effects.is_empty(),
+        "expected active Boss + Raider Signature VFX in 1v5 wave"
+    );
+
+    let rgba9 = r9.render_frame_with_banner(
+        &match_cfg.arena,
+        &match_cfg.contestants,
+        &active_snap,
+        &fx,
+        None,
+    )?;
+    let bg = [rgba9[8], rgba9[9], rgba9[10]];
+    let mut bottom_leaks = 0_usize;
+    for y in 1477..1920 {
+        for x in 0..1080 {
+            let off = (y * 1080 + x) * 4;
+            if [rgba9[off], rgba9[off + 1], rgba9[off + 2]] != bg {
+                bottom_leaks += 1;
+            }
+        }
+    }
+    assert_eq!(
+        bottom_leaks, 0,
+        "1v5 Signature 9:16 Shorts leaked {bottom_leaks} pixels below y = 1476"
+    );
     Ok(())
 }

@@ -143,6 +143,8 @@ fn snapshot_hash_normalizes_negative_zero() {
         events: Vec::new(),
         script_warnings: Vec::new(),
         stats: MatchStats::default(),
+        ultimate_mode: sim_core::UltimateMode::Classic,
+        signature_effects: Vec::new(),
     };
     let neg_zero = RenderSnapshot {
         tick: 10,
@@ -182,6 +184,8 @@ fn snapshot_hash_normalizes_negative_zero() {
         events: Vec::new(),
         script_warnings: Vec::new(),
         stats: MatchStats::default(),
+        ultimate_mode: sim_core::UltimateMode::Classic,
+        signature_effects: Vec::new(),
     };
 
     assert_eq!(pos_zero.state_hash_sha256(), neg_zero.state_hash_sha256());

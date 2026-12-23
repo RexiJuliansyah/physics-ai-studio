@@ -181,6 +181,7 @@ fn bouncy_default_serde_roundtrip_and_schema() -> Result<(), Box<dyn std::error:
         title: "Cup".to_owned(),
         tournament_seed: 1,
         ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Classic,
         grand_final_format: GrandFinalFormat::Bo1,
         physics: PhysicsProfile::Bouncy,
         arena: ArenaPreset::default(),

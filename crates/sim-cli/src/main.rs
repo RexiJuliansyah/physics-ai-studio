@@ -11,10 +11,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sim_core::{
     ArenaConfig, ArenaPreset, DEFAULT_HUNT_MAX_DURATION_SECS, DEFAULT_HUNT_MIN_DURATION_SECS,
-    FIXED_DT, HuntConfig, HuntReport, MatchConfig, PhysicsProfile, PrefabKind, WeaponArchetype,
-    arena_config_schema, arena_for_preset, boss_raid_config_schema, build_duel_match_with_arena,
-    hunt_seeds, match_config_schema, starter_weapon_catalog, validate_match_config,
-    weapon_config_schema,
+    FIXED_DT, HuntConfig, HuntReport, MatchConfig, PhysicsProfile, PrefabKind, UltimateMode,
+    WeaponArchetype, arena_config_schema, arena_for_preset, boss_raid_config_schema,
+    build_duel_match_with_arena, hunt_seeds, match_config_schema, starter_weapon_catalog,
+    tournament_config_schema, validate_match_config, weapon_config_schema,
 };
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
@@ -93,6 +93,24 @@ impl PhysicsArg {
     }
 }
 
+/// Ultimate mode CLI value (`classic` or `signature`) overriding the config default (`classic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum UltimateModeArg {
+    /// Legacy stat-boost Rhai ultimates (default; preserves all Season 1/2 hashes).
+    Classic,
+    /// Bespoke 8-weapon choreographed Signature Ultimates.
+    Signature,
+}
+
+impl UltimateModeArg {
+    const fn into_ultimate_mode(self) -> UltimateMode {
+        match self {
+            Self::Classic => UltimateMode::Classic,
+            Self::Signature => UltimateMode::Signature,
+        }
+    }
+}
+
 /// Arena geometry preset CLI value (`chamfered` or `decagon`; default `chamfered`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ArenaArg {
@@ -162,6 +180,9 @@ struct HuntCliArgs {
     /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
     #[arg(long = "ultimates", value_enum)]
     ultimates: Option<ToggleArg>,
+    /// Optional override for `MatchRules.ultimate_mode` (`classic` or `signature`).
+    #[arg(long = "ultimate-mode", value_enum)]
+    ultimate_mode: Option<UltimateModeArg>,
     /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
     #[arg(long = "physics", value_enum)]
     physics: Option<PhysicsArg>,
@@ -241,6 +262,9 @@ enum Commands {
         /// Optional override for `MatchRules.ultimates_enabled` (`on` or `off`).
         #[arg(long = "ultimates", value_enum)]
         ultimates: Option<ToggleArg>,
+        /// Optional override for `MatchRules.ultimate_mode` (`classic` or `signature`).
+        #[arg(long = "ultimate-mode", value_enum)]
+        ultimate_mode: Option<UltimateModeArg>,
         /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
         #[arg(long = "physics", value_enum)]
         physics: Option<PhysicsArg>,
@@ -304,6 +328,9 @@ enum Commands {
         /// Optional hard cap on simulation ticks per match (useful for fast smoke tests).
         #[arg(long = "max-ticks")]
         max_ticks: Option<u64>,
+        /// Optional override for `TournamentConfig.ultimate_mode` (`classic` or `signature`).
+        #[arg(long = "ultimate-mode", value_enum)]
+        ultimate_mode: Option<UltimateModeArg>,
         /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
         #[arg(long = "physics", value_enum)]
         physics: Option<PhysicsArg>,
@@ -369,6 +396,9 @@ enum Commands {
         /// Optional hard cap on simulation ticks per wave (useful for fast smoke tests).
         #[arg(long = "max-ticks")]
         max_ticks: Option<u64>,
+        /// Optional override for `BossRaidConfig.ultimate_mode` (`classic` or `signature`).
+        #[arg(long = "ultimate-mode", value_enum)]
+        ultimate_mode: Option<UltimateModeArg>,
         /// Physics tuning profile (`bouncy` or `classic`; defaults to config `bouncy`).
         #[arg(long = "physics", value_enum)]
         physics: Option<PhysicsArg>,
@@ -440,6 +470,7 @@ fn main() -> Result<()> {
             announcer_db,
             no_loudnorm,
             ultimates,
+            ultimate_mode,
             physics,
             arena,
             theme,
@@ -465,6 +496,7 @@ fn main() -> Result<()> {
             announcer_db,
             loudnorm: !no_loudnorm,
             ultimates,
+            ultimate_mode,
             physics,
             arena,
             theme,
@@ -485,6 +517,7 @@ fn main() -> Result<()> {
             no_loudnorm,
             resume,
             max_ticks,
+            ultimate_mode,
             physics,
             arena,
             scene_frames,
@@ -504,6 +537,7 @@ fn main() -> Result<()> {
             loudnorm: !no_loudnorm,
             resume,
             max_ticks,
+            ultimate_mode: ultimate_mode.map(UltimateModeArg::into_ultimate_mode),
             physics: physics.map(PhysicsArg::into_physics_profile),
             arena: arena.map(ArenaArg::into_arena_preset),
             scene_frames,
@@ -524,6 +558,7 @@ fn main() -> Result<()> {
             no_loudnorm,
             resume,
             max_ticks,
+            ultimate_mode,
             physics,
             arena,
             scene_frames,
@@ -543,6 +578,7 @@ fn main() -> Result<()> {
             loudnorm: !no_loudnorm,
             resume,
             max_ticks,
+            ultimate_mode: ultimate_mode.map(UltimateModeArg::into_ultimate_mode),
             physics: physics.map(PhysicsArg::into_physics_profile),
             arena: arena.map(ArenaArg::into_arena_preset),
             scene_frames,
@@ -669,6 +705,7 @@ fn run_schema_export(out_dir: &Path) -> Result<()> {
         ("arena_config.schema.json", arena_config_schema()),
         ("weapon_config.schema.json", weapon_config_schema()),
         ("match_config.schema.json", match_config_schema()),
+        ("tournament_config.schema.json", tournament_config_schema()),
         ("boss_raid_config.schema.json", boss_raid_config_schema()),
     ];
 
@@ -724,6 +761,9 @@ fn run_hunt(args: &HuntCliArgs) -> Result<()> {
     )?;
     if let Some(toggle) = args.ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
+    }
+    if let Some(mode) = args.ultimate_mode {
+        config.rules.ultimate_mode = mode.into_ultimate_mode();
     }
     if let Some(physics) = args.physics {
         config.physics = physics.into_physics_profile();
@@ -849,6 +889,7 @@ struct RenderArgs {
     announcer_db: f32,
     loudnorm: bool,
     ultimates: Option<ToggleArg>,
+    ultimate_mode: Option<UltimateModeArg>,
     physics: Option<PhysicsArg>,
     arena: Option<ArenaArg>,
     theme: Option<ThemeArg>,
@@ -874,6 +915,9 @@ fn run_render(args: &RenderArgs) -> Result<()> {
     )?;
     if let Some(toggle) = args.ultimates {
         config.rules.ultimates_enabled = toggle.as_bool();
+    }
+    if let Some(mode) = args.ultimate_mode {
+        config.rules.ultimate_mode = mode.into_ultimate_mode();
     }
     if let Some(physics) = args.physics {
         config.physics = physics.into_physics_profile();

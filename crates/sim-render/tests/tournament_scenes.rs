@@ -410,6 +410,7 @@ fn sample_bo3_bracket() -> TournamentBracket {
         title: "Season 1 Championship".to_owned(),
         tournament_seed: 202_601,
         ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Classic,
         grand_final_format: GrandFinalFormat::Bo3,
         physics: sim_core::PhysicsProfile::default(),
         arena: sim_core::ArenaPreset::default(),

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::projectile::{ProjectileKind, ProjectileState};
-use crate::schema::FighterRole;
+use crate::schema::{FighterRole, UltimateMode};
+use crate::signature::SignatureEffectSnapshot;
 
 /// Immutable transform and combat snapshot of a single runner body at a simulation tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -299,6 +300,12 @@ pub struct RenderSnapshot {
     pub script_warnings: Vec<ScriptDiagnostic>,
     /// Cumulative match telemetry and completion state.
     pub stats: MatchStats,
+    /// Active Ultimate Skill mode (`Classic` or `Signature`) for idle/active HUD labeling.
+    #[serde(default)]
+    pub ultimate_mode: UltimateMode,
+    /// Active Signature Ultimate visual/combat states (empty in `UltimateMode::Classic`).
+    #[serde(default)]
+    pub signature_effects: Vec<SignatureEffectSnapshot>,
 }
 
 impl RenderSnapshot {
@@ -334,6 +341,12 @@ impl RenderSnapshot {
                 .any(|b| b.team_id.is_some() || b.role != FighterRole::Normal || b.enraged);
         if has_multi_ext {
             encode_multi_ext(&mut out, &self.bodies, &self.stats);
+        }
+
+        // Conditional Signature Ultimate extension block: omitted completely when empty
+        // (`UltimateMode::Classic`) so all Season 1 & Season 2 hashes stay 100% bit-identical.
+        if !self.signature_effects.is_empty() {
+            encode_signature_ext(&mut out, &self.signature_effects);
         }
 
         out
@@ -664,6 +677,25 @@ fn encode_multi_ext(out: &mut Vec<u8>, bodies: &[BodySnapshot], stats: &MatchSta
         out.push(body.role.canonical_tag());
         push_f32(out, body.body_radius);
         out.push(u8::from(body.enraged));
+    }
+}
+
+fn encode_signature_ext(out: &mut Vec<u8>, effects: &[SignatureEffectSnapshot]) {
+    out.extend_from_slice(b"EXT2");
+    push_len(out, effects.len());
+    for eff in effects {
+        push_str(out, &eff.runner_id);
+        out.push(eff.kind.canonical_tag());
+        out.push(eff.phase.canonical_tag());
+        push_f32(out, eff.progress);
+        push_f32(out, eff.origin[0]);
+        push_f32(out, eff.origin[1]);
+        push_f32(out, eff.target_pos[0]);
+        push_f32(out, eff.target_pos[1]);
+        push_f32(out, eff.angle_rad);
+        push_f32(out, eff.radius_m);
+        out.push(eff.step_index);
+        out.push(u8::from(eff.empowered));
     }
 }
 

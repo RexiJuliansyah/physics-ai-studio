@@ -8,6 +8,7 @@ pub mod projectile;
 pub mod raid;
 pub mod schema;
 pub mod script;
+pub mod signature;
 pub mod snapshot;
 pub mod tournament;
 pub mod units;
@@ -28,8 +29,9 @@ pub use hunter::{
 };
 pub use prefab::{
     CompiledArena, PortSpec, ResolvedPrefab, boundary_inner_vertices, boundary_outer_vertices,
-    chamfered_square_inner_params, chamfered_square_vertices, chamfered_square_world_vertices,
-    prefab_ports, validate_and_compile_arena, validate_match_config,
+    chamfered_square_half_planes_local, chamfered_square_inner_params, chamfered_square_vertices,
+    chamfered_square_world_vertices, prefab_ports, validate_and_compile_arena,
+    validate_match_config,
 };
 pub use projectile::{
     ARCANE_ESCALATION_DAMAGE_STEP, ARCANE_ESCALATION_RADIUS_STEP,
@@ -57,9 +59,10 @@ pub use schema::{
     DRAGON_GREATSWORD_SCRIPT, FighterOverride, FighterRole, MAX_FIGHTER_SIZE_SCALE,
     MAX_ULTIMATE_DURATION_TICKS, MIN_FIGHTER_SIZE_SCALE, MatchConfig, MatchRules, PassiveSkillSpec,
     PhysicsProfile, PortConnection, PortKind, PrefabKind, PrefabNode, RAIDER_TEAM_ID,
-    SCHEMA_VERSION, UltimateSkillSpec, WeaponArchetype, WeaponConfig, arena_config_schema,
-    arena_for_preset, arena_for_raid, arena_for_raid_with_radii, default_colosseum_match,
-    default_colosseum_match_with_arena, match_config_schema, weapon_config_schema,
+    SCHEMA_VERSION, UltimateMode, UltimateSkillSpec, WeaponArchetype, WeaponConfig,
+    arena_config_schema, arena_for_preset, arena_for_raid, arena_for_raid_with_radii,
+    default_colosseum_match, default_colosseum_match_with_arena, match_config_schema,
+    weapon_config_schema,
 };
 pub use script::{
     CompiledWeaponScript, MAX_EFFECTIVE_DAMAGE, MAX_SCRIPT_BONUS_DAMAGE, MAX_SCRIPT_HITSTOP_TICKS,
@@ -68,6 +71,10 @@ pub use script::{
     SCRIPT_MAX_EXPR_DEPTH, SCRIPT_MAX_FN_EXPR_DEPTH, SCRIPT_MAX_MAP_SIZE, SCRIPT_MAX_OPERATIONS,
     SCRIPT_MAX_STRING_SIZE, SanitizedScriptActions, ScriptHook, ScriptRunOutcome,
     ScriptStateSnapshot, WeaponScriptEngine,
+};
+pub use signature::{
+    SIGNATURE_MICRO_IFRAME_TICKS, SIGNATURE_MULTI_HIT_DECAY, SignatureEffectSnapshot,
+    SignatureKind, SignaturePhase,
 };
 pub use snapshot::{
     BodySnapshot, MatchStats, PrefabSnapshot, RenderSnapshot, ScriptDiagnostic, SimEvent,

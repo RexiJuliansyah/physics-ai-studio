@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 
 use sim_core::{
-    ContestantConfig, FIXED_DT, ProjectileKind, RenderSnapshot, SimEvent, WeaponArchetype,
+    ContestantConfig, FIXED_DT, ProjectileKind, RenderSnapshot, SignatureKind, SimEvent,
+    UltimateMode, WeaponArchetype,
 };
 
 use crate::hitstop::{HEAVY_HIT_DAMAGE, HitstopTier, HitstopTrigger, ImpactFeelConfig};
@@ -150,17 +151,6 @@ pub struct Particle {
     pub color: Option<LinearColor>,
 }
 
-/// Persistent crack decal etched onto the stone floor after heavy impacts.
-#[derive(Debug, Clone, Copy)]
-pub struct FloorCrack {
-    /// World center `[x, y]` in meters.
-    pub pos: [f32; 2],
-    /// Base orientation angle in radians.
-    pub angle: f32,
-    /// Crack radial scale in meters.
-    pub scale: f32,
-}
-
 /// Expanding ring burst emitted on parries, impacts, ultimates, and KO eliminations.
 #[derive(Debug, Clone, Copy)]
 pub struct ShockRing {
@@ -219,8 +209,6 @@ pub struct Callout {
 pub struct FxState {
     /// Active transient particles.
     pub particles: Vec<Particle>,
-    /// Persistent floor crack decals (capped for bounded GPU cost).
-    pub cracks: Vec<FloorCrack>,
     /// Active shockwave rings.
     pub rings: Vec<ShockRing>,
     /// Active floating manga callouts.
@@ -267,7 +255,6 @@ impl Default for FxState {
     fn default() -> Self {
         Self {
             particles: Vec::new(),
-            cracks: Vec::new(),
             rings: Vec::new(),
             callouts: Vec::new(),
             weapon_trails: BTreeMap::new(),
@@ -292,7 +279,6 @@ impl Default for FxState {
     }
 }
 
-const MAX_CRACKS: usize = 48;
 const MAX_PARTICLES: usize = 360;
 const MAX_PARTICLES_RAID: usize = 540;
 const MAX_CALLOUTS: usize = 8;
@@ -341,6 +327,29 @@ pub fn format_ultimate_banner_lines(cfg: Option<&ContestantConfig>) -> (String, 
         effect
     };
     (headline, effect)
+}
+
+/// Resolves the two-line Ultimate banner copy for an explicit [`UltimateMode`].
+///
+/// - [`UltimateMode::Classic`]: returns the weapon's configured Classic `UltimateSkillSpec` name
+///   and `hud_label` (preserving all legacy 1v1 & Tournament HUD banners).
+/// - [`UltimateMode::Signature`]: returns the weapon's bespoke [`SignatureKind`] display name
+///   (with trailing `!`) and effect sub-label even while idle/charging.
+#[must_use]
+pub fn format_ultimate_banner_lines_for_mode(
+    cfg: Option<&ContestantConfig>,
+    mode: UltimateMode,
+) -> (String, String) {
+    if mode == UltimateMode::Signature
+        && let Some(contestant) = cfg
+    {
+        let kind = SignatureKind::from_archetype(contestant.weapon.archetype);
+        return (
+            format!("{}!", kind.display_name().to_ascii_uppercase()),
+            kind.hud_label().to_owned(),
+        );
+    }
+    format_ultimate_banner_lines(cfg)
 }
 
 /// Formats the Ultimate strip text shown beneath a fighter's HUD card:
@@ -898,7 +907,6 @@ impl FxState {
                     .is_some_and(|b| b.ultimate_active_ticks > 0);
                 let is_heavy =
                     active_tier >= HitstopTier::Heavy || *damage >= HEAVY_HIT_DAMAGE || att_ult;
-                let heavy = (*damage / 25.0).clamp(0.38, 0.92);
                 let dir = trigger_dir
                     .unwrap_or_else(|| body_dir_or(snapshot, attacker_id, defender_id, [1.0, 0.0]));
 
@@ -992,13 +1000,6 @@ impl FxState {
                         max_ttl: 14,
                         is_gold: false,
                         accent_color: Some(att_pal.ring),
-                    });
-                }
-                if self.cracks.len() < MAX_CRACKS {
-                    self.cracks.push(FloorCrack {
-                        pos: *position,
-                        angle: seed_phase,
-                        scale: (0.45 + heavy * 0.65).clamp(0.45, 1.15),
                     });
                 }
                 let dmg_display = damage.round().max(1.0);
@@ -1288,7 +1289,9 @@ impl FxState {
             } => {
                 let kind = match projectile_kind {
                     ProjectileKind::Arrow => ParticleKind::DustPuff,
-                    ProjectileKind::ArcaneOrb => ParticleKind::ParrySpark,
+                    ProjectileKind::ArcaneOrb | ProjectileKind::CrescentSlash => {
+                        ParticleKind::ParrySpark
+                    }
                 };
                 self.spawn_burst(*position, 4, 2.8, 0.11, 10, kind, seed_phase);
             }
@@ -1434,13 +1437,6 @@ impl FxState {
                     is_gold: false,
                     accent_color: Some(IMPACT_FLASH_IVORY),
                 });
-                if self.cracks.len() < MAX_CRACKS {
-                    self.cracks.push(FloorCrack {
-                        pos: *position,
-                        angle: seed_phase,
-                        scale: 0.95,
-                    });
-                }
                 let dmg_display = damage.round().max(1.0);
                 self.push_callout_non_overlapping(
                     format!("-{dmg_display:.0}"),
@@ -1678,4 +1674,78 @@ fn shortest_arc_delta(from_rad: f32, to_rad: f32) -> f32 {
         diff += TAU;
     }
     diff
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sim_core::{
+        ArenaPreset, FighterRole, SimulationWorld, UltimateMode, build_duel_match_with_arena,
+        starter_weapon_catalog,
+    };
+
+    #[test]
+    fn ultimate_banner_lines_respect_classic_vs_signature_mode_even_when_idle() {
+        let catalog = starter_weapon_catalog();
+        let expected: [(&str, &str, &str); 8] = [
+            ("titan_bow", "ARROW VOLLEY!", "CYCLONE VOLLEY!"),
+            ("primal_spear", "IMPALE CHARGE!", "TRIPLE SKEWER!"),
+            (
+                "colosseum_gladius",
+                "ROAR OF THE COLOSSEUM!",
+                "GLADIATOR CRESCENT!",
+            ),
+            ("demon_katana", "PHANTOM FLURRY!", "IAIDO FLASH CUT!"),
+            ("dragon_slayer", "COLOSSUS CLEAVE!", "SEISMIC CLEAVE!"),
+            ("aegis_shield", "AEGIS BASTION!", "AEGIS BASTION NOVA!"),
+            ("arcane_wand", "ARCANE BARRAGE!", "STARFALL RICOCHET!"),
+            (
+                "executioner_axe",
+                "GUILLOTINE SWING!",
+                "GUILLOTINE RAMPAGE!",
+            ),
+        ];
+
+        for (weapon_id, classic_head, sig_head) in expected {
+            let weapon = catalog
+                .iter()
+                .find(|w| w.id == weapon_id)
+                .cloned()
+                .expect("starter weapon exists");
+            let cfg = ContestantConfig {
+                id: weapon_id.to_owned(),
+                spawn_node_id: "spawn_west".to_owned(),
+                weapon,
+                ultimate_override: None,
+                team_id: None,
+                role: FighterRole::Normal,
+                overrides: None,
+            };
+
+            let (c_head, c_sub) =
+                format_ultimate_banner_lines_for_mode(Some(&cfg), UltimateMode::Classic);
+            assert_eq!(c_head, classic_head, "{weapon_id} classic headline");
+            assert_ne!(c_sub, "");
+
+            let (s_head, s_sub) =
+                format_ultimate_banner_lines_for_mode(Some(&cfg), UltimateMode::Signature);
+            assert_eq!(s_head, sig_head, "{weapon_id} signature headline");
+            assert_ne!(s_sub, "");
+        }
+
+        // Tick-0 idle snapshot in Signature mode must propagate `ultimate_mode = Signature`.
+        let mut duel = build_duel_match_with_arena(
+            80_046,
+            "titan_bow",
+            "primal_spear",
+            ArenaPreset::ChamferedSquare,
+        )
+        .expect("valid duel");
+        duel.rules.ultimates_enabled = true;
+        duel.rules.ultimate_mode = UltimateMode::Signature;
+        let world = SimulationWorld::try_new(&duel).expect("world");
+        let snap0 = world.snapshot();
+        assert_eq!(snap0.ultimate_mode, UltimateMode::Signature);
+        assert_eq!(snap0.signature_effects.len(), 0);
+    }
 }

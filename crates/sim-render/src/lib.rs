@@ -82,7 +82,7 @@ pub use raid_scenes::{
 };
 pub use scene::{
     DEFAULT_HOOK_CALLOUT_DURATION_SECS, HOOK_CALLOUT_FADE_OUT_SECS, HookCalloutOverlay,
-    hook_callout_alpha, hook_callout_rect, is_raid_layout,
+    format_hud_hp_pair, hook_callout_alpha, hook_callout_rect, is_raid_layout,
 };
 pub use tournament_scenes::{
     BRACKET_INTRO_FRAMES, BRACKET_TRANSITION_FRAMES, BracketSceneMode, BracketSceneSpec,

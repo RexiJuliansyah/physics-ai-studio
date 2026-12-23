@@ -35,6 +35,7 @@ fn baseline_four_wave_raid(carry_over: RaidCarryOverMode, role_hp_mult: f32) -> 
         raider_base_overrides: FighterOverride::default(),
         carry_over,
         ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Classic,
         physics: PhysicsProfile::Bouncy,
         arena: ArenaPreset::ChamferedSquare,
         waves: vec![

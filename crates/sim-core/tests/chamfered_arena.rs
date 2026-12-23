@@ -291,6 +291,7 @@ fn tournament_config_hash_depends_on_arena_preset() {
         title: "Cup".to_owned(),
         tournament_seed: 202_601,
         ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Classic,
         grand_final_format: GrandFinalFormat::Bo3,
         physics: PhysicsProfile::Bouncy,
         arena: ArenaPreset::ChamferedSquare,

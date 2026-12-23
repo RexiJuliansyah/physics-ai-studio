@@ -68,10 +68,7 @@ pub fn chamfered_square_world_vertices(
 
 /// Returns the 8 local `(outward_unit_normal, signed_distance)` half-planes of a chamfered square.
 #[must_use]
-pub(crate) fn chamfered_square_half_planes_local(
-    half_extent: f32,
-    chamfer: f32,
-) -> [([f32; 2], f32); 8] {
+pub fn chamfered_square_half_planes_local(half_extent: f32, chamfer: f32) -> [([f32; 2], f32); 8] {
     let h = half_extent;
     let s = FRAC_1_SQRT_2;
     let diag = (2.0 * h - chamfer) * s;

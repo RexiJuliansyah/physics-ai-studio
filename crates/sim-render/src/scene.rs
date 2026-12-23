@@ -5,13 +5,14 @@ use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI, TAU};
 
 use sim_core::{
     ArenaConfig, BOSS_TEAM_ID, BodySnapshot, ContestantConfig, FighterRole, PrefabKind,
-    ProjectileKind, RAIDER_TEAM_ID, RenderSnapshot, WeaponArchetype, chamfered_square_inner_params,
+    ProjectileKind, RAIDER_TEAM_ID, RenderSnapshot, SignatureEffectSnapshot, SignatureKind,
+    SignaturePhase, WeaponArchetype, chamfered_square_inner_params,
     chamfered_square_world_vertices,
 };
 
 use crate::RenderTheme;
 use crate::camera::Camera2D;
-use crate::fx::{CalloutKind, FxState, ParticleKind, format_ultimate_banner_lines};
+use crate::fx::{CalloutKind, FxState, ParticleKind, format_ultimate_banner_lines_for_mode};
 use crate::mesh::MeshBuilder;
 use crate::palette::{
     ARENA_IMPACT_DUST, ARENA_IMPACT_SPARK, ARENA_INK_OUTLINE, ARENA_IRON_BASE,
@@ -482,13 +483,10 @@ pub fn build_scene_mesh_with_overlays(
         (_, RenderTheme::Dark) => {}
     }
 
-    // 1. Colosseum stone floor & architectural rings.
+    // 1. Colosseum stone floor & architectural rings (zero residual floor X hit-mark decals).
     draw_arena_floor(mesh, cam, arena, &prefab_poses);
 
-    // 2. Persistent floor crack decals from heavy impacts (clipped to ChamferedSquare interior if active).
-    draw_floor_cracks(mesh, cam, arena, &prefab_poses, fx);
-
-    // 3. Offset 2.5D ground drop shadows (cogs, bodies, weapons — follows victim hitstop jitter).
+    // 2. Offset 2.5D ground drop shadows (cogs, bodies, weapons — follows victim hitstop jitter).
     // Note: `StoneSpawnPit` prefabs remain active in `sim-core` for spawn coordinates and launch
     // velocity, while their dark circular floor rings are intentionally omitted for a clean arena.
     draw_drop_shadows(
@@ -539,8 +537,30 @@ pub fn build_scene_mesh_with_overlays(
         );
     }
 
-    // 6.5. Deterministic flat 2D projectiles (`Arrow` & `ArcaneOrb` + short non-neon trails).
-    draw_projectiles(mesh, cam, &contestant_map, &orb_palettes, snapshot, fx);
+    let raid_mode = is_raid_layout_map(&contestant_map, snapshot);
+
+    // 6.25. Bespoke Signature Ultimate VFX (`UltimateMode::Signature`, zero floor `X` decals).
+    if !snapshot.signature_effects.is_empty() {
+        draw_signature_effects(
+            mesh,
+            cam,
+            &contestant_map,
+            &orb_palettes,
+            snapshot,
+            raid_mode,
+        );
+    }
+
+    // 6.5. Deterministic flat 2D projectiles (`Arrow`, `ArcaneOrb`, `CrescentSlash`).
+    draw_projectiles(
+        mesh,
+        cam,
+        &contestant_map,
+        &orb_palettes,
+        snapshot,
+        fx,
+        raid_mode,
+    );
 
     // 6.75. Bold outlined diegetic HP integers directly beneath alive fighters (above weapons,
     // beneath floating damage popups & HUD so readouts stay legible without covering eyes).
@@ -555,7 +575,6 @@ pub fn build_scene_mesh_with_overlays(
     );
 
     // 7. Dynamic FX (shock rings, sparks, dust puffs, floating callouts).
-    let raid_mode = is_raid_layout_map(&contestant_map, snapshot);
     draw_fx_layer(mesh, cam, fx, raid_mode);
 
     // 8. Clean non-neon HUD bars (top/bottom safe margins), hook callout & KO banner.
@@ -1431,29 +1450,6 @@ fn clip_local_segment_to_chamfered(
     ))
 }
 
-fn active_chamfered_inner(
-    arena: &ArenaConfig,
-    prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
-) -> Option<([f32; 2], f32, f32, f32)> {
-    arena.nodes.iter().find_map(|node| {
-        if let PrefabKind::ChamferedSquare {
-            half_extent,
-            chamfer,
-            wall_thickness,
-        } = node.prefab
-        {
-            let (pos, rot) = prefab_poses
-                .get(node.id.as_str())
-                .copied()
-                .unwrap_or(([0.0, 0.0], 0.0));
-            let (ih, ic) = chamfered_square_inner_params(half_extent, chamfer, wall_thickness);
-            Some((pos, rot, ih, ic))
-        } else {
-            None
-        }
-    })
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn draw_chamfered_square_floor(
     mesh: &mut MeshBuilder,
@@ -1672,50 +1668,6 @@ fn draw_chamfered_square_walls(
             angle,
             ARENA_STONE_LIGHT,
         );
-    }
-}
-
-fn draw_floor_cracks(
-    mesh: &mut MeshBuilder,
-    cam: Camera2D,
-    arena: &ArenaConfig,
-    prefab_poses: &BTreeMap<&str, ([f32; 2], f32)>,
-    fx: &FxState,
-) {
-    let chamfer_clip = active_chamfered_inner(arena, prefab_poses);
-    for crack in &fx.cracks {
-        let branches = 4_u8;
-        for b in 0..branches {
-            let a = crack.angle + f32::from(b) * 1.55;
-            let end = [
-                crack.pos[0] + a.cos() * crack.scale,
-                crack.pos[1] + a.sin() * crack.scale,
-            ];
-            let (seg_a, seg_b) = if let Some((center, rot, ih, ic)) = chamfer_clip {
-                let la =
-                    rotate_2d_local([crack.pos[0] - center[0], crack.pos[1] - center[1]], -rot);
-                let lb = rotate_2d_local([end[0] - center[0], end[1] - center[1]], -rot);
-                let Some((ca, cb)) = clip_local_segment_to_chamfered(la, lb, ih - 0.04, ic - 0.03)
-                else {
-                    continue;
-                };
-                let wa = rotate_2d_local(ca, rot);
-                let wb = rotate_2d_local(cb, rot);
-                (
-                    [center[0] + wa[0], center[1] + wa[1]],
-                    [center[0] + wb[0], center[1] + wb[1]],
-                )
-            } else {
-                (crack.pos, end)
-            };
-            mesh.push_world_segment(
-                cam,
-                seg_a,
-                seg_b,
-                0.07,
-                with_alpha(ARENA_STONE_SHADOW, 0.72),
-            );
-        }
     }
 }
 
@@ -2612,6 +2564,7 @@ fn draw_projectiles(
     orb_palettes: &BTreeMap<&str, OrbPalette>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
+    raid_mode: bool,
 ) {
     for proj in &snapshot.projectiles {
         let (accent, highlight) = orb_palettes
@@ -2624,9 +2577,31 @@ fn draw_projectiles(
                 })
             })
             .unwrap_or((PRIMARY, IMPACT_FLASH_IVORY));
+        let owner_role = contestant_map
+            .get(proj.owner_id.as_str())
+            .map_or(FighterRole::Normal, |c| c.role);
+        let thickness_mult = signature_thickness_mult(raid_mode, owner_role);
         let pos = [proj.x, proj.y];
         match proj.kind {
             ProjectileKind::Arrow => {
+                // Crisp tapered arrow tail for fast Cyclone Volley / Hunter Shot readability.
+                if let Some(samples) = fx.projectile_trails.get(&proj.id)
+                    && samples.len() >= 2
+                {
+                    let total = (samples.len() - 1) as f32;
+                    for i in 0..(samples.len() - 1) {
+                        if let (Some(&a), Some(&b)) = (samples.get(i), samples.get(i + 1)) {
+                            let frac = ((i + 1) as f32) / total;
+                            mesh.push_world_segment(
+                                cam,
+                                a,
+                                b,
+                                (0.065 * thickness_mult) * (0.40 + 0.60 * frac),
+                                with_alpha(highlight, 0.36 * frac),
+                            );
+                        }
+                    }
+                }
                 let angle = proj.vy.atan2(proj.vx);
                 mesh.push_world_arrow_projectile(cam, pos, proj.radius, angle, accent);
             }
@@ -2643,7 +2618,7 @@ fn draw_projectiles(
                                 cam,
                                 a,
                                 b,
-                                proj.radius * (0.45 + 0.65 * frac),
+                                proj.radius * (0.45 + 0.65 * frac) * thickness_mult.min(1.15),
                                 with_alpha(accent, 0.42 * frac),
                             );
                         }
@@ -2658,6 +2633,739 @@ fn draw_projectiles(
                     highlight,
                 );
             }
+            ProjectileKind::CrescentSlash => {
+                let angle = proj.vy.atan2(proj.vx);
+                mesh.push_world_crescent_slash_projectile(
+                    cam,
+                    pos,
+                    proj.radius,
+                    angle,
+                    accent,
+                    highlight,
+                    thickness_mult,
+                );
+            }
+        }
+    }
+}
+
+const fn signature_thickness_mult(raid_mode: bool, role: FighterRole) -> f32 {
+    if !raid_mode {
+        return 1.0;
+    }
+    match role {
+        FighterRole::RaidBoss => 1.45,
+        FighterRole::Raider => 0.75,
+        FighterRole::Normal => 1.0,
+    }
+}
+
+fn draw_signature_effects(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    contestant_map: &BTreeMap<&str, &ContestantConfig>,
+    orb_palettes: &BTreeMap<&str, OrbPalette>,
+    snapshot: &RenderSnapshot,
+    raid_mode: bool,
+) {
+    for eff in &snapshot.signature_effects {
+        let role = contestant_map
+            .get(eff.runner_id.as_str())
+            .map_or(FighterRole::Normal, |c| c.role);
+        let t_mult = signature_thickness_mult(raid_mode, role);
+        let base_pal = orb_palettes
+            .get(eff.runner_id.as_str())
+            .copied()
+            .or_else(|| {
+                contestant_map
+                    .get(eff.runner_id.as_str())
+                    .map(|c| orb_palette_for_weapon(&c.weapon.id, &c.weapon.color_hex))
+            })
+            .unwrap_or_else(|| orb_palette_for_weapon("colosseum_gladius", "#C48A3E"));
+
+        let (primary, secondary) = if raid_mode && role == FighterRole::RaidBoss {
+            (BADGE_ELIM_RED, GOLD_ACCENT)
+        } else {
+            (base_pal.ring, base_pal.highlight)
+        };
+
+        match eff.kind {
+            SignatureKind::CycloneVolley => {
+                draw_sig_cyclone_volley(mesh, cam, eff, primary, secondary, t_mult);
+            }
+            SignatureKind::TripleSkewer => {
+                draw_sig_triple_skewer(mesh, cam, eff, primary, secondary, t_mult);
+            }
+            SignatureKind::GladiatorCrescent => {
+                draw_sig_gladiator_crescent(mesh, cam, eff, primary, secondary, t_mult);
+            }
+            SignatureKind::IaidoFlashCut => {
+                draw_sig_iaido_flash_cut(mesh, cam, eff, primary, secondary, t_mult);
+            }
+            SignatureKind::SeismicCleave => {
+                draw_sig_seismic_cleave(mesh, cam, eff, primary, secondary, t_mult);
+            }
+            SignatureKind::AegisBastionNova => {
+                draw_sig_aegis_bastion_nova(mesh, cam, eff, primary, secondary, t_mult);
+            }
+            SignatureKind::StarfallRicochet => {
+                draw_sig_starfall_ricochet(mesh, cam, eff, primary, secondary, t_mult);
+            }
+            SignatureKind::GuillotineRampage => {
+                draw_sig_guillotine_rampage(mesh, cam, eff, primary, secondary, t_mult);
+            }
+        }
+    }
+}
+
+fn draw_sig_cyclone_volley(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    secondary: LinearColor,
+    t_mult: f32,
+) {
+    let r = eff.radius_m.clamp(0.8, 3.2);
+    let band = 0.11 * t_mult;
+    match eff.phase {
+        SignaturePhase::Telegraph => {
+            let cur_r = r * (1.28 - 0.28 * eff.progress);
+            mesh.push_world_ring(
+                cam,
+                eff.origin,
+                (cur_r - band).max(0.1),
+                cur_r,
+                24,
+                with_alpha(primary, 0.35 + 0.35 * eff.progress),
+            );
+        }
+        SignaturePhase::Active => {
+            // Rotating 360-degree cyclone arcs framed in thin dark ink.
+            for arm in 0..3_u8 {
+                let start = eff.angle_rad + f32::from(arm) * (TAU / 3.0);
+                let end = start + 1.35;
+                mesh.push_world_arc_ring(
+                    cam,
+                    eff.origin,
+                    (r - band - 0.04).max(0.1),
+                    r + 0.04,
+                    start,
+                    end,
+                    12,
+                    with_alpha(ARENA_INK_OUTLINE, 0.55),
+                );
+                mesh.push_world_arc_ring(
+                    cam,
+                    eff.origin,
+                    (r - band).max(0.1),
+                    r,
+                    start,
+                    end,
+                    12,
+                    with_alpha(primary, 0.78),
+                );
+                mesh.push_world_arc_ring(
+                    cam,
+                    eff.origin,
+                    (r - band * 0.45).max(0.1),
+                    r,
+                    end - 0.45,
+                    end,
+                    6,
+                    with_alpha(secondary, 0.88),
+                );
+            }
+        }
+        SignaturePhase::Detonate => {
+            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
+            mesh.push_world_ring(
+                cam,
+                eff.origin,
+                (r - band * 0.7).max(0.1),
+                r + 0.15 * eff.progress,
+                24,
+                with_alpha(secondary, 0.45 * fade),
+            );
+        }
+    }
+}
+
+fn draw_sig_triple_skewer(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    secondary: LinearColor,
+    t_mult: f32,
+) {
+    let (s, c) = eff.angle_rad.sin_cos();
+    let perp = [-s, c];
+    match eff.phase {
+        SignaturePhase::Telegraph => {
+            // Crisp spear aim guide telegraph.
+            let tip = [
+                eff.origin[0] + c * eff.radius_m * 0.9,
+                eff.origin[1] + s * eff.radius_m * 0.9,
+            ];
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                tip,
+                0.08 * t_mult,
+                with_alpha(primary, 0.30 + 0.35 * eff.progress),
+            );
+        }
+        SignaturePhase::Active if eff.step_index == 0 => {
+            // Dash speed streak from origin to current position.
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                0.18 * t_mult,
+                with_alpha(primary, 0.55),
+            );
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                0.08 * t_mult,
+                with_alpha(IMPACT_FLASH_IVORY, 0.75),
+            );
+        }
+        SignaturePhase::Active | SignaturePhase::Detonate => {
+            // Sharp elongated thrust cone (`step_index` 1..=3) that flashes and quickly fades.
+            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
+            let thrust_boost = if eff.step_index >= 3 { 1.18 } else { 1.0 };
+            let reach = eff.radius_m * thrust_boost * (0.72 + 0.28 * (1.0 - fade * 0.5));
+            let base_w = 0.22 * t_mult * thrust_boost;
+            let start = [eff.origin[0] + c * 0.55, eff.origin[1] + s * 0.55];
+            let tip = [eff.origin[0] + c * reach, eff.origin[1] + s * reach];
+            let ink_w = base_w + 0.055 * t_mult;
+            let ink_poly = [
+                [start[0] + perp[0] * ink_w, start[1] + perp[1] * ink_w],
+                [tip[0] + c * 0.09, tip[1] + s * 0.09],
+                [start[0] - perp[0] * ink_w, start[1] - perp[1] * ink_w],
+            ];
+            let fill_poly = [
+                [start[0] + perp[0] * base_w, start[1] + perp[1] * base_w],
+                tip,
+                [start[0] - perp[0] * base_w, start[1] - perp[1] * base_w],
+            ];
+            let core_w = base_w * 0.45;
+            let core_poly = [
+                [start[0] + perp[0] * core_w, start[1] + perp[1] * core_w],
+                tip,
+                [start[0] - perp[0] * core_w, start[1] - perp[1] * core_w],
+            ];
+            let mid = [
+                f32::midpoint(start[0], tip[0]),
+                f32::midpoint(start[1], tip[1]),
+            ];
+            mesh.push_world_convex_polygon(
+                cam,
+                mid,
+                &ink_poly,
+                with_alpha(ARENA_INK_OUTLINE, 0.72 * fade),
+            );
+            mesh.push_world_convex_polygon(cam, mid, &fill_poly, with_alpha(primary, 0.80 * fade));
+            mesh.push_world_convex_polygon(
+                cam,
+                mid,
+                &core_poly,
+                with_alpha(IMPACT_FLASH_IVORY, 0.88 * fade),
+            );
+            // Small quick dust ring near thrust tip.
+            mesh.push_world_circle(
+                cam,
+                tip,
+                (0.18 + 0.16 * eff.progress) * t_mult,
+                10,
+                with_alpha(secondary, 0.45 * fade),
+            );
+        }
+    }
+}
+
+fn draw_sig_gladiator_crescent(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    secondary: LinearColor,
+    t_mult: f32,
+) {
+    let r = eff.radius_m.clamp(1.0, 2.8);
+    let fade = if eff.phase == SignaturePhase::Detonate {
+        (1.0 - eff.progress).clamp(0.0, 1.0)
+    } else {
+        0.85
+    };
+    let span = if eff.phase == SignaturePhase::Telegraph {
+        0.55
+    } else {
+        1.15
+    };
+    let band = 0.14 * t_mult;
+    mesh.push_world_arc_ring(
+        cam,
+        eff.origin,
+        (r - band - 0.04).max(0.2),
+        r + 0.04,
+        eff.angle_rad - span,
+        eff.angle_rad + span,
+        14,
+        with_alpha(ARENA_INK_OUTLINE, 0.60 * fade),
+    );
+    mesh.push_world_arc_ring(
+        cam,
+        eff.origin,
+        (r - band).max(0.2),
+        r,
+        eff.angle_rad - span,
+        eff.angle_rad + span,
+        14,
+        with_alpha(primary, 0.72 * fade),
+    );
+    mesh.push_world_arc_ring(
+        cam,
+        eff.origin,
+        (r - band * 0.4).max(0.2),
+        r,
+        eff.angle_rad - span * 0.7,
+        eff.angle_rad + span * 0.7,
+        10,
+        with_alpha(secondary, 0.78 * fade),
+    );
+}
+
+fn draw_sig_iaido_flash_cut(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    secondary: LinearColor,
+    t_mult: f32,
+) {
+    match eff.phase {
+        SignaturePhase::Telegraph => {
+            let r = (eff.radius_m * (1.25 - 0.55 * eff.progress)).max(0.35);
+            mesh.push_world_ring(
+                cam,
+                eff.origin,
+                (r - 0.09 * t_mult).max(0.1),
+                r,
+                20,
+                with_alpha(primary, 0.45 + 0.40 * eff.progress),
+            );
+        }
+        SignaturePhase::Active => {
+            // Orb afterimage silhouettes along `[origin, target_pos]` + razor-thin tension cut line.
+            let body_r = eff.radius_m.clamp(0.35, 1.1);
+            for ghost in 0..4_u8 {
+                let frac = f32::from(ghost) / 4.0;
+                let gx = eff.origin[0] + (eff.target_pos[0] - eff.origin[0]) * frac;
+                let gy = eff.origin[1] + (eff.target_pos[1] - eff.origin[1]) * frac;
+                let g_alpha = (0.14 + 0.20 * frac) * (1.0 - eff.progress * 0.55);
+                mesh.push_world_circle(
+                    cam,
+                    [gx, gy],
+                    body_r * 0.94,
+                    16,
+                    with_alpha(primary, g_alpha),
+                );
+                mesh.push_world_ring(
+                    cam,
+                    [gx, gy],
+                    body_r * 0.76,
+                    body_r * 0.96,
+                    16,
+                    with_alpha(ARENA_INK_OUTLINE, g_alpha * 1.1),
+                );
+            }
+            // Thin katana cut line (single crisp line — NOT an X mark).
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                0.10 * t_mult,
+                with_alpha(ARENA_INK_OUTLINE, 0.85),
+            );
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                0.045 * t_mult,
+                with_alpha(IMPACT_FLASH_IVORY, 0.92),
+            );
+        }
+        SignaturePhase::Detonate => {
+            // Brief clean flash detonation along the slash line that fades out completely.
+            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
+            let width = (0.24 * fade + 0.04) * t_mult;
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                width + 0.06 * t_mult,
+                with_alpha(ARENA_INK_OUTLINE, 0.78 * fade),
+            );
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                width,
+                with_alpha(primary, 0.85 * fade),
+            );
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                width * 0.45,
+                with_alpha(secondary, 0.92 * fade),
+            );
+        }
+    }
+}
+
+fn draw_sig_seismic_cleave(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    secondary: LinearColor,
+    t_mult: f32,
+) {
+    let r = eff.radius_m.clamp(1.0, 5.8);
+    match eff.phase {
+        SignaturePhase::Telegraph => {
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r * 0.72).max(0.3),
+                r * 0.85,
+                eff.angle_rad - PI * 0.5,
+                eff.angle_rad + PI * 0.5,
+                18,
+                with_alpha(primary, 0.25 + 0.30 * eff.progress),
+            );
+        }
+        SignaturePhase::Active => {
+            // Giant 180-degree heavy greatsword sweep arc.
+            let start = eff.angle_rad - PI * 0.5;
+            let end = start + PI * eff.progress.max(0.15);
+            let band = 0.42 * t_mult;
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r - band - 0.06).max(0.25),
+                r + 0.06,
+                start,
+                end,
+                20,
+                with_alpha(ARENA_INK_OUTLINE, 0.76),
+            );
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r - band).max(0.25),
+                r,
+                start,
+                end,
+                20,
+                with_alpha(primary, 0.78),
+            );
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r - band * 0.35).max(0.25),
+                r,
+                start,
+                end,
+                20,
+                with_alpha(IMPACT_FLASH_IVORY, 0.72),
+            );
+        }
+        SignaturePhase::Detonate => {
+            // Expanding translucent fan/cone ground shockwave (`<= 0.40 s` fade, zero persistent marks).
+            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
+            let half_fan = 0.74_f32;
+            let start = eff.angle_rad - half_fan;
+            let end = eff.angle_rad + half_fan;
+            // Translucent cone body.
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                0.45,
+                r,
+                start,
+                end,
+                16,
+                with_alpha(ARENA_IMPACT_DUST, 0.28 * fade),
+            );
+            // Leading seismic ridge arc framed in dark ink.
+            let ridge_w = 0.24 * t_mult;
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r - ridge_w - 0.05).max(0.2),
+                r + 0.05,
+                start,
+                end,
+                16,
+                with_alpha(ARENA_INK_OUTLINE, 0.72 * fade),
+            );
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r - ridge_w).max(0.2),
+                r,
+                start,
+                end,
+                16,
+                with_alpha(primary, 0.78 * fade),
+            );
+            // Inner secondary tremor arc.
+            let inner_r = (r * 0.64).max(0.5);
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (inner_r - 0.12 * t_mult).max(0.2),
+                inner_r,
+                start + 0.08,
+                end - 0.08,
+                14,
+                with_alpha(secondary, 0.62 * fade),
+            );
+        }
+    }
+}
+
+fn draw_sig_aegis_bastion_nova(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    secondary: LinearColor,
+    t_mult: f32,
+) {
+    let r = eff.radius_m.clamp(0.8, 5.2);
+    let make_oct = |rad: f32, rot: f32| -> [[f32; 2]; 8] {
+        let mut pts = [[0.0_f32; 2]; 8];
+        for (i, slot) in pts.iter_mut().enumerate() {
+            let a = rot + f32::from(u8::try_from(i).unwrap_or(0)) * (TAU / 8.0);
+            let (s, c) = a.sin_cos();
+            *slot = [eff.origin[0] + c * rad, eff.origin[1] + s * rad];
+        }
+        pts
+    };
+    let fade = if eff.phase == SignaturePhase::Detonate {
+        (1.0 - eff.progress).clamp(0.0, 1.0)
+    } else if eff.phase == SignaturePhase::Telegraph {
+        0.40 + 0.45 * eff.progress
+    } else {
+        0.90
+    };
+    let thick = (if eff.phase == SignaturePhase::Detonate {
+        0.22
+    } else {
+        0.14
+    }) * t_mult;
+    let outer_ink = make_oct(r + 0.055 * t_mult, eff.angle_rad);
+    let outer = make_oct(r, eff.angle_rad);
+    let inner = make_oct((r - thick).max(0.2), eff.angle_rad);
+    let inner_ink = make_oct((r - thick - 0.045 * t_mult).max(0.15), eff.angle_rad);
+    let gleam = make_oct((r - thick * 0.42).max(0.2), eff.angle_rad);
+
+    mesh.push_world_polygon_strip(
+        cam,
+        &inner_ink,
+        &outer_ink,
+        with_alpha(ARENA_INK_OUTLINE, 0.78 * fade),
+    );
+    mesh.push_world_polygon_strip(cam, &inner, &outer, with_alpha(primary, 0.80 * fade));
+    mesh.push_world_polygon_strip(cam, &gleam, &outer, with_alpha(secondary, 0.72 * fade));
+    if eff.phase == SignaturePhase::Active {
+        // Subtle fortress translucent shield fill while DR is active.
+        mesh.push_world_convex_polygon(cam, eff.origin, &inner, with_alpha(primary, 0.14));
+    }
+}
+
+fn draw_sig_starfall_ricochet(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    secondary: LinearColor,
+    t_mult: f32,
+) {
+    let r = eff.radius_m.clamp(0.8, 2.8);
+    let fade = if eff.phase == SignaturePhase::Detonate {
+        (1.0 - eff.progress).clamp(0.0, 1.0)
+    } else {
+        0.82
+    };
+    let rot = eff.angle_rad + eff.progress * 1.6;
+    let band = 0.09 * t_mult;
+    mesh.push_world_ring(
+        cam,
+        eff.origin,
+        (r - band - 0.035).max(0.15),
+        r + 0.035,
+        24,
+        with_alpha(ARENA_INK_OUTLINE, 0.55 * fade),
+    );
+    mesh.push_world_ring(
+        cam,
+        eff.origin,
+        (r - band).max(0.15),
+        r,
+        24,
+        with_alpha(primary, 0.76 * fade),
+    );
+    for tick in 0..6_u8 {
+        let a = rot + f32::from(tick) * (TAU / 6.0);
+        let (s, c) = a.sin_cos();
+        let p0 = [
+            eff.origin[0] + c * (r * 0.72),
+            eff.origin[1] + s * (r * 0.72),
+        ];
+        let p1 = [
+            eff.origin[0] + c * (r * 1.18),
+            eff.origin[1] + s * (r * 1.18),
+        ];
+        mesh.push_world_segment(
+            cam,
+            p0,
+            p1,
+            0.06 * t_mult,
+            with_alpha(secondary, 0.80 * fade),
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_sig_guillotine_rampage(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    secondary: LinearColor,
+    t_mult: f32,
+) {
+    let r = eff.radius_m.clamp(1.0, 6.2);
+    match eff.phase {
+        SignaturePhase::Telegraph => {
+            // Bold crimson-gold target-lock ring on lowest-HP victim + charge ring on Boss.
+            let lock_r = 0.95 + 0.35 * (1.0 - eff.progress);
+            mesh.push_world_ring(
+                cam,
+                eff.target_pos,
+                (lock_r - 0.11 * t_mult.min(1.1)).max(0.15),
+                lock_r,
+                16,
+                with_alpha(primary, 0.72),
+            );
+            mesh.push_world_ring(
+                cam,
+                eff.origin,
+                (r * 0.70).max(0.25),
+                r * 0.80,
+                24,
+                with_alpha(secondary, 0.35 + 0.35 * eff.progress),
+            );
+        }
+        SignaturePhase::Active if eff.progress < 0.35 => {
+            // Heavy dash trail from origin to current position.
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                0.28 * t_mult,
+                with_alpha(ARENA_INK_OUTLINE, 0.55),
+            );
+            mesh.push_world_segment(
+                cam,
+                eff.origin,
+                eff.target_pos,
+                0.18 * t_mult,
+                with_alpha(primary, 0.72),
+            );
+        }
+        SignaturePhase::Active => {
+            // Giant 360-degree crimson-gold guillotine cleave arc framed in bold ink.
+            let band = 0.36 * t_mult;
+            let start = eff.angle_rad - 2.35;
+            let end = eff.angle_rad;
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r - band - 0.075).max(0.3),
+                r + 0.075,
+                start,
+                end,
+                26,
+                with_alpha(ARENA_INK_OUTLINE, 0.88),
+            );
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r - band).max(0.3),
+                r,
+                start,
+                end,
+                26,
+                with_alpha(primary, 0.86),
+            );
+            mesh.push_world_arc_ring(
+                cam,
+                eff.origin,
+                (r - band * 0.36).max(0.3),
+                r,
+                start + 0.25,
+                end,
+                22,
+                with_alpha(secondary, 0.90),
+            );
+            if eff.empowered && eff.step_index >= 1 {
+                // Phase 2 Enrage extra crimson-gold radial shockwave.
+                mesh.push_world_ring(
+                    cam,
+                    eff.origin,
+                    (r + 0.35).max(0.4),
+                    r + 0.65,
+                    32,
+                    with_alpha(ARENA_INK_OUTLINE, 0.75),
+                );
+                mesh.push_world_ring(
+                    cam,
+                    eff.origin,
+                    (r + 0.42).max(0.4),
+                    r + 0.58,
+                    32,
+                    with_alpha(secondary, 0.88),
+                );
+            }
+        }
+        SignaturePhase::Detonate => {
+            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
+            let band = 0.24 * t_mult;
+            mesh.push_world_ring(
+                cam,
+                eff.origin,
+                (r - band - 0.06).max(0.25),
+                r + 0.06,
+                32,
+                with_alpha(ARENA_INK_OUTLINE, 0.70 * fade),
+            );
+            mesh.push_world_ring(
+                cam,
+                eff.origin,
+                (r - band).max(0.25),
+                r,
+                32,
+                with_alpha(if eff.empowered { secondary } else { primary }, 0.80 * fade),
+            );
         }
     }
 }
@@ -3574,16 +4282,7 @@ fn draw_raid_raider_mini_card(
     } else {
         (body.hp / body.max_hp).clamp(0.0, 1.0)
     };
-    let cur_hp = if body.eliminated || !body.hp.is_finite() {
-        0.0
-    } else {
-        body.hp.ceil().clamp(0.0, 99_999.0)
-    };
-    let max_hp = if body.max_hp.is_finite() {
-        body.max_hp.ceil().clamp(0.0, 99_999.0)
-    } else {
-        0.0
-    };
+    let (cur_hp, max_hp) = format_hud_hp_pair(body.hp, body.max_hp, body.eliminated);
     let hp_str = format!("{cur_hp:.0}/{max_hp:.0}");
 
     if compact_vertical && h < 130.0 {
@@ -4433,7 +5132,7 @@ fn draw_hud_raid_9x16(
     let slot_w = 1008.0_f32;
     let slot_h = 54.0_f32;
     let (slot_border, slot_bg, slot_text, slot_text_col) = if boss.ultimate_active_ticks > 0 {
-        let (headline, effect) = format_ultimate_banner_lines(boss_cfg);
+        let (headline, effect) = resolve_active_ultimate_banner_lines(boss_cfg, snapshot, &boss.id);
         (
             GOLD_ACCENT,
             BG_SANDSTONE_DARK,
@@ -4825,7 +5524,8 @@ fn draw_hud_raid_16x9(
         let ult_y = card_y + 66.0;
         let ult_h = 16.0_f32;
         let ult_bar_w = if boss.ultimate_active_ticks > 0 {
-            let (headline, effect) = format_ultimate_banner_lines(boss_cfg);
+            let (headline, effect) =
+                resolve_active_ultimate_banner_lines(boss_cfg, snapshot, &boss.id);
             let active_str = format!("{headline} - {effect}");
             let a_px = MeshBuilder::fit_screen_text_size(&active_str, 520.0, 1.8);
             let a_w = MeshBuilder::screen_text_width(&active_str, a_px);
@@ -5379,7 +6079,8 @@ fn draw_hud_shorts_9x16(
                 is_colosseum,
             );
 
-            let (headline, effect_label) = format_ultimate_banner_lines(cfg);
+            let (headline, effect_label) =
+                resolve_active_ultimate_banner_lines(cfg, snapshot, &body.id);
             let banner = ultimate_banner_rect(cam, cx, card_w, idx, count);
             if is_colosseum {
                 draw_tournament_ultimate_banner(
@@ -5925,7 +6626,8 @@ fn draw_hud_widescreen_16x9(
                 is_tournament,
             );
 
-            let (headline, effect_label) = format_ultimate_banner_lines(cfg);
+            let (headline, effect_label) =
+                resolve_active_ultimate_banner_lines(cfg, snapshot, &body.id);
             let mut banner = ultimate_banner_rect(cam, cx, card_w, idx, count);
             banner.y += banner_offset_y;
             if is_tournament {
@@ -6689,6 +7391,45 @@ fn draw_ultimate_banner(
 /// reserving a fixed column derived from `max/max` so the HP bar width never shifts as HP drops.
 /// Returns the remaining horizontal width available for the HP gauge bar.
 #[allow(clippy::too_many_arguments)]
+/// Formats `(current_hp, max_hp)` for HUD bars using consistent `.round()` on `max_hp` so
+/// Boss Raid Intro/Spotlight cards and in-match HUD always agree (e.g. `1180/1180`), while
+/// keeping any living fighter at `>= 1` HP.
+#[must_use]
+pub fn format_hud_hp_pair(hp: f32, max_hp: f32, eliminated: bool) -> (f32, f32) {
+    let max_disp = if max_hp.is_finite() {
+        max_hp.round().clamp(0.0, 99_999.0)
+    } else {
+        0.0
+    };
+    let cur_disp = if eliminated || !hp.is_finite() || hp <= 0.0 {
+        0.0
+    } else if max_hp.is_finite() && hp >= max_hp - 0.01 {
+        max_disp
+    } else {
+        hp.ceil().clamp(1.0, max_disp.max(1.0))
+    };
+    (cur_disp, max_disp)
+}
+
+fn resolve_active_ultimate_banner_lines(
+    cfg: Option<&ContestantConfig>,
+    snapshot: &RenderSnapshot,
+    runner_id: &str,
+) -> (String, String) {
+    if let Some(eff) = snapshot
+        .signature_effects
+        .iter()
+        .find(|e| e.runner_id == runner_id)
+    {
+        return (
+            format!("{}!", eff.kind.display_name().to_ascii_uppercase()),
+            eff.kind.hud_label().to_owned(),
+        );
+    }
+    format_ultimate_banner_lines_for_mode(cfg, snapshot.ultimate_mode)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_hud_hp_row_readout(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -6700,16 +7441,7 @@ fn draw_hud_hp_row_readout(
     desired_px: f32,
     text_color: LinearColor,
 ) -> f32 {
-    let cur_hp = if body.eliminated || !body.hp.is_finite() {
-        0.0
-    } else {
-        body.hp.ceil().clamp(0.0, 99_999.0)
-    };
-    let max_hp = if body.max_hp.is_finite() {
-        body.max_hp.ceil().clamp(0.0, 99_999.0)
-    } else {
-        0.0
-    };
+    let (cur_hp, max_hp) = format_hud_hp_pair(body.hp, body.max_hp, body.eliminated);
     let template = format!("{max_hp:.0}/{max_hp:.0}");
     let label = format!("{cur_hp:.0}/{max_hp:.0}");
     let gap = 10.0_f32;

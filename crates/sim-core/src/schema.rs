@@ -263,12 +263,44 @@ impl std::fmt::Display for PhysicsProfile {
     }
 }
 
+/// Selects between legacy stat-boost Rhai ultimates (`Classic`) and the 8 bespoke
+/// choreographed Signature Ultimates (`Signature`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UltimateMode {
+    /// Legacy Season 1/2 Rhai `on_ultimate` stat boosts (preserves all existing golden hashes).
+    #[default]
+    Classic,
+    /// Bespoke choreographed Signature Ultimates for each of the 8 starter weapons.
+    Signature,
+}
+
+impl UltimateMode {
+    /// Returns the canonical lowercase CLI/schema slug (`"classic"` or `"signature"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Signature => "signature",
+        }
+    }
+}
+
+impl std::fmt::Display for UltimateMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Global rule toggles controlling optional match mechanics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MatchRules {
     /// Global toggle enabling weapon Ultimate Skills (defaults to `false`).
     #[serde(default)]
     pub ultimates_enabled: bool,
+    /// Selects between `Classic` stat-boost ultimates (default) and bespoke 8-weapon `Signature` ultimates.
+    #[serde(default)]
+    pub ultimate_mode: UltimateMode,
 }
 
 /// Concise display metadata for a weapon's permanent Passive Skill (for Shorts/Tournament HUD).

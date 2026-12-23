@@ -574,6 +574,7 @@ impl AudioTrack {
                 let (kind, gain) = match projectile_kind {
                     ProjectileKind::Arrow => (SfxKind::BowRelease, 0.45),
                     ProjectileKind::ArcaneOrb => (SfxKind::MagicCast, 0.4),
+                    ProjectileKind::CrescentSlash => (SfxKind::SlashLight, 0.55),
                 };
                 if self.allow_event(kind, owner_id, start) {
                     out.push(sfx(kind, gain, pan_of(*position, 0.75)));
@@ -590,6 +591,7 @@ impl AudioTrack {
                 let (kind, pitch) = match projectile_kind {
                     ProjectileKind::Arrow => (SfxKind::PierceThrust, 1.08),
                     ProjectileKind::ArcaneOrb => (SfxKind::MagicCast, 0.82),
+                    ProjectileKind::CrescentSlash => (SfxKind::HitHeavy, 1.05),
                 };
                 let source = format!("{owner_id}#hit");
                 if self.allow_event(kind, &source, start) {

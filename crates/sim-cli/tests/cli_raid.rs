@@ -49,6 +49,7 @@ fn sample_two_wave_raid_config(seed: u64) -> BossRaidConfig {
         raider_base_overrides: FighterOverride::default(),
         carry_over: RaidCarryOverMode::ResetPerWave,
         ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Classic,
         physics: PhysicsProfile::Bouncy,
         arena: ArenaPreset::ChamferedSquare,
         waves: vec![
@@ -490,6 +491,7 @@ fn season2_boss_raid_config_is_valid_deterministic_and_matches_all_six_pinned_ha
     let run1 = sim_core::run_boss_raid(&cfg)?;
     let run2 = sim_core::run_boss_raid(&cfg)?;
     assert_eq!(run1.config_hash, run2.config_hash);
+    assert_eq!(run1.ultimate_mode, sim_core::UltimateMode::Signature);
     assert_eq!(run1.waves.len(), 6);
     assert!(run1.stats.boss_cleared_all);
     assert_eq!(run1.stats.waves_won_by_boss, 6);
@@ -497,33 +499,33 @@ fn season2_boss_raid_config_is_valid_deterministic_and_matches_all_six_pinned_ha
     let expected: [(&str, u64, &str); 6] = [
         (
             "W1",
-            71_001,
-            "5d9c37d930836aa20e3da5bbab014ca9699825159f91b787ed2ab753d69119c6",
+            81_132,
+            "1de6b1e2fe8b8167a8daaa258be2c5861b73a49adae6f4f0d50288742cba1caa",
         ),
         (
             "W2",
-            72_480,
-            "2475a2dfd6cf8ff3d1a93470be2e62948169c6cf6c20e338256c8ca22503f97a",
+            82_400,
+            "5fd47e9df93ca2a5594ce5bd8cefe8bbc04b4ce4b4367d07b3d2e587829e4329",
         ),
         (
             "W3",
-            73_147,
-            "67a3561f6983c2009be2e2f06b75f89b10fbcf40085ccd300a91e78294bf38ab",
+            83_394,
+            "3ff54961c2da8ff357d32db56b3b09b5597122b6a520d8c5e01a9914c47a2f09",
         ),
         (
             "W4",
-            74_298,
-            "0bc1d28a6635be5f96751d5febd15eef1f8e9febd6d19b8953994936e2fe3655",
+            84_451,
+            "4e15ddfc089a716ecdc784b142f6b3b23e2b68fdf7b208557e0eded7a08bb58c",
         ),
         (
             "W5",
-            75_502,
-            "08809f36bd2310be31d767c90b09120c92451c7b9026c7653a87b7737e7eea3f",
+            85_073,
+            "cf64c295a7d00f5d9de1067467eeb38c7bba1a9739d8ed0edd85355f1c58ed8f",
         ),
         (
             "W6",
-            76_003,
-            "d967421ba90288b51f6d5c8f7a9fdc1217d07479740cf38aa979f37888ebb2e5",
+            86_044,
+            "25a839da19e74af2bba5f4a5c357372637795278dca2dfcc75c24eb48fe5566d",
         ),
     ];
 
@@ -604,6 +606,81 @@ fn cli_raid_six_wave_e2e_produces_spoiler_free_chapters_and_six_deterministic_ha
     assert!(chapters.starts_with("0:00 Intro & Wave 1 (1v2)"));
     assert!(!chapters.contains("CLEARED"));
     assert!(!chapters.contains("DEFEATED"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn cli_ultimate_mode_flag_overrides_config_and_schemas_expose_signature() -> TestResult {
+    let dir = unique_temp_dir("ult_mode_flag")?;
+
+    // 1. Export schemas and confirm `ultimate_mode` + `signature` appear in all 3 config schemas.
+    let schema_dir = dir.join("schemas");
+    let schema_out = Command::new(sim_cli_bin())
+        .args(["schema", "--out"])
+        .arg(&schema_dir)
+        .output()?;
+    assert!(schema_out.status.success());
+    for file in [
+        "match_config.schema.json",
+        "tournament_config.schema.json",
+        "boss_raid_config.schema.json",
+    ] {
+        let raw = fs::read_to_string(schema_dir.join(file))?;
+        assert!(
+            raw.contains("ultimate_mode"),
+            "{file} missing ultimate_mode"
+        );
+        assert!(
+            raw.contains("signature"),
+            "{file} missing signature variant"
+        );
+    }
+
+    // 2. Verify `--ultimate-mode signature` vs `classic` on `sim-cli hunt` produces distinct deterministic hashes.
+    let out_classic = dir.join("hunt_classic.json");
+    let out_sig = dir.join("hunt_sig.json");
+    for (mode, dest) in [("classic", &out_classic), ("signature", &out_sig)] {
+        let res = Command::new(sim_cli_bin())
+            .args([
+                "hunt",
+                "--left",
+                "titan_bow",
+                "--right",
+                "primal_spear",
+                "--seeds",
+                "1",
+                "--start-seed",
+                "80046",
+                "--ultimates",
+                "on",
+                "--ultimate-mode",
+                mode,
+                "--out",
+            ])
+            .arg(dest)
+            .output()?;
+        assert!(
+            res.status.success(),
+            "hunt --ultimate-mode {mode} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let classic_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out_classic)?)?;
+    let sig_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out_sig)?)?;
+    let classic_hash = classic_json["reports"][0]["final_state_hash"]
+        .as_str()
+        .ok_or("missing classic final_state_hash")?;
+    let sig_hash = sig_json["reports"][0]["final_state_hash"]
+        .as_str()
+        .ok_or("missing signature final_state_hash")?;
+    assert_eq!(classic_hash.len(), 64);
+    assert_eq!(sig_hash.len(), 64);
+    assert_ne!(
+        classic_hash, sig_hash,
+        "classic vs signature ultimate mode must diverge deterministically on seed 80046"
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

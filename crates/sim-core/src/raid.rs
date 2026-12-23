@@ -19,7 +19,7 @@ use crate::prefab::boundary_inner_vertices;
 use crate::schema::{
     ArenaPreset, BOSS_TEAM_ID, ContestantConfig, DEFAULT_HP_SIZE_ALPHA, FighterOverride,
     FighterRole, MatchConfig, MatchRules, PhysicsProfile, RAIDER_TEAM_ID, SCHEMA_VERSION,
-    arena_for_raid, arena_for_raid_with_radii, is_exact_f32, is_exact_one,
+    UltimateMode, arena_for_raid, arena_for_raid_with_radii, is_exact_f32, is_exact_one,
 };
 use crate::snapshot::SimEvent;
 use crate::tournament::{MAX_TOURNAMENT_MATCH_DURATION_SECS, SeedHuntParams};
@@ -250,6 +250,9 @@ pub struct BossRaidConfig {
     /// Whether Ultimate Skills are enabled globally for the Raid (default `true`).
     #[serde(default = "default_true")]
     pub ultimates: bool,
+    /// Selects between `Classic` stat-boost ultimates (default) and 8-weapon `Signature` ultimates.
+    #[serde(default)]
+    pub ultimate_mode: UltimateMode,
     /// Deterministic physics profile (defaults to [`PhysicsProfile::Bouncy`]).
     #[serde(default)]
     pub physics: PhysicsProfile,
@@ -425,6 +428,10 @@ impl BossRaidConfig {
         hash_fighter_override(&mut hasher, &self.raider_base_overrides);
         hash_carry_over(&mut hasher, self.carry_over);
         hasher.update([u8::from(self.ultimates)]);
+        if self.ultimate_mode != UltimateMode::Classic {
+            hasher.update(b"ult_mode:");
+            hash_str(&mut hasher, self.ultimate_mode.as_str());
+        }
         hash_str(&mut hasher, self.physics.as_str());
         hash_str(&mut hasher, self.arena.as_str());
 
@@ -617,6 +624,7 @@ pub fn build_raid_wave_match(
         contestants,
         rules: MatchRules {
             ultimates_enabled: config.ultimates,
+            ultimate_mode: config.ultimate_mode,
         },
         physics: config.physics,
     })
@@ -758,6 +766,9 @@ pub struct BossRaidRun {
     pub carry_over: RaidCarryOverMode,
     /// Whether Ultimate Skills were enabled.
     pub ultimates: bool,
+    /// Ultimate Skill mode used for this run (`classic` or `signature`).
+    #[serde(default)]
+    pub ultimate_mode: UltimateMode,
     /// Physics profile used.
     pub physics: PhysicsProfile,
     /// Arena geometry preset used.
@@ -1375,6 +1386,7 @@ where
         boss_weapon_id: config.boss_weapon_id.clone(),
         carry_over: config.carry_over,
         ultimates: config.ultimates,
+        ultimate_mode: config.ultimate_mode,
         physics: config.physics,
         arena: config.arena,
         config_hash,

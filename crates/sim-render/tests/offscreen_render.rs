@@ -2631,3 +2631,121 @@ fn colosseum_kurok2d_hud_uses_warm_parchment_dividers_and_keeps_clearance_in_9x1
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn arena_floor_renders_zero_x_hit_marks_after_impacts_in_1v1_and_boss_raid()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::{
+        ArenaPreset, BossRaidConfig, FighterOverride, PhysicsProfile, RaidCarryOverMode,
+        RaidWaveConfig, SeedHuntParams, SimEvent, build_raid_wave_match,
+    };
+    use std::collections::BTreeMap;
+
+    let duel_cfg = default_colosseum_match(48_243);
+    let raid_cfg = BossRaidConfig {
+        title: String::from("Champion Boss Raid: Executioner Axe"),
+        raid_seed: 2026,
+        boss_weapon_id: String::from("executioner_axe"),
+        boss_base_overrides: FighterOverride {
+            size_scale: Some(1.45),
+            role_hp_mult: Some(3.25),
+            ..FighterOverride::default()
+        },
+        raider_base_overrides: FighterOverride::default(),
+        carry_over: RaidCarryOverMode::ResetPerWave,
+        ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Classic,
+        physics: PhysicsProfile::Bouncy,
+        arena: ArenaPreset::ChamferedSquare,
+        waves: vec![RaidWaveConfig {
+            label: String::from("W1"),
+            raider_weapon_ids: vec![
+                String::from("colosseum_gladius"),
+                String::from("primal_spear"),
+            ],
+            arena_scale: Some(1.0),
+            ..RaidWaveConfig::default()
+        }],
+        seed_hunt: SeedHuntParams::default(),
+        seed_overrides: BTreeMap::new(),
+    };
+    let raid_match = build_raid_wave_match(&raid_cfg, 0, 71_001, None, None)?;
+
+    let mut renderer = OffscreenRenderer::try_new(
+        RenderConfig::new(AspectRatio::Widescreen16x9).with_theme(RenderTheme::Colosseum),
+    )?;
+    let (w, h) = renderer.config().dimensions();
+
+    for (label, cfg) in [("1v1_duel", &duel_cfg), ("boss_raid", &raid_match)] {
+        let world = SimulationWorld::try_new(cfg)?;
+        let clean_snap = world.snapshot();
+        let mut fx_clean = FxState::default();
+        fx_clean.update_with_contestants(&clean_snap, &cfg.contestants);
+        let rgba_clean = renderer
+            .render_frame(&cfg.arena, &cfg.contestants, &clean_snap, &fx_clean)?
+            .to_vec();
+
+        let mut fx_after_hits = FxState::default();
+        let mut hit_snap = clean_snap.clone();
+        let attacker = cfg.contestants[0].id.clone();
+        let defender = cfg.contestants[1].id.clone();
+        hit_snap.tick = 10;
+        hit_snap.events = vec![
+            SimEvent::Impact {
+                tick: 10,
+                attacker_id: attacker.clone(),
+                defender_id: defender.clone(),
+                damage: 24.0,
+                position: [0.0, 0.0],
+            },
+            SimEvent::Impact {
+                tick: 10,
+                attacker_id: defender.clone(),
+                defender_id: attacker.clone(),
+                damage: 19.0,
+                position: [0.8, 0.6],
+            },
+            SimEvent::WallSlam {
+                tick: 10,
+                attacker_id: attacker,
+                defender_id: defender,
+                damage: 14.0,
+                position: [-0.7, -0.5],
+            },
+        ];
+        fx_after_hits.update_with_contestants(&hit_snap, &cfg.contestants);
+
+        // Drain all transient particles, shock rings, flashes, and callouts.
+        let mut idle_snap = clean_snap.clone();
+        for t in 11..=90_u64 {
+            idle_snap.tick = t;
+            fx_after_hits.update_with_contestants(&idle_snap, &cfg.contestants);
+        }
+        assert!(fx_after_hits.particles.is_empty());
+        assert!(fx_after_hits.rings.is_empty());
+        assert!(fx_after_hits.callouts.is_empty());
+
+        let rgba_post =
+            renderer.render_frame(&cfg.arena, &cfg.contestants, &clean_snap, &fx_after_hits)?;
+
+        // Check central arena floor region: must have 0 residual `X` hit mark pixels.
+        let cx = (w / 2) as usize;
+        let cy = (h / 2) as usize;
+        let mut diff_pixels = 0_usize;
+        for y in (cy - 120)..(cy + 120) {
+            for x in (cx - 120)..(cx + 120) {
+                let idx = (y * (w as usize) + x) * 4;
+                if rgba_clean[idx..idx + 3] != rgba_post[idx..idx + 3] {
+                    diff_pixels += 1;
+                }
+            }
+        }
+        assert_eq!(
+            diff_pixels, 0,
+            "{label}: expected 0 residual X hit mark pixels on arena floor after impacts, found {diff_pixels}"
+        );
+    }
+
+    Ok(())
+}

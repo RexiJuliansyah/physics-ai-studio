@@ -2655,6 +2655,89 @@ impl MeshBuilder {
         self.push_world_circle(cam, pos_m, r * core_scale, 10, core_col);
     }
 
+    /// Draws a sharp cel-shaded `CrescentSlash` wave projectile (`Colosseum Gladius` Signature)
+    /// framed in `#1B1917` dark ink with a gleaming ivory leading edge and short wind sweep.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_crescent_slash_projectile(
+        &mut self,
+        cam: Camera2D,
+        pos_m: [f32; 2],
+        radius_m: f32,
+        angle_rad: f32,
+        accent: LinearColor,
+        highlight: LinearColor,
+        thickness_mult: f32,
+    ) {
+        let r = radius_m.clamp(0.28, 0.95);
+        let t_mult = thickness_mult.clamp(0.65, 1.55);
+        let (s, c) = angle_rad.sin_cos();
+        // Shift arc center slightly behind `pos_m` so the crescent belly bulges forward along `angle_rad`.
+        let center = [pos_m[0] - c * (r * 0.62), pos_m[1] - s * (r * 0.62)];
+        let arc_r = r * 1.18;
+        let half_span = 0.88_f32;
+        let start_a = angle_rad - half_span;
+        let end_a = angle_rad + half_span;
+        let band_w = (0.20 * t_mult).clamp(0.12, 0.34);
+        let ink_pad = (0.06 * t_mult).clamp(0.04, 0.10);
+
+        // Soft trailing wind sweep behind the crescent.
+        let wake_center = [pos_m[0] - c * (r * 0.92), pos_m[1] - s * (r * 0.92)];
+        self.push_world_arc_ring(
+            cam,
+            wake_center,
+            (arc_r - band_w * 1.35).max(0.08),
+            arc_r - band_w * 0.20,
+            start_a + 0.14,
+            end_a - 0.14,
+            12,
+            with_alpha(accent, 0.28),
+        );
+        // Dark ink outer crescent frame.
+        self.push_world_arc_ring(
+            cam,
+            center,
+            (arc_r - band_w - ink_pad).max(0.08),
+            arc_r + ink_pad,
+            start_a - 0.05,
+            end_a + 0.05,
+            14,
+            with_alpha(ARENA_INK_OUTLINE, 0.94),
+        );
+        // Main crescent slash body in weapon/squad color.
+        self.push_world_arc_ring(
+            cam,
+            center,
+            (arc_r - band_w).max(0.08),
+            arc_r,
+            start_a,
+            end_a,
+            14,
+            with_alpha(accent, 0.92),
+        );
+        // Gleaming ivory/highlight razor leading edge.
+        self.push_world_arc_ring(
+            cam,
+            center,
+            (arc_r - band_w * 0.42).max(0.08),
+            arc_r,
+            start_a + 0.08,
+            end_a - 0.08,
+            12,
+            with_alpha(IMPACT_FLASH_IVORY, 0.90),
+        );
+        // Subtle inner highlight glint along crest.
+        self.push_world_arc_ring(
+            cam,
+            center,
+            (arc_r - band_w * 0.72).max(0.08),
+            (arc_r - band_w * 0.40).max(0.10),
+            start_a + 0.20,
+            end_a - 0.20,
+            10,
+            with_alpha(highlight, 0.72),
+        );
+    }
+
     /// Draws `@kurok2d`-style sharp angled white eye silhouettes inside a circular fighter body.
     pub fn push_world_kurok_eyes(
         &mut self,

@@ -1,11 +1,11 @@
 {
   "title": "Champion Boss Raid: Executioner Axe",
-  "raid_seed": 202606,
+  "raid_seed": 202607,
   "boss_weapon_id": "executioner_axe",
   "boss_base_overrides": {
     "size_scale": 1.45,
-    "role_hp_mult": 3.25,
-    "ult_gain_mult": 0.5,
+    "role_hp_mult": 3.2,
+    "ult_gain_mult": 0.45,
     "passive_scaling_mult": 0.55,
     "damage_mult": 1.08,
     "enrage_hp_threshold": 0.5,
@@ -16,12 +16,13 @@
     "mode": "survival",
     "heal_mode": {
       "kind": "pct_missing_hp",
-      "pct": 0.48
+      "pct": 0.44
     },
     "carry_ult_gauge": false,
     "stop_on_boss_defeat": true
   },
   "ultimates": true,
+  "ultimate_mode": "signature",
   "physics": "bouncy",
   "arena": "chamfered_square",
   "waves": [
@@ -111,11 +112,11 @@
     "max_attempts": 32
   },
   "seed_overrides": {
-    "W1": 71001,
-    "W2": 72480,
-    "W3": 73147,
-    "W4": 74298,
-    "W5": 75502,
-    "W6": 76003
+    "W1": 81132,
+    "W2": 82400,
+    "W3": 83394,
+    "W4": 84451,
+    "W5": 85073,
+    "W6": 86044
   }
 }

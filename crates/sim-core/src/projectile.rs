@@ -68,15 +68,18 @@ pub enum ProjectileKind {
     Arrow,
     /// Wall-bouncing crystalline arcane orb (`Arcane Wand`).
     ArcaneOrb,
+    /// Piercing ranged crescent slash wave (`Colosseum Gladius` Signature Ultimate).
+    CrescentSlash,
 }
 
 impl ProjectileKind {
-    /// Parses a Rhai script kind string (`"arrow"` or `"arcane_orb"`).
+    /// Parses a Rhai script kind string (`"arrow"`, `"arcane_orb"`, or `"crescent_slash"`).
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "arrow" => Some(Self::Arrow),
             "arcane_orb" | "orb" => Some(Self::ArcaneOrb),
+            "crescent_slash" | "crescent" => Some(Self::CrescentSlash),
             _ => None,
         }
     }
@@ -87,6 +90,7 @@ impl ProjectileKind {
         match self {
             Self::Arrow => 1,
             Self::ArcaneOrb => 2,
+            Self::CrescentSlash => 3,
         }
     }
 }
