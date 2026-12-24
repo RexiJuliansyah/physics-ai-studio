@@ -46,7 +46,7 @@ cargo test -p sim-render
 cargo check -p sim-cli
 cargo check -p sim-studio
 
-# Full workspace gate (mandatory before finishing a task or committing)
+# Full workspace gate (required for Level 2 and Level 3 tasks)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
@@ -55,6 +55,10 @@ cargo test --workspace
 ## Task-Scoped Verification Policy
 
 Verification must be proportional to the scope and risk of the task.
+
+This policy is the authoritative source for verification requirements and takes precedence over generic testing, completion, and verification instructions elsewhere in this repository and its agent skills.
+
+For mixed-scope tasks, apply the highest applicable verification level.
 
 ### Level 0 — Non-Code and Environment Tasks
 
@@ -122,7 +126,7 @@ Always report which verification level was selected and why.
 - Enforce `dt = 1.0 / 60.0` fixed timestep and `PIXELS_PER_METER = 40.0`.
 - Add or update unit/regression tests for every physics rule, prefab, or bug fix.
 - Update `CHANGELOG.md` after completing any feature or milestone.
-- Run the full workspace gate (`fmt`, `clippy -D warnings`, `test`) before claiming completion.
+- Follow the Task-Scoped Verification Policy when selecting verification commands. Run the full workspace gate only when required by Level 2 or Level 3.
 
 ### ⚠️ Ask First (Require Explicit User Approval)
 - Adding new crates to root `Cargo.toml` or bumping major crate versions.
