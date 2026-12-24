@@ -46,6 +46,25 @@ impl OffscreenRenderer {
     /// cannot initialize.
     #[allow(clippy::too_many_lines)]
     pub fn try_new(config: RenderConfig) -> Result<Self, RenderError> {
+        Self::try_new_inner(config, None)
+    }
+
+    /// Creates a renderer and reports the adapter selected for an observed export.
+    ///
+    /// # Errors
+    /// Returns a renderer initialization error if no suitable device is available.
+    pub(crate) fn try_new_observed(
+        config: RenderConfig,
+        observer: &mut dyn crate::capture::CaptureObserver,
+    ) -> Result<Self, RenderError> {
+        Self::try_new_inner(config, Some(observer))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn try_new_inner(
+        config: RenderConfig,
+        observer: Option<&mut dyn crate::capture::CaptureObserver>,
+    ) -> Result<Self, RenderError> {
         let (width, height) = config.dimensions();
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidConfig {
@@ -56,6 +75,10 @@ impl OffscreenRenderer {
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = request_headless_adapter(&instance)?;
+        if let Some(observer) = observer {
+            let info = adapter.get_info();
+            observer.adapter(&info.name, &format!("{:?}", info.backend));
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sim-render-headless-device"),
             ..wgpu::DeviceDescriptor::default()

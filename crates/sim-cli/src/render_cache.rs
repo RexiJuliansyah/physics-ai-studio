@@ -14,7 +14,7 @@ use std::{
 /// Bump when changing renderer defaults, encoders, embedded artwork or fingerprint semantics.
 const RENDER_SCHEMA: u32 = 2;
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut encoded = String::with_capacity(2 * bytes.len());
     for byte in bytes {

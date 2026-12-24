@@ -1,5 +1,6 @@
 //! Phase 1 CLI entry point for schema export, match validation, Seed Hunter, render, tournament, and Boss Raid mode.
 
+mod capture;
 mod raid;
 mod render_cache;
 mod tournament;
@@ -20,7 +21,7 @@ use sim_core::{
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
     DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, MatchIntroAnnouncer, RenderConfig,
-    RenderTheme, export_match_to_mp4, render_sfx_preview,
+    RenderTheme, export_match_to_mp4, export_match_to_mp4_observed, render_sfx_preview,
 };
 
 /// Visual theme CLI value (`colosseum` or `dark`) for `sim-cli render`.
@@ -227,6 +228,9 @@ enum Commands {
         /// Destination `.mp4` output file path.
         #[arg(long = "out")]
         out: PathBuf,
+        /// Create a new directory for optional production capture sidecars.
+        #[arg(long = "capture-dir")]
+        capture_dir: Option<PathBuf>,
         /// Target aspect ratio (`16:9` for 1920x1080 or `9:16` for 1080x1920 Shorts).
         #[arg(long = "aspect", default_value = "16:9")]
         aspect: String,
@@ -459,6 +463,7 @@ fn main() -> Result<()> {
             right,
             seed,
             out,
+            capture_dir,
             aspect,
             max_ticks,
             no_audio,
@@ -485,6 +490,7 @@ fn main() -> Result<()> {
             right,
             seed,
             out,
+            capture_dir,
             aspect,
             max_ticks,
             enable_audio: !no_audio,
@@ -878,6 +884,7 @@ struct RenderArgs {
     right: Option<String>,
     seed: u64,
     out: PathBuf,
+    capture_dir: Option<PathBuf>,
     aspect: String,
     max_ticks: Option<u64>,
     enable_audio: bool,
@@ -946,8 +953,24 @@ fn run_render(args: &RenderArgs) -> Result<()> {
     };
 
     let started = Instant::now();
-    let summary = export_match_to_mp4(&config, args.seed, &options)
-        .with_context(|| format!("render failed for {source_label}"))?;
+    let mut capture = args.capture_dir.as_deref().and_then(|dir| {
+        match capture::CaptureSink::create_production(dir, &config, args.seed, &options) {
+            Ok(sink) => Some(sink),
+            Err(err) => {
+                eprintln!("CAPTURE FAILED dir={} error={err}", dir.display());
+                None
+            }
+        }
+    });
+    let result = if let Some(observer) = capture.as_mut() {
+        export_match_to_mp4_observed(&config, args.seed, &options, observer)
+    } else {
+        export_match_to_mp4(&config, args.seed, &options)
+    };
+    if let Some(observer) = capture.as_mut() {
+        observer.finish(result.as_ref());
+    }
+    let summary = result.with_context(|| format!("render failed for {source_label}"))?;
     let elapsed = started.elapsed();
 
     let winner = summary.winner_id.as_deref().unwrap_or("-");

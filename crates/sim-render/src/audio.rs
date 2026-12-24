@@ -316,6 +316,28 @@ impl AudioTrack {
         arena_half_width: f32,
         tier: HitstopTier,
     ) {
+        self.mix_frame_events_inner(frame_index, events, arena_half_width, tier, None);
+    }
+
+    pub(crate) fn mix_frame_events_observed(
+        &mut self,
+        frame_index: u64,
+        events: &[SimEvent],
+        arena_half_width: f32,
+        tier: HitstopTier,
+        callback: &mut dyn FnMut(usize, usize),
+    ) {
+        self.mix_frame_events_inner(frame_index, events, arena_half_width, tier, Some(callback));
+    }
+
+    fn mix_frame_events_inner(
+        &mut self,
+        frame_index: u64,
+        events: &[SimEvent],
+        arena_half_width: f32,
+        tier: HitstopTier,
+        mut callback: Option<&mut dyn FnMut(usize, usize)>,
+    ) {
         let start = usize::try_from(frame_index)
             .unwrap_or(usize::MAX)
             .saturating_mul(SAMPLES_PER_TICK);
@@ -342,6 +364,9 @@ impl AudioTrack {
             let seed = event_seed(self.match_seed, frame_index, event_id as u64);
             let mut voices: Vec<Voice> = Vec::with_capacity(3);
             self.voices_for_event(event, start, seed, inv_half_w, tier, &mut voices);
+            if let Some(callback) = callback.as_mut() {
+                callback(event_id, voices.len());
+            }
             if voices.iter().any(|v| v.kind == SfxKind::ImpactPunch) {
                 punch_emitted = true;
             }
@@ -1023,6 +1048,145 @@ mod tests {
             position: [0.0, 0.0],
             velocity: [10.0, 0.0],
         }
+    }
+
+    #[test]
+    fn observed_mixer_reports_emitted_voices_after_cooldown() {
+        let mut track = AudioTrack::with_seed(20, 77);
+        let mut counts = Vec::new();
+        track.mix_frame_events_observed(
+            0,
+            &[arcane_spawn(0, 1)],
+            6.0,
+            HitstopTier::None,
+            &mut |_, count| counts.push(count),
+        );
+        track.mix_frame_events_observed(
+            1,
+            &[arcane_spawn(1, 2)],
+            6.0,
+            HitstopTier::None,
+            &mut |_, count| counts.push(count),
+        );
+        assert_eq!(counts, [1, 0]);
+    }
+
+    fn dsp_invariance_schedule() -> Vec<(u64, HitstopTier, Vec<SimEvent>)> {
+        let parry = |tick: u64, x: f32, speed: f32| SimEvent::Parry {
+            tick,
+            first_id: String::from("demon_katana"),
+            second_id: String::from("aegis_shield"),
+            position: [x, 0.0],
+            impact_speed: speed,
+        };
+        vec![
+            (
+                0,
+                HitstopTier::None,
+                vec![parry(1, -4.5, 12.0), parry(1, -4.5, 12.0)],
+            ),
+            (10, HitstopTier::None, vec![parry(11, 0.0, 13.0)]),
+            (20, HitstopTier::None, vec![parry(21, 4.5, 14.0)]),
+            (
+                30,
+                HitstopTier::None,
+                vec![
+                    SimEvent::UltimateActivated {
+                        tick: 31,
+                        runner_id: String::from("demon_katana"),
+                        ultimate_name: String::from("Iaido Flash Cut"),
+                        duration_ticks: 44,
+                        position: [-2.0, 1.0],
+                    },
+                    arcane_spawn(31, 1),
+                    arcane_spawn(31, 2),
+                ],
+            ),
+            (
+                34,
+                HitstopTier::Heavy,
+                vec![
+                    SimEvent::Impact {
+                        tick: 35,
+                        attacker_id: String::from("demon_katana"),
+                        defender_id: String::from("aegis_shield"),
+                        damage: 21.0,
+                        position: [3.2, -1.0],
+                    },
+                    SimEvent::WallSlam {
+                        tick: 35,
+                        attacker_id: String::from("aegis_shield"),
+                        defender_id: String::from("demon_katana"),
+                        damage: 14.0,
+                        position: [-5.5, 0.0],
+                    },
+                ],
+            ),
+            (
+                60,
+                HitstopTier::Ko,
+                vec![SimEvent::Healed {
+                    tick: 61,
+                    runner_id: String::from("demon_katana"),
+                    amount: 5.0,
+                    position: [0.0, 0.0],
+                }],
+            ),
+            (
+                68,
+                HitstopTier::None,
+                vec![SimEvent::Eliminated {
+                    tick: 61,
+                    runner_id: String::from("aegis_shield"),
+                    killer_id: Some(String::from("demon_katana")),
+                    position: [2.5, 0.5],
+                }],
+            ),
+        ]
+    }
+
+    #[test]
+    fn observed_mixer_matches_unobserved_samples_across_combo_ducking_pan_and_ko_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contestants =
+            sim_core::build_duel_match(48_209, "demon_katana", "aegis_shield")?.contestants;
+        let frames = 160_u64;
+        let mut unobserved = AudioTrack::for_match(frames, 48_209, &contestants);
+        let mut observed = AudioTrack::for_match(frames, 48_209, &contestants);
+        let schedule = dsp_invariance_schedule();
+
+        let mut observed_counts = Vec::new();
+        for (frame, tier, events) in &schedule {
+            unobserved.mix_frame_events_with_tier(*frame, events, 6.0, *tier);
+            observed.mix_frame_events_observed(
+                *frame,
+                events,
+                6.0,
+                *tier,
+                &mut |ordinal, count| observed_counts.push((*frame, ordinal, count)),
+            );
+        }
+        unobserved.apply_tail_fade_out(7_200);
+        observed.apply_tail_fade_out(7_200);
+
+        assert_eq!(
+            unobserved.samples(),
+            observed.samples(),
+            "pre-master stereo samples must be bit-identical"
+        );
+        assert_eq!(
+            unobserved.mastered_samples(),
+            observed.mastered_samples(),
+            "post-master stereo samples must be bit-identical"
+        );
+        // `Parry` against `aegis_shield` emits 2 voices (`Parry` + `ShieldBlock`).
+        assert_eq!(observed_counts.first().copied(), Some((0, 0, 2)));
+        assert_eq!(observed_counts.get(1).copied(), Some((0, 1, 0)));
+        assert_eq!(observed_counts.get(5).copied(), Some((30, 1, 1)));
+        assert_eq!(observed_counts.get(6).copied(), Some((30, 2, 0)));
+        assert_eq!(observed_counts.get(9).copied(), Some((60, 0, 0)));
+        assert_eq!(observed_counts.get(10).copied(), Some((68, 0, 1)));
+        Ok(())
     }
 
     #[test]

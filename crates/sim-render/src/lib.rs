@@ -7,6 +7,7 @@
 pub mod announcer;
 pub mod audio;
 pub mod camera;
+pub mod capture;
 pub mod cinematic;
 pub mod error;
 pub mod export;
@@ -47,8 +48,9 @@ pub use export::{
     DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, ExportSummary,
     SHORT_TAIL_FADE_OUT_SECS, SceneAudioOptions, SceneExportSummary,
     compute_pre_contact_start_tick, compute_short_tail_fade_secs, concat_segments_to_mp4,
-    export_custom_scene_to_mp4, export_match_to_mp4, export_match_to_mp4_with_renderer,
-    probe_media_av_duration_secs, probe_media_duration_secs, resolve_effective_intro_announcer,
+    export_custom_scene_to_mp4, export_match_to_mp4, export_match_to_mp4_observed,
+    export_match_to_mp4_with_renderer, probe_media_av_duration_secs, probe_media_duration_secs,
+    resolve_effective_intro_announcer,
 };
 pub use fx::{FxState, OrbJitterState};
 pub use gpu::{OffscreenRenderer, align_to_copy_row};

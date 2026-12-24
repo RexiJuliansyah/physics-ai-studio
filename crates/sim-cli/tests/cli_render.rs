@@ -1061,3 +1061,435 @@ fn cli_render_accepts_intro_announcer_modes_and_rejects_invalid()
     let _ = fs::remove_dir_all(&out_dir);
     Ok(())
 }
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn run_capture_duel(
+    out_mp4: &Path,
+    capture_dir: Option<&Path>,
+    max_ticks: &str,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(sim_cli_bin());
+    cmd.args([
+        "render",
+        "--left",
+        "demon_katana",
+        "--right",
+        "aegis_shield",
+        "--seed",
+        "48209",
+        "--aspect",
+        "9:16",
+        "--theme",
+        "colosseum",
+        "--ultimates",
+        "on",
+        "--ultimate-mode",
+        "signature",
+        "--intro-announcer",
+        "disabled",
+        "--max-ticks",
+        max_ticks,
+        "--out",
+        out_mp4.to_str().ok_or("non-utf8 path")?,
+    ]);
+    if let Some(dir) = capture_dir {
+        cmd.args(["--capture-dir", dir.to_str().ok_or("non-utf8 path")?]);
+    }
+    Ok(cmd.output()?)
+}
+
+fn probe_mp4_streams(
+    mp4_path: &Path,
+    expected_frames: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mp4_str = mp4_path.to_str().ok_or("non-utf8 mp4 path")?;
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-count_frames",
+            mp4_str,
+        ])
+        .output()?;
+    assert!(
+        probe.status.success(),
+        "ffprobe failed for {mp4_str}: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let json: Value = serde_json::from_slice(&probe.stdout)?;
+    let streams = json
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or("missing streams")?;
+    let video = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
+        .ok_or("missing video stream")?;
+    assert_eq!(
+        video.get("codec_name").and_then(Value::as_str),
+        Some("h264")
+    );
+    assert_eq!(
+        video.get("pix_fmt").and_then(Value::as_str),
+        Some("yuv420p")
+    );
+    assert_eq!(
+        video.get("r_frame_rate").and_then(Value::as_str),
+        Some("60/1")
+    );
+    assert_eq!(video.get("width").and_then(Value::as_u64), Some(1080));
+    assert_eq!(video.get("height").and_then(Value::as_u64), Some(1920));
+    assert_eq!(
+        video.get("nb_read_frames").and_then(Value::as_str),
+        Some(expected_frames.to_string().as_str())
+    );
+    let audio = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"))
+        .ok_or("missing audio stream")?;
+    assert_eq!(audio.get("codec_name").and_then(Value::as_str), Some("aac"));
+    assert_eq!(
+        audio.get("sample_rate").and_then(Value::as_str),
+        Some("48000")
+    );
+    assert_eq!(audio.get("channels").and_then(Value::as_u64), Some(2));
+    Ok(())
+}
+
+fn dir_disk_bytes(dir: &Path) -> std::io::Result<u64> {
+    let mut total = 0_u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            total = total.saturating_add(dir_disk_bytes(&path)?);
+        } else {
+            total = total.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(total)
+}
+
+fn verify_capture_timelines_and_manifest_accounting(
+    capture_dir: &Path,
+    manifest: &Value,
+    expected_hash: &str,
+    expected_frames: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved: Value =
+        serde_json::from_slice(&fs::read(capture_dir.join("resolved-config.json"))?)?;
+    assert!(
+        resolved
+            .get("contestants")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+    assert_eq!(
+        manifest
+            .pointer("/configuration_fingerprint/version")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        manifest
+            .pointer("/configuration_fingerprint/path_identity_lossless")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        manifest
+            .pointer("/configuration_fingerprint/value")
+            .and_then(Value::as_str)
+            .map(str::len),
+        Some(64)
+    );
+    assert_eq!(
+        manifest
+            .pointer("/export_settings/procedural_sfx_enabled")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        manifest
+            .pointer("/result/final_export_audio_enabled")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        manifest
+            .get("retained_staging_files")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        manifest.get("resource_usage_bytes").and_then(Value::as_u64),
+        Some(dir_disk_bytes(capture_dir)?)
+    );
+
+    let sim_lines: Vec<Value> = fs::read_to_string(capture_dir.join("simulation.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(sim_lines.len() as u64, expected_frames);
+    assert_eq!(
+        sim_lines
+            .last()
+            .and_then(|r| r.get("state_hash_sha256"))
+            .and_then(Value::as_str),
+        Some(expected_hash)
+    );
+
+    let event_lines: Vec<Value> = fs::read_to_string(capture_dir.join("events.jsonl"))?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    for row in &event_lines {
+        assert!(
+            row.get("original_event_ordinal")
+                .and_then(Value::as_u64)
+                .is_some()
+        );
+    }
+
+    let pres_lines: Vec<Value> = fs::read_to_string(capture_dir.join("presentation.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let encoder_frames = pres_lines
+        .iter()
+        .filter(|r| r.get("kind").and_then(Value::as_str) == Some("encoder_frame"))
+        .count();
+    assert_eq!(encoder_frames as u64, expected_frames);
+    for audio_ev in pres_lines
+        .iter()
+        .filter(|r| r.get("kind").and_then(Value::as_str) == Some("audio_event"))
+    {
+        assert!(
+            matches!(
+                audio_ev.get("batch_kind").and_then(Value::as_str),
+                Some("all" | "blow" | "elimination")
+            ),
+            "audio_event must carry batch_kind: {audio_ev}"
+        );
+    }
+    Ok(())
+}
+
+fn verify_capture_sidecar(
+    capture_dir: &Path,
+    expected_hash: &str,
+    expected_frames: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest: Value = serde_json::from_slice(&fs::read(capture_dir.join("manifest.json"))?)?;
+    assert_eq!(
+        manifest
+            .get("capture_schema_version")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        manifest.get("status").and_then(Value::as_str),
+        Some("COMPLETE")
+    );
+    assert!(
+        manifest
+            .get("renderer")
+            .and_then(|r| r.get("adapter"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        "manifest must record selected WGPU adapter"
+    );
+    assert!(
+        manifest
+            .get("renderer")
+            .and_then(|r| r.get("backend"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        "manifest must record selected WGPU backend"
+    );
+    assert_eq!(
+        manifest
+            .get("result")
+            .and_then(|r| r.get("final_state_hash"))
+            .and_then(Value::as_str),
+        Some(expected_hash)
+    );
+    assert_eq!(
+        manifest
+            .get("result")
+            .and_then(|r| r.get("output_frames"))
+            .and_then(Value::as_u64),
+        Some(expected_frames)
+    );
+
+    let wav_bytes = fs::read(capture_dir.join("audio/mastered_sfx_pcm.wav"))?;
+    assert_eq!(
+        manifest
+            .get("audio")
+            .and_then(|a| a.get("sample_frames"))
+            .and_then(Value::as_u64),
+        Some(expected_frames * 800)
+    );
+    assert_eq!(
+        manifest
+            .get("audio")
+            .and_then(|a| a.get("sha256_file"))
+            .and_then(Value::as_str),
+        Some(sha256_hex(&wav_bytes).as_str())
+    );
+    assert_eq!(
+        manifest
+            .get("audio")
+            .and_then(|a| a.get("sha256_pcm"))
+            .and_then(Value::as_str),
+        Some(sha256_hex(wav_bytes.get(44..).ok_or("short wav")?).as_str())
+    );
+
+    let frames = manifest
+        .get("frames")
+        .and_then(Value::as_array)
+        .ok_or("missing frames array")?;
+    assert!(!frames.is_empty() && frames.len() <= 16);
+    for entry in frames {
+        let rel = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("missing frame path")?;
+        let rgba = fs::read(capture_dir.join(rel))?;
+        assert_eq!(rgba.len(), 1080 * 1920 * 4);
+        assert_eq!(
+            entry.get("sha256").and_then(Value::as_str),
+            Some(sha256_hex(&rgba).as_str())
+        );
+    }
+    verify_capture_timelines_and_manifest_accounting(
+        capture_dir,
+        &manifest,
+        expected_hash,
+        expected_frames,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn cli_render_capture_dir_writes_complete_sidecar_and_isolates_existing_dir()
+-> Result<(), Box<dyn std::error::Error>> {
+    let out_dir =
+        std::env::temp_dir().join(format!("sim_cli_render_capture_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir)?;
+
+    let baseline_mp4 = out_dir.join("observer_off.mp4");
+    let captured_mp4 = out_dir.join("observer_on.mp4");
+    let capture_dir = out_dir.join("capture");
+
+    let run_off = run_capture_duel(&baseline_mp4, None, "20")?;
+    assert!(
+        run_off.status.success(),
+        "observer-off render failed: {}",
+        String::from_utf8_lossy(&run_off.stderr)
+    );
+    let run_on = run_capture_duel(&captured_mp4, Some(&capture_dir), "20")?;
+    assert!(
+        run_on.status.success(),
+        "observer-on render failed: {}",
+        String::from_utf8_lossy(&run_on.stderr)
+    );
+
+    let extract_field = |stdout: &str, key: &str| -> Option<String> {
+        stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key).map(str::to_owned))
+    };
+    let off_stdout = String::from_utf8_lossy(&run_off.stdout);
+    let on_stdout = String::from_utf8_lossy(&run_on.stdout);
+    let expected_hash = extract_field(&off_stdout, "hash=").ok_or("missing hash=")?;
+    assert_eq!(
+        Some(expected_hash.as_str()),
+        extract_field(&on_stdout, "hash=").as_deref(),
+        "observer must preserve final_state_hash"
+    );
+    assert_eq!(
+        extract_field(&off_stdout, "frames="),
+        extract_field(&on_stdout, "frames="),
+        "observer must preserve output frame count"
+    );
+
+    probe_mp4_streams(&baseline_mp4, 20)?;
+    probe_mp4_streams(&captured_mp4, 20)?;
+    verify_capture_sidecar(&capture_dir, &expected_hash, 20)?;
+
+    // Existing capture directory is never overwritten and does not abort MP4 export.
+    let sentinel = capture_dir.join("sentinel.txt");
+    fs::write(&sentinel, b"immutable")?;
+    let existing_mp4 = out_dir.join("existing_dir_export.mp4");
+    let run_existing = run_capture_duel(&existing_mp4, Some(&capture_dir), "5")?;
+    assert!(
+        run_existing.status.success(),
+        "existing --capture-dir must not abort MP4 export: {}",
+        String::from_utf8_lossy(&run_existing.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run_existing.stderr).contains("CAPTURE FAILED"),
+        "existing --capture-dir must report CAPTURE FAILED on stderr"
+    );
+    assert_eq!(fs::read(&sentinel)?, b"immutable");
+    assert!(existing_mp4.metadata()?.len() > 0);
+
+    // Production export failure (invalid --bgm path) exits non-zero and writes status=FAILED.
+    let failed_capture_dir = out_dir.join("capture_failed_export");
+    let failed_mp4 = out_dir.join("failed_export.mp4");
+    let failed_run = Command::new(sim_cli_bin())
+        .args([
+            "render",
+            "--left",
+            "demon_katana",
+            "--right",
+            "aegis_shield",
+            "--seed",
+            "48209",
+            "--aspect",
+            "9:16",
+            "--max-ticks",
+            "5",
+            "--bgm",
+            out_dir
+                .join("definitely_missing_bgm.wav")
+                .to_str()
+                .ok_or("non-utf8 path")?,
+            "--out",
+            failed_mp4.to_str().ok_or("non-utf8 path")?,
+            "--capture-dir",
+            failed_capture_dir.to_str().ok_or("non-utf8 path")?,
+        ])
+        .output()?;
+    assert!(
+        !failed_run.status.success(),
+        "missing --bgm must fail production export"
+    );
+    let failed_manifest: Value =
+        serde_json::from_slice(&fs::read(failed_capture_dir.join("manifest.json"))?)?;
+    assert_eq!(
+        failed_manifest.get("status").and_then(Value::as_str),
+        Some("FAILED")
+    );
+    assert!(failed_manifest.get("result").is_none());
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

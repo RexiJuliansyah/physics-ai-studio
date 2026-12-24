@@ -20,6 +20,7 @@ use crate::announcer::{
 };
 use crate::audio::{AUDIO_SAMPLE_RATE, AudioTrack};
 use crate::camera::Camera2D;
+use crate::capture::{AudioBatchKind, AudioEventObservation, CaptureObserver, MasteredSfxRoute};
 use crate::cinematic::{
     ArenaInteriorBounds, WinnerFollowThrough, interpolate_snapshot, shortest_arc_delta,
     slowmo_zoom_at,
@@ -339,6 +340,22 @@ pub fn export_match_to_mp4(
     export_match_to_mp4_with_renderer(&mut renderer, config, seed, options)
 }
 
+/// Exports through the production pipeline while reporting observations to `observer`.
+///
+/// # Errors
+/// Returns a production validation, renderer, audio, or encoder error.
+pub fn export_match_to_mp4_observed(
+    config: &MatchConfig,
+    seed: u64,
+    options: &ExportOptions,
+    observer: &mut dyn CaptureObserver,
+) -> Result<ExportSummary, RenderError> {
+    validate_export_options(options)?;
+    let render_config = RenderConfig::new(options.aspect).with_theme(options.theme);
+    let mut renderer = OffscreenRenderer::try_new_observed(render_config, observer)?;
+    export_match_inner(&mut renderer, config, seed, options, &mut Some(observer))
+}
+
 /// Same as [`export_match_to_mp4`], reusing an existing [`OffscreenRenderer`] whose
 /// `config().aspect` matches `options.aspect` (avoids repeated GPU initialization across
 /// multi-segment tournament exports).
@@ -351,6 +368,17 @@ pub fn export_match_to_mp4_with_renderer(
     config: &MatchConfig,
     seed: u64,
     options: &ExportOptions,
+) -> Result<ExportSummary, RenderError> {
+    export_match_inner(renderer, config, seed, options, &mut None)
+}
+
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn export_match_inner(
+    renderer: &mut OffscreenRenderer,
+    config: &MatchConfig,
+    seed: u64,
+    options: &ExportOptions,
+    observer: &mut Option<&mut dyn CaptureObserver>,
 ) -> Result<ExportSummary, RenderError> {
     validate_export_options(options)?;
     if renderer.config().aspect != options.aspect {
@@ -382,7 +410,8 @@ pub fn export_match_to_mp4_with_renderer(
 
     // Pass 1 (ultra-fast headless): determine exact `total_frames` (including post-KO tail)
     // and assemble synchronized SFX + Announcer WAV tracks matching video length to the sample.
-    let prepared = prepare_timeline_and_audio(config, &compiled, seed, max_ticks, options)?;
+    let prepared =
+        prepare_timeline_and_audio_inner(config, &compiled, seed, max_ticks, options, observer)?;
 
     // Pass 2 (offscreen WGPU -> ffmpeg stdin pipe): step the exact same `total_frames`.
     let render_config = renderer.config();
@@ -483,6 +512,7 @@ pub fn export_match_to_mp4_with_renderer(
                 &fx,
                 options,
                 output_frame,
+                observer,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -499,6 +529,7 @@ pub fn export_match_to_mp4_with_renderer(
                     &fx,
                     options,
                     output_frame,
+                    observer,
                 ) {
                     pipe_error = Some(err);
                     break 'render_loop;
@@ -544,6 +575,7 @@ pub fn export_match_to_mp4_with_renderer(
                 &fx,
                 options,
                 output_frame,
+                observer,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -576,6 +608,7 @@ pub fn export_match_to_mp4_with_renderer(
                 &fx,
                 options,
                 output_frame,
+                observer,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -592,6 +625,7 @@ pub fn export_match_to_mp4_with_renderer(
                     &fx,
                     options,
                     output_frame,
+                    observer,
                 ) {
                     pipe_error = Some(err);
                     break 'render_loop;
@@ -614,6 +648,7 @@ pub fn export_match_to_mp4_with_renderer(
                 &fx,
                 options,
                 output_frame,
+                observer,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -641,6 +676,7 @@ pub fn export_match_to_mp4_with_renderer(
                 &fx,
                 options,
                 output_frame,
+                observer,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -680,6 +716,7 @@ pub fn export_match_to_mp4_with_renderer(
                 &fx,
                 options,
                 output_frame,
+                observer,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -700,6 +737,7 @@ pub fn export_match_to_mp4_with_renderer(
                     &fx,
                     options,
                     output_frame,
+                    observer,
                 ) {
                     pipe_error = Some(err);
                     break 'render_loop;
@@ -725,6 +763,7 @@ pub fn export_match_to_mp4_with_renderer(
                 &fx,
                 options,
                 output_frame,
+                observer,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -744,6 +783,7 @@ pub fn export_match_to_mp4_with_renderer(
                     &fx,
                     options,
                     output_frame,
+                    observer,
                 ) {
                     pipe_error = Some(err);
                     break 'render_loop;
@@ -793,7 +833,7 @@ pub fn export_match_to_mp4_with_renderer(
     })
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
 fn pipe_single_frame(
     renderer: &mut OffscreenRenderer,
     stdin: &mut impl Write,
@@ -802,6 +842,7 @@ fn pipe_single_frame(
     fx: &FxState,
     options: &ExportOptions,
     output_frame: u64,
+    observer: &mut Option<&mut dyn CaptureObserver>,
 ) -> Result<(), RenderError> {
     let output_t_secs = (output_frame as f32) * FIXED_DT;
     let hook_overlay = options
@@ -822,7 +863,14 @@ fn pipe_single_frame(
     )?;
     stdin.write_all(rgba).map_err(|err| {
         RenderError::FfmpegPipe(format!("failed writing RGBA frame to ffmpeg stdin: {err}"))
-    })
+    })?;
+    #[cfg(test)]
+    parity_reference::frame(output_frame, rgba);
+    if let Some(observer) = observer.as_deref_mut() {
+        let (width, height) = RenderConfig::new(options.aspect).dimensions();
+        observer.frame(output_frame, width, height, rgba);
+    }
+    Ok(())
 }
 
 fn build_ko_hold_snapshot(
@@ -1156,18 +1204,30 @@ fn finish_ffmpeg_status(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
+#[cfg(test)]
 fn prepare_timeline_and_audio(
     config: &MatchConfig,
     compiled: &CompiledMatch,
     seed: u64,
     max_ticks: u64,
     options: &ExportOptions,
+) -> Result<PreparedTimeline, RenderError> {
+    prepare_timeline_and_audio_inner(config, compiled, seed, max_ticks, options, &mut None)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn prepare_timeline_and_audio_inner(
+    config: &MatchConfig,
+    compiled: &CompiledMatch,
+    seed: u64,
+    max_ticks: u64,
+    options: &ExportOptions,
+    observer: &mut Option<&mut dyn CaptureObserver>,
 ) -> Result<PreparedTimeline, RenderError> {
     let mut world = SimulationWorld::from_compiled(compiled, seed)?;
     let initial_snapshot = world.snapshot();
@@ -1197,6 +1257,11 @@ fn prepare_timeline_and_audio(
     for frame_idx in 0..max_ticks {
         let snapshot = world.step_tick();
         sim_total_frames = frame_idx + 1;
+        #[cfg(test)]
+        parity_reference::simulation(&snapshot);
+        if let Some(observer) = observer.as_deref_mut() {
+            observer.simulation(frame_idx, &snapshot);
+        }
 
         if first_contact_tick.is_none()
             && snapshot.events.iter().any(|ev| {
@@ -1283,6 +1348,11 @@ fn prepare_timeline_and_audio(
             let frame_idx = sim_total_frames;
             let snapshot = world.step_tick();
             sim_total_frames += 1;
+            #[cfg(test)]
+            parity_reference::simulation(&snapshot);
+            if let Some(observer) = observer.as_deref_mut() {
+                observer.simulation(frame_idx, &snapshot);
+            }
             tick_records.push(SimTickRecord {
                 sim_index: frame_idx,
                 core_hit_stop_ticks: snapshot.hit_stop_ticks,
@@ -1299,6 +1369,9 @@ fn prepare_timeline_and_audio(
         compute_pre_contact_start_tick(first_contact_tick, options.pre_contact_lead_secs)
             .min(sim_total_frames.saturating_sub(1));
     let timeline = build_expanded_timeline_from_records(&tick_records, start_tick, ko_tick);
+    if let Some(observer) = observer.as_deref_mut() {
+        observer.timeline(&timeline);
+    }
     let output_frames = timeline.output_frames;
     let output_duration_secs = (output_frames as f64) / 60.0;
     let short_tail_fade_secs =
@@ -1311,56 +1384,70 @@ fn prepare_timeline_and_audio(
         let mut track = AudioTrack::for_match(output_frames, seed, &config.contestants)
             .with_physics(config.physics);
         let half_w = config.arena.width_meters * 0.5;
+        let mut mixer_batch_ordinal = 0_u64;
         for (sim_idx, events) in &event_timeline {
             let Some(entry) = timeline.entry_for_sim_index(*sim_idx) else {
+                if let Some(observer) = observer.as_deref_mut() {
+                    for ordinal in 0..events.len() {
+                        observer.trimmed_event(*sim_idx, ordinal);
+                    }
+                }
                 continue;
             };
-            if entry.is_ko_split && entry.extra_holds > 0 {
+            if (entry.is_ko_split || entry.is_mini_ko_split) && entry.extra_holds > 0 {
                 let (blow_events, elim_events): (Vec<SimEvent>, Vec<SimEvent>) = events
                     .iter()
                     .cloned()
                     .partition(|ev| !matches!(ev, SimEvent::Eliminated { .. }));
-                track.mix_frame_events_with_tier(
+                let tier = if entry.is_ko_split {
+                    HitstopTier::Ko
+                } else {
+                    HitstopTier::MiniKo
+                };
+                mix_capture_batch(
+                    &mut track,
                     entry.start_render_frame,
                     &blow_events,
+                    events,
                     half_w,
-                    HitstopTier::Ko,
+                    tier,
+                    *sim_idx,
+                    &mut mixer_batch_ordinal,
+                    AudioBatchKind::Blow,
+                    observer,
                 );
                 let shatter_frame = entry
                     .start_render_frame
                     .saturating_add(u64::from(entry.extra_holds));
-                track.mix_frame_events_with_tier(
+                let shatter_tier = if entry.is_ko_split {
+                    HitstopTier::None
+                } else {
+                    HitstopTier::MiniKo
+                };
+                mix_capture_batch(
+                    &mut track,
                     shatter_frame,
                     &elim_events,
+                    events,
                     half_w,
-                    HitstopTier::None,
-                );
-            } else if entry.is_mini_ko_split && entry.extra_holds > 0 {
-                let (blow_events, elim_events): (Vec<SimEvent>, Vec<SimEvent>) = events
-                    .iter()
-                    .cloned()
-                    .partition(|ev| !matches!(ev, SimEvent::Eliminated { .. }));
-                track.mix_frame_events_with_tier(
-                    entry.start_render_frame,
-                    &blow_events,
-                    half_w,
-                    HitstopTier::MiniKo,
-                );
-                let shatter_frame = entry
-                    .start_render_frame
-                    .saturating_add(u64::from(entry.extra_holds));
-                track.mix_frame_events_with_tier(
-                    shatter_frame,
-                    &elim_events,
-                    half_w,
-                    HitstopTier::MiniKo,
+                    shatter_tier,
+                    *sim_idx,
+                    &mut mixer_batch_ordinal,
+                    AudioBatchKind::Elimination,
+                    observer,
                 );
             } else {
-                track.mix_frame_events_with_tier(
+                mix_capture_batch(
+                    &mut track,
                     entry.start_render_frame,
+                    events,
                     events,
                     half_w,
                     entry.trigger.tier,
+                    *sim_idx,
+                    &mut mixer_batch_ordinal,
+                    AudioBatchKind::All,
+                    observer,
                 );
             }
         }
@@ -1369,6 +1456,16 @@ fn prepare_timeline_and_audio(
         }
         let guard = TempFileGuard::new_unique_wav("sfx", seed);
         track.write_wav(guard.path())?;
+        #[cfg(test)]
+        parity_reference::wav(guard.path());
+        if let Some(observer) = observer.as_deref_mut() {
+            let route = if is_case_a {
+                MasteredSfxRoute::DirectAacInput
+            } else {
+                MasteredSfxRoute::AutomixInput
+            };
+            observer.mastered_sfx(guard.path(), route);
+        }
         Some(guard)
     } else {
         None
@@ -1469,6 +1566,144 @@ fn prepare_timeline_and_audio(
         sfx_guard,
         announcer_guard,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_capture_batch(
+    track: &mut AudioTrack,
+    output_frame: u64,
+    batch: &[SimEvent],
+    original: &[SimEvent],
+    half_width: f32,
+    tier: HitstopTier,
+    source_index: u64,
+    mixer_batch_ordinal: &mut u64,
+    batch_kind: AudioBatchKind,
+    observer: &mut Option<&mut dyn CaptureObserver>,
+) {
+    if let Some(observer) = observer.as_deref_mut() {
+        let mut original_ordinals = original
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| match batch_kind {
+                AudioBatchKind::All => true,
+                AudioBatchKind::Blow => !matches!(event, SimEvent::Eliminated { .. }),
+                AudioBatchKind::Elimination => matches!(event, SimEvent::Eliminated { .. }),
+            })
+            .map(|(ordinal, _)| ordinal);
+        track.mix_frame_events_observed(
+            output_frame,
+            batch,
+            half_width,
+            tier,
+            &mut |ordinal_in_batch, emitted_voices| {
+                if let Some(original_ordinal) = original_ordinals.next() {
+                    observer.audio_event(&AudioEventObservation {
+                        source_index,
+                        original_ordinal,
+                        mixer_batch_ordinal: *mixer_batch_ordinal,
+                        ordinal_in_batch,
+                        batch_kind,
+                        output_frame,
+                        emitted_voices,
+                    });
+                }
+            },
+        );
+    } else {
+        track.mix_frame_events_with_tier(output_frame, batch, half_width, tier);
+    }
+    *mixer_batch_ordinal = mixer_batch_ordinal.saturating_add(1);
+}
+
+#[cfg(test)]
+mod parity_reference {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use sim_core::{RenderSnapshot, SimEvent};
+
+    use crate::capture::{AudioEventObservation, CaptureObserver, MasteredSfxRoute};
+    use crate::hitstop::ExpandedTimeline;
+
+    #[derive(Default)]
+    pub(super) struct Data {
+        pub snapshots: Vec<(String, Vec<SimEvent>)>,
+        pub frames: BTreeMap<u64, Vec<u8>>,
+        pub wav: Option<Vec<u8>>,
+        pub wav_route: Option<MasteredSfxRoute>,
+        pub audio_events: Vec<AudioEventObservation>,
+        pub trimmed_events: Vec<(u64, usize)>,
+        pub timeline: Option<ExpandedTimeline>,
+    }
+
+    impl Data {
+        fn snapshot(&mut self, snapshot: &RenderSnapshot) {
+            self.snapshots
+                .push((snapshot.state_hash_sha256(), snapshot.events.clone()));
+        }
+
+        fn rgba(&mut self, frame: u64, rgba: &[u8]) {
+            if matches!(frame, 0 | 25 | 64) {
+                self.frames.insert(frame, rgba.to_vec());
+            }
+        }
+    }
+
+    thread_local! {
+        static REFERENCE: RefCell<Option<Data>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn start() {
+        REFERENCE.with(|data| *data.borrow_mut() = Some(Data::default()));
+    }
+    pub(super) fn take() -> Option<Data> {
+        REFERENCE.with(|data| data.borrow_mut().take())
+    }
+    pub(super) fn simulation(snapshot: &RenderSnapshot) {
+        REFERENCE.with(|data| {
+            if let Some(data) = data.borrow_mut().as_mut() {
+                data.snapshot(snapshot);
+            }
+        });
+    }
+    pub(super) fn frame(frame: u64, rgba: &[u8]) {
+        REFERENCE.with(|data| {
+            if let Some(data) = data.borrow_mut().as_mut() {
+                data.rgba(frame, rgba);
+            }
+        });
+    }
+    pub(super) fn wav(path: &Path) {
+        REFERENCE.with(|data| {
+            if let Some(data) = data.borrow_mut().as_mut() {
+                data.wav = std::fs::read(path).ok();
+            }
+        });
+    }
+
+    impl CaptureObserver for Data {
+        fn simulation(&mut self, _: u64, snapshot: &RenderSnapshot) {
+            self.snapshot(snapshot);
+        }
+        fn timeline(&mut self, timeline: &ExpandedTimeline) {
+            self.timeline = Some(timeline.clone());
+        }
+        fn audio_event(&mut self, event: &AudioEventObservation) {
+            self.audio_events.push(event.clone());
+        }
+        fn trimmed_event(&mut self, source_index: u64, original_ordinal: usize) {
+            self.trimmed_events.push((source_index, original_ordinal));
+        }
+        fn mastered_sfx(&mut self, path: &Path, route: MasteredSfxRoute) {
+            self.wav = std::fs::read(path).ok();
+            self.wav_route = Some(route);
+        }
+        fn frame(&mut self, frame: u64, _: u32, _: u32, rgba: &[u8]) {
+            self.rgba(frame, rgba);
+        }
+    }
 }
 
 fn weapon_fallback_id(contestants: &[ContestantConfig], contestant_id: &str) -> Option<String> {
@@ -2093,6 +2328,304 @@ fn default_max_ticks(max_duration_secs: f32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_mixer_batches_preserve_original_event_ordinals() {
+        let activation = |runner: &str| SimEvent::UltimateActivated {
+            tick: 1,
+            runner_id: runner.to_owned(),
+            ultimate_name: String::from("Ultimate"),
+            duration_ticks: 30,
+            position: [0.0, 0.0],
+        };
+        let eliminated = |runner: &str| SimEvent::Eliminated {
+            tick: 1,
+            runner_id: runner.to_owned(),
+            killer_id: None,
+            position: [0.0, 0.0],
+        };
+        let original = vec![
+            activation("a"),
+            eliminated("b"),
+            activation("c"),
+            eliminated("d"),
+        ];
+        let (blow, elimination): (Vec<_>, Vec<_>) = original
+            .iter()
+            .cloned()
+            .partition(|event| !matches!(event, SimEvent::Eliminated { .. }));
+        let mut track = AudioTrack::with_seed(40, 48_209);
+        let mut observer = parity_reference::Data::default();
+        let mut batch_ordinal = 0;
+        mix_capture_batch(
+            &mut track,
+            10,
+            &blow,
+            &original,
+            6.0,
+            HitstopTier::Ko,
+            5,
+            &mut batch_ordinal,
+            AudioBatchKind::Blow,
+            &mut Some(&mut observer),
+        );
+        mix_capture_batch(
+            &mut track,
+            18,
+            &elimination,
+            &original,
+            6.0,
+            HitstopTier::None,
+            5,
+            &mut batch_ordinal,
+            AudioBatchKind::Elimination,
+            &mut Some(&mut observer),
+        );
+        let batch_mapping: Vec<_> = observer
+            .audio_events
+            .iter()
+            .map(|event| {
+                (
+                    event.original_ordinal,
+                    event.mixer_batch_ordinal,
+                    event.ordinal_in_batch,
+                    event.batch_kind,
+                    event.output_frame,
+                )
+            })
+            .collect();
+        assert_eq!(
+            batch_mapping,
+            [
+                (0, 0, 0, AudioBatchKind::Blow, 10),
+                (2, 0, 1, AudioBatchKind::Blow, 10),
+                (1, 1, 0, AudioBatchKind::Elimination, 18),
+                (3, 1, 1, AudioBatchKind::Elimination, 18),
+            ]
+        );
+    }
+
+    #[test]
+    fn observed_preparation_records_pre_contact_trim_and_automix_route()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sim_core::{FighterOverride, UltimateMode};
+
+        let mut config = sim_core::build_duel_match(48_209, "demon_katana", "aegis_shield")?;
+        config.rules.ultimates_enabled = true;
+        config.rules.ultimate_mode = UltimateMode::Signature;
+        if let Some(first) = config.contestants.first_mut() {
+            first.overrides = Some(FighterOverride {
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            });
+        }
+        let compiled = sim_core::CompiledMatch::try_new(&config)?;
+        let mut options =
+            ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("unused.mp4"));
+        options.max_ticks = Some(120);
+        options.pre_contact_lead_secs = Some(0.05);
+        options.bgm_path = Some(PathBuf::from("synthetic_bgm.wav"));
+        let mut observer = parity_reference::Data::default();
+        let prepared = prepare_timeline_and_audio_inner(
+            &config,
+            &compiled,
+            48_209,
+            120,
+            &options,
+            &mut Some(&mut observer),
+        )?;
+        assert!(
+            prepared.timeline.start_tick > 0,
+            "fixture must trim at least tick 0 before first contact"
+        );
+        assert!(
+            observer
+                .trimmed_events
+                .iter()
+                .any(|(sim_idx, _)| *sim_idx == 0),
+            "tick 0 UltimateActivated event must be reported via trimmed_event"
+        );
+        assert!(
+            observer
+                .audio_events
+                .iter()
+                .all(|ev| ev.source_index >= prepared.timeline.start_tick),
+            "trimmed events must not be scheduled into mixer audio_event records"
+        );
+        assert_eq!(observer.wav_route, Some(MasteredSfxRoute::AutomixInput));
+        Ok(())
+    }
+
+    fn mini_ko_and_final_ko_raid_fixture() -> Result<MatchConfig, Box<dyn std::error::Error>> {
+        use sim_core::{
+            ArenaPreset, BossRaidConfig, FighterOverride, PhysicsProfile, RaidCarryOverMode,
+            RaidWaveConfig, SeedHuntParams, UltimateMode, build_raid_wave_match,
+        };
+        use std::collections::BTreeMap;
+
+        let raid_cfg = BossRaidConfig {
+            title: String::from("Mini-KO and Final-KO Split Capture Test"),
+            raid_seed: 2026,
+            boss_weapon_id: String::from("executioner_axe"),
+            boss_base_overrides: FighterOverride {
+                size_scale: Some(1.45),
+                role_hp_mult: Some(3.25),
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            },
+            raider_base_overrides: FighterOverride::default(),
+            carry_over: RaidCarryOverMode::ResetPerWave,
+            ultimates: true,
+            ultimate_mode: UltimateMode::Signature,
+            physics: PhysicsProfile::Bouncy,
+            arena: ArenaPreset::ChamferedSquare,
+            waves: vec![RaidWaveConfig {
+                label: String::from("W1"),
+                raider_weapon_ids: vec![String::from("demon_katana"), String::from("aegis_shield")],
+                arena_scale: Some(1.0),
+                ..RaidWaveConfig::default()
+            }],
+            seed_hunt: SeedHuntParams::default(),
+            seed_overrides: BTreeMap::new(),
+        };
+        let mut config = build_raid_wave_match(&raid_cfg, 0, 76_003, None, None)?;
+        if let Some(raider_a) = config.contestants.get_mut(1) {
+            raider_a.overrides = Some(FighterOverride {
+                initial_hp: Some(1.0),
+                ..raider_a.overrides.clone().unwrap_or_default()
+            });
+        }
+        if let Some(raider_b) = config.contestants.get_mut(2) {
+            raider_b.overrides = Some(FighterOverride {
+                initial_hp: Some(35.0),
+                ..raider_b.overrides.clone().unwrap_or_default()
+            });
+        }
+        Ok(config)
+    }
+
+    #[test]
+    fn observed_preparation_maps_mini_ko_final_ko_and_slowmo_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = mini_ko_and_final_ko_raid_fixture()?;
+        let compiled = sim_core::CompiledMatch::try_new(&config)?;
+        let mut options =
+            ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("unused.mp4"));
+        options.post_ko_ticks = 4;
+        options.max_ticks = Some(1200);
+        let mut observer = parity_reference::Data::default();
+        let prepared = prepare_timeline_and_audio_inner(
+            &config,
+            &compiled,
+            76_003,
+            1200,
+            &options,
+            &mut Some(&mut observer),
+        )?;
+        let timeline = observer.timeline.as_ref().ok_or("missing timeline")?;
+        assert!(
+            timeline
+                .entries()
+                .iter()
+                .any(|e| e.is_mini_ko_split && e.extra_holds == 4),
+            "expected a 4-frame Mini-KO split entry"
+        );
+        assert!(
+            timeline
+                .entries()
+                .iter()
+                .any(|e| e.is_ko_split && e.extra_holds == 8),
+            "expected an 8-frame Final KO split entry"
+        );
+        assert!(
+            timeline.entries().iter().any(|e| e.slowmo_frames == 3),
+            "expected 3x slow-mo lead-in entries before Final KO"
+        );
+        for kind in [
+            AudioBatchKind::All,
+            AudioBatchKind::Blow,
+            AudioBatchKind::Elimination,
+        ] {
+            assert!(
+                observer.audio_events.iter().any(|ev| ev.batch_kind == kind),
+                "expected audio_event with batch_kind {kind:?}"
+            );
+        }
+        assert_eq!(observer.wav_route, Some(MasteredSfxRoute::DirectAacInput));
+        let wav = observer.wav.as_ref().ok_or("missing WAV bytes")?;
+        let reader = hound::WavReader::new(std::io::Cursor::new(wav))?;
+        assert_eq!(
+            u64::from(reader.duration()),
+            prepared.timeline.output_frames * 800
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capture_observer_preserves_production_state_pixels_and_pcm()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sim_core::{FighterOverride, UltimateMode};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("kurok-parity-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut config = sim_core::build_duel_match(48_209, "titan_bow", "arcane_wand")?;
+        config.rules.ultimates_enabled = true;
+        config.rules.ultimate_mode = UltimateMode::Signature;
+        for contestant in &mut config.contestants {
+            contestant.overrides = Some(FighterOverride {
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            });
+        }
+        let mut options = ExportOptions::new(AspectRatio::Vertical9x16, dir.join("disabled.mp4"));
+        options.max_ticks = Some(65);
+        options.intro_announcer = MatchIntroAnnouncer::Disabled;
+        let mut renderer = OffscreenRenderer::try_new(
+            RenderConfig::new(options.aspect).with_theme(options.theme),
+        )?;
+        parity_reference::start();
+        let disabled = export_match_to_mp4_with_renderer(&mut renderer, &config, 48_209, &options)?;
+        let reference = parity_reference::take().ok_or("missing reference capture")?;
+        options.out_path = dir.join("enabled.mp4");
+        let mut observed = parity_reference::Data::default();
+        let enabled = export_match_inner(
+            &mut renderer,
+            &config,
+            48_209,
+            &options,
+            &mut Some(&mut observed),
+        )?;
+        assert_eq!(disabled.final_state_hash, enabled.final_state_hash);
+        assert_eq!(disabled.total_frames, enabled.total_frames);
+        assert_eq!(reference.snapshots, observed.snapshots);
+        assert_eq!(reference.frames.len(), 3);
+        assert_eq!(reference.frames, observed.frames);
+        assert!(reference.wav.is_some());
+        assert_eq!(reference.wav, observed.wav);
+        let wav = observed.wav.as_ref().ok_or("missing PCM")?;
+        let reader = hound::WavReader::new(std::io::Cursor::new(wav))?;
+        assert_eq!(reader.spec().sample_rate, 48_000);
+        assert_eq!(reader.spec().channels, 2);
+        assert_eq!(u64::from(reader.duration()), enabled.total_frames * 800);
+        let first = reference.snapshots.first().ok_or("missing first tick")?;
+        assert_eq!(
+            first
+                .1
+                .iter()
+                .filter(|event| matches!(event, SimEvent::UltimateActivated { .. }))
+                .count(),
+            2
+        );
+        assert!(reference.snapshots.iter().any(|(_, events)| {
+            events
+                .iter()
+                .any(|event| matches!(event, SimEvent::ProjectileSpawned { .. }))
+        }));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn automix_filter_builds_3_track_sidechain_and_loudnorm_graph() {
