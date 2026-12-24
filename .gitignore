@@ -20,3 +20,8 @@ assets/audio/bgm/*.wav
 # Local TTS virtualenv and temporary voice generation files
 .venv-tts/
 assets/voice_bank/_tmp_*.wav
+
+# M7.0 Audiovisual Development Lab
+.venv-av/
+__pycache__/
+*.pyc
