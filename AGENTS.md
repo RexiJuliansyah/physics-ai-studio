@@ -52,6 +52,68 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
+## Task-Scoped Verification Policy
+
+Verification must be proportional to the scope and risk of the task.
+
+### Level 0 — Non-Code and Environment Tasks
+
+Applies to:
+
+- Read-only repository audits.
+- Documentation-only changes.
+- Reference library management.
+- Python virtual environment setup.
+- Development tool installation.
+- Non-runtime configuration changes.
+
+Requirements:
+
+- Verify only the affected files, tools, or environment.
+- Run relevant smoke tests when applicable.
+- Do not run Rust workspace checks, Clippy, or Cargo tests unless Rust code, Cargo configuration, or build behavior is affected.
+
+### Level 1 — Isolated Development Tooling
+
+Applies to standalone Python scripts and audiovisual analysis utilities that do not affect the Rust runtime.
+
+Requirements:
+
+- Run relevant Python syntax checks, unit tests, and functional smoke tests.
+- Verify generated artifacts.
+- Rust workspace verification is not required unless the task affects Rust integration or build behavior.
+
+### Level 2 — Rust Implementation
+
+Applies to changes in Rust source code, physics, combat, rendering, audio, CLI behavior, schemas, and Rust dependencies.
+
+During implementation:
+
+- Prefer crate-scoped cargo check, test, and Clippy.
+- Run targeted regression tests for the affected functionality.
+- Avoid repeating the full workspace gate after every minor edit.
+
+Before claiming task completion:
+
+- cargo fmt --all -- --check
+- cargo clippy --workspace --all-targets --all-features -- -D warnings
+- cargo test --workspace
+
+### Level 3 — Milestone Completion
+
+Before claiming completion of a Rust engine milestone:
+
+- Run the full workspace quality gate.
+- Run relevant integration and regression tests.
+- Verify deterministic state hashes where applicable.
+- Verify actual render and audio artifacts where applicable.
+- Update CHANGELOG.md.
+- Report all failures, blockers, and untested configurations.
+
+Never skip relevant verification, but never execute unrelated verification solely as a procedural ritual.
+
+Always report which verification level was selected and why.
+
 ## Boundaries
 
 ### ✅ Always (Run Autonomously)

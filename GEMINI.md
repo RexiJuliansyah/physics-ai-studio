@@ -5,7 +5,7 @@ Read and follow `AGENTS.md` as the primary engineering contract for this reposit
 ## Antigravity Session Workflow
 1. **Explore First:** Before editing code, inspect existing structs, traits, and tests in the target crate (`crates/sim-core`, `crates/sim-render`, or `crates/sim-studio`).
 2. **Plan Before Multi-File Edits:** For any task touching >2 files or adding a new prefab/weapon hook, present a concise implementation plan (files to change, test cases to add) and wait for approval.
-3. **Verify With Evidence:** Never report a task done without running the crate-scoped and workspace verification commands listed in `AGENTS.md`.
+3. **Verify With Evidence:** Follow the Task-Scoped Verification Policy (`Level 0`–`Level 3`) in `AGENTS.md` proportional to task scope, run the required checks for that level, and always report which verification level was selected and why.
 4. **Visual Verification:** For `sim-studio` UI changes, verify layout via Playwright MCP or ask for a screenshot attachment (`Ctrl+V`) when diagnosing rendering/alignment issues.
 
 ## Active MCP & Skill Routing
