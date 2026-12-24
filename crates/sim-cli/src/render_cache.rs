@@ -12,7 +12,7 @@ use std::{
 };
 
 /// Bump when changing renderer defaults, encoders, embedded artwork or fingerprint semantics.
-const RENDER_SCHEMA: u32 = 1;
+const RENDER_SCHEMA: u32 = 2;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -155,5 +155,18 @@ impl SegmentRenderFingerprint {
         }
         crate::tournament::replace_file_atomic(temporary, mp4)?;
         write_file_atomic(&self.metadata, self.hash.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_schema_version_is_v2_for_bt709_sar_and_shorts_margins() {
+        assert_eq!(
+            RENDER_SCHEMA, 2,
+            "RENDER_SCHEMA must be bumped to 2 after BT.709/SAR & 9:16 margin standardization"
+        );
     }
 }

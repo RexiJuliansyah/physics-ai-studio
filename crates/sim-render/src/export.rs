@@ -57,6 +57,9 @@ pub const DEFAULT_ANNOUNCER_DB: f32 = 0.0;
 const BGM_FADE_OUT_SECS: f64 = 1.2;
 /// Smooth master audio fade-out duration when an explicit short `--post-ko-secs` tail is used (`0.15 s`).
 pub const SHORT_TAIL_FADE_OUT_SECS: f64 = 0.15;
+/// Explicit `RGBA8` -> `YUV420p` BT.709 TV-range conversion, square-pixel `SAR 1:1`, and
+/// explicit frame-level BT.709 color params so FFmpeg 8 propagates all VUI fields into H.264 SPS & MP4.
+const VIDEO_COLOR_FILTER: &str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1:1,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
 
 static TEMP_WAV_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1503,9 +1506,9 @@ fn build_ffmpeg_command(
 
     let bgm_path = options.bgm_path.as_deref();
 
-    // Case A (no voice bank & no BGM): identical legacy pipeline for 100% backward compatibility.
+    // Case A (no voice bank & no BGM): legacy audio pipeline with standardized BT.709/SAR `-vf`.
     if announcer_wav.is_none() && bgm_path.is_none() {
-        configure_legacy_ffmpeg_args(&mut cmd, sfx_wav, &options.out_path);
+        configure_legacy_ffmpeg_args(&mut cmd, width, height, sfx_wav, &options.out_path);
         return cmd;
     }
 
@@ -1537,16 +1540,17 @@ fn build_ffmpeg_command(
     });
 
     let duration_secs = (total_frames as f64) / f64::from(fps.max(1));
-    let filter =
+    let audio_filter =
         build_automix_filter_complex(sfx_idx, announcer_idx, bgm_idx, duration_secs, options);
+    let filter = format!("[0:v]{VIDEO_COLOR_FILTER}[vout];{audio_filter}");
 
     cmd.arg("-filter_complex")
         .arg(filter)
         .arg("-map")
-        .arg("0:v:0")
+        .arg("[vout]")
         .arg("-map")
         .arg("[aout]");
-    append_video_encode_args(&mut cmd);
+    append_video_encode_args(&mut cmd, width, height);
     cmd.args(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"])
         .args(["-movflags", "+faststart", "-shortest"])
         .arg(&options.out_path);
@@ -1557,10 +1561,17 @@ fn build_ffmpeg_command(
     cmd
 }
 
-fn configure_legacy_ffmpeg_args(cmd: &mut Command, sfx_wav: Option<&Path>, out_path: &Path) {
+fn configure_legacy_ffmpeg_args(
+    cmd: &mut Command,
+    width: u32,
+    height: u32,
+    sfx_wav: Option<&Path>,
+    out_path: &Path,
+) {
     if let Some(wav_path) = sfx_wav {
         cmd.arg("-i").arg(wav_path);
-        append_video_encode_args(cmd);
+        cmd.args(["-vf", VIDEO_COLOR_FILTER]);
+        append_video_encode_args(cmd, width, height);
         cmd.args([
             "-c:a",
             "aac",
@@ -1576,7 +1587,8 @@ fn configure_legacy_ffmpeg_args(cmd: &mut Command, sfx_wav: Option<&Path>, out_p
         ])
         .arg(out_path);
     } else {
-        append_video_encode_args(cmd);
+        cmd.args(["-vf", VIDEO_COLOR_FILTER]);
+        append_video_encode_args(cmd, width, height);
         cmd.args(["-movflags", "+faststart"]).arg(out_path);
     }
     cmd.stdin(Stdio::piped())
@@ -1584,7 +1596,22 @@ fn configure_legacy_ffmpeg_args(cmd: &mut Command, sfx_wav: Option<&Path>, out_p
         .stderr(Stdio::piped());
 }
 
-fn append_video_encode_args(cmd: &mut Command) {
+fn aspect_flag_for_dimensions(width: u32, height: u32) -> String {
+    let w = u64::from(width);
+    let h = u64::from(height);
+    if w > 0 && h > 0 {
+        if w * 16 == h * 9 {
+            return String::from("9:16");
+        }
+        if w * 9 == h * 16 {
+            return String::from("16:9");
+        }
+    }
+    format!("{width}:{height}")
+}
+
+fn append_video_encode_args(cmd: &mut Command, width: u32, height: u32) {
+    let aspect = aspect_flag_for_dimensions(width, height);
     cmd.args([
         "-c:v",
         "libx264",
@@ -1598,6 +1625,16 @@ fn append_video_encode_args(cmd: &mut Command) {
         "high",
         "-level:v",
         "4.2",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-aspect",
+        &aspect,
         "-r",
         "60",
         "-fps_mode",
@@ -1659,16 +1696,17 @@ fn build_scene_ffmpeg_command(
     });
 
     let duration_secs = (total_frames as f64) / f64::from(fps.max(1));
-    let filter =
+    let audio_filter =
         build_scene_audio_filter(wav_idx, has_real_announcer, bgm_idx, duration_secs, audio);
+    let filter = format!("[0:v]{VIDEO_COLOR_FILTER}[vout];{audio_filter}");
 
     cmd.arg("-filter_complex")
         .arg(filter)
         .arg("-map")
-        .arg("0:v:0")
+        .arg("[vout]")
         .arg("-map")
         .arg("[aout]");
-    append_video_encode_args(&mut cmd);
+    append_video_encode_args(&mut cmd, width, height);
     cmd.args(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"])
         .args(["-movflags", "+faststart", "-shortest"])
         .arg(out_path);
@@ -2420,5 +2458,120 @@ mod tests {
 
         let _ = fs::remove_dir_all(&vdir);
         Ok(())
+    }
+
+    fn assert_common_vui_args(args: &[String], expected_aspect: &str, label: &str) {
+        let has_pair =
+            |key: &str, val: &str| -> bool { args.windows(2).any(|w| w[0] == key && w[1] == val) };
+        assert!(
+            has_pair("-aspect", expected_aspect),
+            "{label} must pass -aspect {expected_aspect}: {args:?}"
+        );
+        for (key, val) in [
+            ("-color_range", "tv"),
+            ("-colorspace", "bt709"),
+            ("-color_primaries", "bt709"),
+            ("-color_trc", "bt709"),
+        ] {
+            assert!(
+                has_pair(key, val),
+                "{label} missing VUI flag {key} {val}: {args:?}"
+            );
+        }
+        assert!(
+            !args.iter().any(|a| a == "-use_editlist"),
+            "{label} must preserve default MP4 edit list (elst): {args:?}"
+        );
+    }
+
+    #[test]
+    fn ffmpeg_commands_include_bt709_tv_range_sar_and_aspect_for_all_paths() {
+        let expected_vfilter = VIDEO_COLOR_FILTER;
+        assert!(
+            expected_vfilter
+                .starts_with("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1:1")
+        );
+        let has_pair = |args: &[String], key: &str, val: &str| -> bool {
+            args.windows(2).any(|w| w[0] == key && w[1] == val)
+        };
+
+        // 1. Case A (no voice bank / BGM): uses `-vf`, never `-filter_complex`, exact `-aspect 9:16` / `16:9`.
+        for (aspect, w, h, aspect_str) in [
+            (AspectRatio::Vertical9x16, 1080, 1920, "9:16"),
+            (AspectRatio::Widescreen16x9, 1920, 1080, "16:9"),
+        ] {
+            let opts = ExportOptions::new(aspect, PathBuf::from("out.mp4"));
+            for sfx in [Some(Path::new("sfx.wav")), None] {
+                let cmd = build_ffmpeg_command(w, h, 60, 60, sfx, None, &opts);
+                let args: Vec<String> = cmd
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                assert!(
+                    has_pair(&args, "-vf", expected_vfilter),
+                    "Case A ({aspect_str}, sfx={sfx:?}) must pass BT.709/SAR -vf: {args:?}"
+                );
+                assert!(!args.iter().any(|a| a == "-filter_complex"));
+                assert_common_vui_args(&args, aspect_str, "Case A");
+            }
+        }
+
+        // 2. Case B (auto-mix with BGM / announcer): puts video filter in `-filter_complex` & maps `[vout]`, no `-vf`.
+        for (aspect, w, h, aspect_str) in [
+            (AspectRatio::Vertical9x16, 1080, 1920, "9:16"),
+            (AspectRatio::Widescreen16x9, 1920, 1080, "16:9"),
+        ] {
+            let mut opts = ExportOptions::new(aspect, PathBuf::from("out.mp4"));
+            opts.bgm_path = Some(PathBuf::from("bgm.mp3"));
+            let cmd = build_ffmpeg_command(
+                w,
+                h,
+                60,
+                60,
+                Some(Path::new("sfx.wav")),
+                Some(Path::new("ann.wav")),
+                &opts,
+            );
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(!args.iter().any(|a| a == "-vf"));
+            let fc_pos = args
+                .iter()
+                .position(|a| a == "-filter_complex")
+                .expect("Case B must use -filter_complex");
+            assert!(
+                args[fc_pos + 1].contains(&format!("[0:v]{expected_vfilter}[vout]")),
+                "Case B filter_complex missing [vout] chain: {}",
+                args[fc_pos + 1]
+            );
+            assert!(has_pair(&args, "-map", "[vout]"));
+            assert_common_vui_args(&args, aspect_str, "Case B");
+        }
+
+        // 3. Scene export (`build_scene_ffmpeg_command`): puts video filter in `-filter_complex` & maps `[vout]`.
+        let scene_cmd = build_scene_ffmpeg_command(
+            1920,
+            1080,
+            60,
+            60,
+            Some(Path::new("silent.wav")),
+            false,
+            &SceneAudioOptions::default(),
+            Path::new("scene.mp4"),
+        );
+        let scene_args: Vec<String> = scene_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!scene_args.iter().any(|a| a == "-vf"));
+        let fc_pos = scene_args
+            .iter()
+            .position(|a| a == "-filter_complex")
+            .expect("Scene export must use -filter_complex");
+        assert!(scene_args[fc_pos + 1].contains(&format!("[0:v]{expected_vfilter}[vout]")));
+        assert!(has_pair(&scene_args, "-map", "[vout]"));
+        assert_common_vui_args(&scene_args, "16:9", "Scene");
     }
 }

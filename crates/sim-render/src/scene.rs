@@ -138,15 +138,15 @@ pub fn weapon_visual_half_thickness(
 }
 
 /// Two-line Ultimate banner `[width, height]` in the 9:16 Shorts layout.
-pub const ULTIMATE_BANNER_9X16_SIZE: [f32; 2] = [285.0, 60.0];
+pub const ULTIMATE_BANNER_9X16_SIZE: [f32; 2] = [268.0, 60.0];
 /// Two-line Ultimate banner `[width, height]` in the 16:9 widescreen layout.
 pub const ULTIMATE_BANNER_16X9_SIZE: [f32; 2] = [360.0, 42.0];
 /// Top edge of the 9:16 banner directly beneath the 172 px HUD cards.
 pub const ULTIMATE_BANNER_Y_9X16: f32 = 452.0;
 /// Top edge of the 16:9 banner directly beneath the 114 px top header.
 pub const ULTIMATE_BANNER_Y_16X9: f32 = 120.0;
-/// Outer horizontal HUD margin for the 9:16 Shorts layout.
-pub const SHORTS_HUD_MARGIN_X: f32 = 36.0;
+/// Outer horizontal HUD margin for the 9:16 Shorts layout (`52 px` / ~`4.8%` per side for 19.5:9–20:9 mobile center-crop safety).
+pub const SHORTS_HUD_MARGIN_X: f32 = 52.0;
 /// Gap between the two 9:16 HUD cards.
 pub const SHORTS_HUD_CARD_GAP: f32 = 24.0;
 /// Outer horizontal HUD padding for the 16:9 layout.
@@ -1044,8 +1044,15 @@ fn draw_hanging_banner_trim(
     }
 
     // Horizontal bronze mounting rod & golden spherical finials at top.
-    let rod_x = left - 14.0;
-    let rod_w = width + 28.0;
+    // Narrow 9:16 banners (`width <= 70 px`) use a compact rod overhang & finial so they sit
+    // cleanly inside the horizontal mobile safe margin while keeping 16:9 banners unchanged.
+    let (rod_overhang, finial_outer_r, finial_inner_r) = if width <= 70.0 {
+        (10.0_f32, 7.5_f32, 5.25_f32)
+    } else {
+        (14.0_f32, 10.0_f32, 7.0_f32)
+    };
+    let rod_x = left - rod_overhang;
+    let rod_w = width + rod_overhang * 2.0;
     let rod_y = top - 10.0;
     mesh.push_screen_rect(
         cam,
@@ -1058,8 +1065,8 @@ fn draw_hanging_banner_trim(
     mesh.push_screen_rect(cam, rod_x, rod_y, rod_w, 10.0, BRONZE_BORDER);
     mesh.push_screen_rect(cam, rod_x, rod_y + 1.5, rod_w, 3.0, GOLD_ACCENT);
     for fx in [rod_x, rod_x + rod_w] {
-        mesh.push_screen_circle(cam, [fx, rod_y + 5.0], 10.0, 14, PARCHMENT_SHADOW);
-        mesh.push_screen_circle(cam, [fx, rod_y + 5.0], 7.0, 14, GOLD_ACCENT);
+        mesh.push_screen_circle(cam, [fx, rod_y + 5.0], finial_outer_r, 14, PARCHMENT_SHADOW);
+        mesh.push_screen_circle(cam, [fx, rod_y + 5.0], finial_inner_r, 14, GOLD_ACCENT);
     }
 }
 
@@ -1135,15 +1142,15 @@ fn draw_shorts_colosseum_surroundings(
     let (left_banner_color, right_banner_color) =
         colosseum_side_team_colors(contestant_map, snapshot);
 
-    draw_shorts_slim_pillar(mesh, cam, 114.0, 534.0, 34.0, 134.0);
-    draw_shorts_slim_pillar(mesh, cam, w - 114.0 - 34.0, 534.0, 34.0, 134.0);
-    draw_hanging_banner(mesh, cam, 34.0, 542.0, 64.0, 180.0, left_banner_color);
+    draw_shorts_slim_pillar(mesh, cam, 118.0, 534.0, 32.0, 134.0);
+    draw_shorts_slim_pillar(mesh, cam, w - 118.0 - 32.0, 534.0, 32.0, 134.0);
+    draw_hanging_banner(mesh, cam, 50.0, 542.0, 56.0, 180.0, left_banner_color);
     draw_hanging_banner(
         mesh,
         cam,
-        w - 34.0 - 64.0,
+        w - 50.0 - 56.0,
         542.0,
-        64.0,
+        56.0,
         180.0,
         right_banner_color,
     );
@@ -1169,8 +1176,9 @@ fn draw_shorts_colosseum_surroundings(
     mesh.push_screen_rect(cam, 0.0, safe_y - 4.0, w, 4.0, PARCHMENT_SHADOW);
     mesh.push_screen_rect(cam, 0.0, safe_y - 3.0, w, 2.0, BRONZE_BORDER);
 
-    // 5. Outer bronze border & gold corner ornaments strictly above `y = 1498` (`y = 14..1494`).
-    let m = 14.0_f32;
+    // 5. Outer bronze border & gold corner ornaments strictly above `y = 1498` (`y = 26..1494`),
+    // inset 26 px from screen edges for 19.5:9–20:9 mobile center-crop headroom.
+    let m = 26.0_f32;
     let frame_bottom = safe_y - 4.0;
     let frame_w = w - m * 2.0;
     let frame_h = frame_bottom - m;
@@ -4809,7 +4817,7 @@ fn draw_raid_ko_banner(
         );
         let win_px = MeshBuilder::fit_screen_text_size(
             &win_text,
-            w - if is_vertical { 96.0 } else { 160.0 },
+            w - if is_vertical { 120.0 } else { 160.0 },
             if is_vertical { 5.0 } else { 4.6 },
         );
         mesh.push_screen_text_centered(
@@ -4844,10 +4852,10 @@ fn draw_raid_ko_banner(
 }
 
 /// Renders the `9:16` Boss Raid Shorts HUD (`1080x1920`):
-/// - Boss HP Bar (full width): `x = 36..=1044`, `y = 204..=372`
-/// - Boss Ult / Phase 2 Banner slot: `x = 36..=1044`, `y = 378..=432`
+/// - Boss HP Bar (full width): `x = 54..=1026`, `y = 210..=366` (outer rivets `48.5..=1031.5`)
+/// - Boss Ult / Phase 2 Banner slot: `x = 52..=1028`, `y = 378..=432`
 /// - Playable Arena: `y = 438..=1268`
-/// - Raider Squad strip (2–4 mini cards): `x = 36..=900`, `y = 1276..=1476`
+/// - Raider Squad strip (2–8 mini cards): `x = 52..=900`, `y = 1276..=1476`
 ///   (strictly clear of `YouTube` Shorts right buttons `x >= 910` and bottom safe zone `y >= 1498`).
 #[allow(
     clippy::too_many_lines,
@@ -4880,11 +4888,11 @@ fn draw_hud_raid_9x16(
         .to_ascii_uppercase();
     let alive_raiders = raiders.iter().filter(|r| !r.eliminated).count();
 
-    // 0. Optional top banner above Boss HP bar (`y = 156..=192`).
+    // 0. Optional top banner above Boss HP bar (`x = 52..=1028`, `y = 156..=190`).
     if let Some(raw_banner) = match_banner {
         let banner_text = crate::clean_display_title(raw_banner, "CHAMPION BOSS RAID");
-        let sx = 36.0_f32;
-        let sw = w - 72.0;
+        let sx = SHORTS_HUD_MARGIN_X;
+        let sw = w - SHORTS_HUD_MARGIN_X * 2.0;
         let sy = 156.0_f32;
         let sh = 34.0_f32;
         mesh.push_screen_rect(cam, sx - 2.0, sy - 2.0, sw + 4.0, sh + 4.0, GOLD_ACCENT);
@@ -4912,10 +4920,11 @@ fn draw_hud_raid_9x16(
         );
     }
 
-    // 1. Full-width Boss HP Card (`x = 36..=1044`, `y = 204..=372`, `w = 1008`, `h = 168`).
-    let card_x = 42.0_f32;
+    // 1. Full-width Boss HP Card (`x = 54..=1026`, `y = 210..=366`, `w = 972`, `h = 156`;
+    //    outer rivet ink sits at `48.5..=1031.5`, >= 48 px from screen edges).
+    let card_x = 54.0_f32;
     let card_y = 210.0_f32;
-    let card_w = 996.0_f32;
+    let card_w = w - card_x * 2.0;
     let card_h = 156.0_f32;
     if is_colosseum {
         draw_parchment_card_frame(
@@ -5126,10 +5135,10 @@ fn draw_hud_raid_9x16(
         );
     }
 
-    // 2. Boss Ult / Phase 2 / Squad Status Banner Slot (`x = 36..=1044`, `y = 378..=432`).
-    let slot_x = 36.0_f32;
+    // 2. Boss Ult / Phase 2 / Squad Status Banner Slot (`x = 52..=1028`, `y = 378..=432`).
+    let slot_x = SHORTS_HUD_MARGIN_X;
     let slot_y = 378.0_f32;
-    let slot_w = 1008.0_f32;
+    let slot_w = w - SHORTS_HUD_MARGIN_X * 2.0;
     let slot_h = 54.0_f32;
     let (slot_border, slot_bg, slot_text, slot_text_col) = if boss.ultimate_active_ticks > 0 {
         let (headline, effect) = resolve_active_ultimate_banner_lines(boss_cfg, snapshot, &boss.id);
@@ -5196,12 +5205,12 @@ fn draw_hud_raid_9x16(
         Some(ARENA_INK_OUTLINE),
     );
 
-    // 3. Raider Squad Mini-Cards (`x = 36..=900`, `y = 1276..=1476` — 100% Shorts safe-zone compliant!).
+    // 3. Raider Squad Mini-Cards (`x = 52..=900`, `y = 1276..=1476` — 100% Shorts safe-zone compliant!).
     //    - 1..=4 Raiders: single full-height row (`h = 200 px`, preserved bit-for-bit).
     //    - 5..=8 Raiders: 2 compact rows (`3+2` / `3+3` / `4+3` / `4+4`, `row_h = 97 px`, `row_gap = 6 px`).
     let raider_labels = compute_hud_raider_labels(&raiders, contestant_map);
     let r_count = raiders.len().max(1);
-    let strip_left = 36.0_f32;
+    let strip_left = SHORTS_HUD_MARGIN_X;
     let strip_right = 900.0_f32;
     let strip_w = strip_right - strip_left;
     let strip_top = 1276.0_f32;
@@ -5729,10 +5738,10 @@ fn draw_hud_shorts_9x16(
         );
     }
 
-    // 1. Matchup header (y = 204..=256), auto-scaled to fit cleanly within horizontal margins.
+    // 1. Matchup header (y = 204..=256), auto-scaled to fit cleanly within horizontal safe margins.
     let header_title = build_matchup_title(contestant_map, snapshot);
     let char_count = header_title.chars().count().max(1) as f32;
-    let max_title_w = w - 64.0;
+    let max_title_w = w - SHORTS_HUD_MARGIN_X * 2.0;
     let title_px = (max_title_w / (char_count * 6.0)).clamp(3.2, 6.2);
     let title_y = 204.0 + (52.0 - title_px * 7.0).max(0.0) * 0.5;
     if is_colosseum {
@@ -6227,7 +6236,7 @@ fn draw_hud_shorts_9x16(
                 },
                 Some(ARENA_INK_OUTLINE),
             );
-            let win_px = MeshBuilder::fit_screen_text_size(&win_text, w - 96.0, 5.2);
+            let win_px = MeshBuilder::fit_screen_text_size(&win_text, w - 120.0, 5.2);
             mesh.push_screen_text_centered(
                 cam,
                 &win_text,

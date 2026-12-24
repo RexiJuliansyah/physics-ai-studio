@@ -89,7 +89,7 @@ fn ffprobe_stream_entries(
             "-select_streams",
             selector,
             "-show_entries",
-            "stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,sample_rate,channels",
+            "stream=codec_type,codec_name,pix_fmt,width,height,sample_aspect_ratio,display_aspect_ratio,color_range,color_space,color_primaries,color_transfer,r_frame_rate,sample_rate,channels",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -229,6 +229,25 @@ fn custom_scene_without_bgm_or_voice_still_exports_concat_compatible_av_streams(
     assert_eq!(video.get("pix_fmt").map(String::as_str), Some("yuv420p"));
     assert_eq!(video.get("width").map(String::as_str), Some("1920"));
     assert_eq!(video.get("height").map(String::as_str), Some("1080"));
+    assert_eq!(video.get("pix_fmt").map(String::as_str), Some("yuv420p"));
+    assert_eq!(
+        video.get("sample_aspect_ratio").map(String::as_str),
+        Some("1:1")
+    );
+    assert_eq!(
+        video.get("display_aspect_ratio").map(String::as_str),
+        Some("16:9")
+    );
+    assert_eq!(video.get("color_range").map(String::as_str), Some("tv"));
+    assert_eq!(video.get("color_space").map(String::as_str), Some("bt709"));
+    assert_eq!(
+        video.get("color_primaries").map(String::as_str),
+        Some("bt709")
+    );
+    assert_eq!(
+        video.get("color_transfer").map(String::as_str),
+        Some("bt709")
+    );
     assert_eq!(video.get("r_frame_rate").map(String::as_str), Some("60/1"));
     assert_eq!(audio.get("codec_name").map(String::as_str), Some("aac"));
     assert_eq!(audio.get("sample_rate").map(String::as_str), Some("48000"));
@@ -282,6 +301,25 @@ fn concat_segments_joins_custom_scene_and_match_with_stream_copy()
 
     assert_eq!(video.get("width").map(String::as_str), Some("1920"));
     assert_eq!(video.get("height").map(String::as_str), Some("1080"));
+    assert_eq!(video.get("pix_fmt").map(String::as_str), Some("yuv420p"));
+    assert_eq!(
+        video.get("sample_aspect_ratio").map(String::as_str),
+        Some("1:1")
+    );
+    assert_eq!(
+        video.get("display_aspect_ratio").map(String::as_str),
+        Some("16:9")
+    );
+    assert_eq!(video.get("color_range").map(String::as_str), Some("tv"));
+    assert_eq!(video.get("color_space").map(String::as_str), Some("bt709"));
+    assert_eq!(
+        video.get("color_primaries").map(String::as_str),
+        Some("bt709")
+    );
+    assert_eq!(
+        video.get("color_transfer").map(String::as_str),
+        Some("bt709")
+    );
     assert_eq!(video.get("r_frame_rate").map(String::as_str), Some("60/1"));
     assert_eq!(audio.get("codec_name").map(String::as_str), Some("aac"));
     assert_eq!(audio.get("sample_rate").map(String::as_str), Some("48000"));
@@ -680,6 +718,25 @@ fn tournament_scene_exporters_produce_concat_compatible_16x9_mp4s()
     let audio_s = ffprobe_stream_entries(&final_mp4, "a:0")?;
     assert_eq!(video.get("width").map(String::as_str), Some("1920"));
     assert_eq!(video.get("height").map(String::as_str), Some("1080"));
+    assert_eq!(video.get("pix_fmt").map(String::as_str), Some("yuv420p"));
+    assert_eq!(
+        video.get("sample_aspect_ratio").map(String::as_str),
+        Some("1:1")
+    );
+    assert_eq!(
+        video.get("display_aspect_ratio").map(String::as_str),
+        Some("16:9")
+    );
+    assert_eq!(video.get("color_range").map(String::as_str), Some("tv"));
+    assert_eq!(video.get("color_space").map(String::as_str), Some("bt709"));
+    assert_eq!(
+        video.get("color_primaries").map(String::as_str),
+        Some("bt709")
+    );
+    assert_eq!(
+        video.get("color_transfer").map(String::as_str),
+        Some("bt709")
+    );
     assert_eq!(video.get("r_frame_rate").map(String::as_str), Some("60/1"));
     assert_eq!(audio_s.get("codec_name").map(String::as_str), Some("aac"));
     assert_eq!(
@@ -1371,6 +1428,25 @@ fn shorts_vertical_9x16_export_has_zero_av_drift_with_fight_immediate_and_sidech
     assert_eq!(video.get("codec_name").map(String::as_str), Some("h264"));
     assert_eq!(video.get("width").map(String::as_str), Some("1080"));
     assert_eq!(video.get("height").map(String::as_str), Some("1920"));
+    assert_eq!(video.get("pix_fmt").map(String::as_str), Some("yuv420p"));
+    assert_eq!(
+        video.get("sample_aspect_ratio").map(String::as_str),
+        Some("1:1")
+    );
+    assert_eq!(
+        video.get("display_aspect_ratio").map(String::as_str),
+        Some("9:16")
+    );
+    assert_eq!(video.get("color_range").map(String::as_str), Some("tv"));
+    assert_eq!(video.get("color_space").map(String::as_str), Some("bt709"));
+    assert_eq!(
+        video.get("color_primaries").map(String::as_str),
+        Some("bt709")
+    );
+    assert_eq!(
+        video.get("color_transfer").map(String::as_str),
+        Some("bt709")
+    );
     assert_eq!(video.get("r_frame_rate").map(String::as_str), Some("60/1"));
     assert_eq!(audio.get("codec_name").map(String::as_str), Some("aac"));
     assert_eq!(audio.get("sample_rate").map(String::as_str), Some("48000"));
@@ -1382,6 +1458,63 @@ fn shorts_vertical_9x16_export_has_zero_av_drift_with_fight_immediate_and_sidech
     assert!(
         drift_ms < 0.001,
         "expected 0.000 ms A/V drift, got {drift_ms:.4} ms (v={video_dur:.6}s, a={audio_dur:.6}s)"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn shorts_9x16_case_a_mp4_has_bt709_tv_sar_1_1_and_9x16_dar()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("shorts_case_a_vui")?;
+    let out_mp4 = dir.join("shorts_case_a.mp4");
+
+    let config = build_duel_match_with_arena(
+        48_243,
+        "executioner_axe",
+        "primal_spear",
+        ArenaPreset::ChamferedSquare,
+    )?;
+    let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, out_mp4.clone());
+    opts.max_ticks = Some(30);
+    opts.post_ko_ticks = 0;
+
+    let summary = export_match_to_mp4(&config, 48_243, &opts)?;
+    assert_eq!(summary.width, 1080);
+    assert_eq!(summary.height, 1920);
+
+    let video = ffprobe_stream_entries(&out_mp4, "v:0")?;
+    assert_eq!(video.get("codec_name").map(String::as_str), Some("h264"));
+    assert_eq!(video.get("width").map(String::as_str), Some("1080"));
+    assert_eq!(video.get("height").map(String::as_str), Some("1920"));
+    assert_eq!(video.get("pix_fmt").map(String::as_str), Some("yuv420p"));
+    assert_eq!(
+        video.get("sample_aspect_ratio").map(String::as_str),
+        Some("1:1")
+    );
+    assert_eq!(
+        video.get("display_aspect_ratio").map(String::as_str),
+        Some("9:16")
+    );
+    assert_eq!(video.get("color_range").map(String::as_str), Some("tv"));
+    assert_eq!(video.get("color_space").map(String::as_str), Some("bt709"));
+    assert_eq!(
+        video.get("color_primaries").map(String::as_str),
+        Some("bt709")
+    );
+    assert_eq!(
+        video.get("color_transfer").map(String::as_str),
+        Some("bt709")
+    );
+    assert_eq!(video.get("r_frame_rate").map(String::as_str), Some("60/1"));
+
+    let video_dur = ffprobe_stream_duration(&out_mp4, "v:0")?;
+    let audio_dur = ffprobe_stream_duration(&out_mp4, "a:0")?;
+    let drift_ms = (video_dur - audio_dur).abs() * 1000.0;
+    assert!(
+        drift_ms < 50.0,
+        "Case A 9:16 A/V drift must stay tightly bounded, got {drift_ms:.2} ms"
     );
 
     let _ = fs::remove_dir_all(&dir);

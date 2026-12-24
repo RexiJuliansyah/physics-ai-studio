@@ -459,7 +459,11 @@ fn hud_passive_baseline_starts_at_1x_and_zero_bonus_then_scales_cleanly()
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn ultimate_hud_bar_hidden_when_off_visible_when_on_and_safe_zone_stays_clean()
 -> Result<(), Box<dyn std::error::Error>> {
     use sim_core::SimEvent;
@@ -576,10 +580,29 @@ fn ultimate_hud_bar_hidden_when_off_visible_when_on_and_safe_zone_stays_clean()
         }
         count
     };
-    let off_left_strip = count_non_backdrop(&rgba_off, 36, 321, 452, 512);
-    let off_right_strip = count_non_backdrop(&rgba_off, 759, 1044, 452, 512);
-    let boss_left_strip = count_non_backdrop(&rgba_boss, 36, 321, 452, 512);
-    let boss_right_strip = count_non_backdrop(&rgba_boss, 759, 1044, 452, 512);
+    let cam_9x16 = Camera2D::fit_arena(render_9x16, &cfg_boss.arena);
+    let card_w_9x16 =
+        (f32::from(u16::try_from(width)?) - SHORTS_HUD_MARGIN_X * 2.0 - SHORTS_HUD_CARD_GAP) * 0.5;
+    let left_banner = ultimate_banner_rect(cam_9x16, SHORTS_HUD_MARGIN_X, card_w_9x16, 0, 2);
+    let right_banner = ultimate_banner_rect(
+        cam_9x16,
+        SHORTS_HUD_MARGIN_X + card_w_9x16 + SHORTS_HUD_CARD_GAP,
+        card_w_9x16,
+        1,
+        2,
+    );
+    let (lx0, lx1) = (
+        left_banner.x as usize,
+        (left_banner.x + left_banner.w) as usize,
+    );
+    let (rx0, rx1) = (
+        right_banner.x as usize,
+        (right_banner.x + right_banner.w) as usize,
+    );
+    let off_left_strip = count_non_backdrop(&rgba_off, lx0, lx1, 452, 512);
+    let off_right_strip = count_non_backdrop(&rgba_off, rx0, rx1, 452, 512);
+    let boss_left_strip = count_non_backdrop(&rgba_boss, lx0, lx1, 452, 512);
+    let boss_right_strip = count_non_backdrop(&rgba_boss, rx0, rx1, 452, 512);
     assert_eq!(
         off_left_strip + off_right_strip,
         0,
@@ -594,9 +617,8 @@ fn ultimate_hud_bar_hidden_when_off_visible_when_on_and_safe_zone_stays_clean()
         "Boss Mode challenger card (OFF) on the right must hide its two-line ultimate banner"
     );
     // Verify clean dark-slate clearance band directly under the banner's outer gold frame
-    // (`y = 515`) and above the circular arena rim's top-left arc (first reaches x < 321 at
-    // `y = 533` under max camera shake).
-    let gap_under_left_strip = count_non_backdrop(&rgba_boss, 36, 321, 516, 528);
+    // (`y = 515`) and above the circular arena rim's top-left arc under max camera shake.
+    let gap_under_left_strip = count_non_backdrop(&rgba_boss, lx0, lx1, 516, 528);
     assert_eq!(
         gap_under_left_strip, 0,
         "expected clean dark gap between two-line ultimate banner and circular arena rim"
@@ -2484,10 +2506,11 @@ fn colosseum_kurok2d_hud_uses_warm_parchment_dividers_and_keeps_clearance_in_9x1
     );
 
     // Ultimate sub-cards use warm aged parchment (zero pure white) and never spill below y = 512.
+    let left_sub = ultimate_banner_rect(cam9, SHORTS_HUD_MARGIN_X, card_w, 0, 2);
     let mut sub_parchment = 0_usize;
     let mut sub_white = 0_usize;
     for y in 454..510_usize {
-        for x in 38..319_usize {
+        for x in ((left_sub.x + 2.0) as usize)..((left_sub.x + left_sub.w - 2.0) as usize) {
             let c = px9(x, y);
             if is_warm_parchment(c) {
                 sub_parchment += 1;
@@ -2745,6 +2768,232 @@ fn arena_floor_renders_zero_x_hit_marks_after_impacts_in_1v1_and_boss_raid()
             diff_pixels, 0,
             "{label}: expected 0 residual X hit mark pixels on arena floor after impacts, found {diff_pixels}"
         );
+    }
+
+    Ok(())
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn shorts_9x16_hud_and_colosseum_edge_elements_respect_horizontal_safe_margin()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_render::HookCalloutOverlay;
+
+    const {
+        assert!(SHORTS_HUD_MARGIN_X >= 48.0);
+    }
+
+    // 1. 1v1 Tournament Short (Dark theme for exact backdrop leak detection):
+    //    Top banner, matchup title, fighter HUD cards (including rivets/shadows), ultimate banners,
+    //    and bottom stats plaque must keep x < 44 and x >= 1036 100% clean.
+    let mut cfg = build_duel_match(48_243, "executioner_axe", "primal_spear")?;
+    cfg.rules.ultimates_enabled = true;
+    let world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = world.snapshot();
+    for body in &mut snap.bodies {
+        body.ultimate_enabled = true;
+        body.ultimate_active_ticks = 90;
+        body.ultimate_duration_ticks = 180;
+    }
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snap, &cfg.contestants);
+
+    let cfg_dark = RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Dark);
+    let (width_px, _height_px) = cfg_dark.dimensions();
+    let stride = usize::try_from(width_px)?;
+    let cam = Camera2D::fit_arena(cfg_dark, &cfg.arena);
+    let card_w = (width_px as f32 - SHORTS_HUD_MARGIN_X * 2.0 - SHORTS_HUD_CARD_GAP) * 0.5;
+    let left_ult = ultimate_banner_rect(cam, SHORTS_HUD_MARGIN_X, card_w, 0, 2);
+    let right_ult = ultimate_banner_rect(
+        cam,
+        SHORTS_HUD_MARGIN_X + card_w + SHORTS_HUD_CARD_GAP,
+        card_w,
+        1,
+        2,
+    );
+    assert!(
+        left_ult.x >= 48.0 && right_ult.x + right_ult.w <= (width_px as f32) - 48.0,
+        "9:16 ultimate banners must stay within >= 48 px horizontal margin (L={}, R_end={})",
+        left_ult.x,
+        right_ult.x + right_ult.w
+    );
+
+    let mut r_dark = OffscreenRenderer::try_new(cfg_dark)?;
+    let rgba_dark = r_dark
+        .render_frame_with_overlays(
+            &cfg.arena,
+            &cfg.contestants,
+            &snap,
+            &fx,
+            Some("SEASON 2: 8-WEAPON COLOSSEUM TOURNAMENT  |  SEMIFINAL 2"),
+            Some(HookCalloutOverlay {
+                text: "PICK YOUR WINNER!",
+                output_t_secs: 0.0,
+                duration_secs: 1.5,
+            }),
+        )?
+        .to_vec();
+    let (bg_r, bg_g, bg_b) = (rgba_dark[0], rgba_dark[1], rgba_dark[2]);
+    let is_bg = |px: usize, py: usize| -> bool {
+        let idx = (py * stride + px) * 4;
+        rgba_dark[idx] == bg_r && rgba_dark[idx + 1] == bg_g && rgba_dark[idx + 2] == bg_b
+    };
+
+    for (band_name, y0, y1) in [
+        (
+            "top banner + title + HUD cards + ult banners",
+            140_usize,
+            520_usize,
+        ),
+        ("bottom stats plaque", 1390_usize, 1498_usize),
+    ] {
+        for py in y0..y1 {
+            for px in 0..44_usize {
+                assert!(
+                    is_bg(px, py),
+                    "1v1 9:16 {band_name} leaked into left <44px safe margin at ({px}, {py})"
+                );
+            }
+            for px in (stride - 44)..stride {
+                assert!(
+                    is_bg(px, py),
+                    "1v1 9:16 {band_name} leaked into right <44px safe margin at ({px}, {py})"
+                );
+            }
+        }
+    }
+
+    // 2. Colosseum theme 9:16: verify outer bronze frame sits inside x >= 24 (not at x = 14)
+    //    and hanging banner finials stay inside x >= 28 (not at x = 10).
+    let cfg_col = RenderConfig::new(AspectRatio::Vertical9x16).with_theme(RenderTheme::Colosseum);
+    let mut r_col = OffscreenRenderer::try_new(cfg_col)?;
+    let rgba_col = r_col
+        .render_frame_with_banner(
+            &cfg.arena,
+            &cfg.contestants,
+            &snap,
+            &fx,
+            Some("SEASON 2: 8-WEAPON COLOSSEUM TOURNAMENT  |  SEMIFINAL 2"),
+        )?
+        .to_vec();
+    let is_gold_or_bronze = |px: usize, py: usize| -> bool {
+        let idx = (py * stride + px) * 4;
+        let (red, green, blue) = (rgba_col[idx], rgba_col[idx + 1], rgba_col[idx + 2]);
+        red >= 175 && green >= 130 && blue <= 95
+    };
+    for px in 0..24_usize {
+        assert!(
+            !is_gold_or_bronze(px, 100),
+            "Colosseum outer bronze frame must stay >= 24 px from left edge, found gold/bronze at x={px}"
+        );
+        assert!(
+            !is_gold_or_bronze(stride - 1 - px, 100),
+            "Colosseum outer bronze frame must stay >= 24 px from right edge, found gold/bronze at x={}",
+            stride - 1 - px
+        );
+    }
+    // Check hanging banner rod finials at y=537 (rod_y + 5.0 = 542 - 10 + 5 = 537):
+    // must be strictly clear of x=0..28 and x=1052..1080.
+    let is_bright_gold_finial = |px: usize, py: usize| -> bool {
+        let idx = (py * stride + px) * 4;
+        let (red, green, blue) = (rgba_col[idx], rgba_col[idx + 1], rgba_col[idx + 2]);
+        red >= 205 && green >= 165 && blue <= 90
+    };
+    for px in 0..28_usize {
+        assert!(
+            !is_bright_gold_finial(px, 537),
+            "Hanging banner left finial must stay >= 28 px from left edge, found gold at x={px}"
+        );
+        assert!(
+            !is_bright_gold_finial(stride - 1 - px, 537),
+            "Hanging banner right finial must stay >= 28 px from right edge, found gold at x={}",
+            stride - 1 - px
+        );
+    }
+
+    // 3. Boss Raid 9:16 (Dark theme): Boss Card, Ult Slot, and Raider strip left edge stay >= 44 px,
+    //    while Raider strip right edge stays <= 900 px (clear of YouTube Shorts right buttons).
+    let raid_cfg = sim_core::BossRaidConfig {
+        title: String::from("Safe Margin Raid"),
+        raid_seed: 2026,
+        boss_weapon_id: String::from("executioner_axe"),
+        boss_base_overrides: sim_core::FighterOverride::default(),
+        raider_base_overrides: sim_core::FighterOverride::default(),
+        carry_over: sim_core::RaidCarryOverMode::ResetPerWave,
+        ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Signature,
+        physics: sim_core::PhysicsProfile::Bouncy,
+        arena: sim_core::ArenaPreset::ChamferedSquare,
+        waves: vec![sim_core::RaidWaveConfig {
+            label: String::from("W1"),
+            raider_weapon_ids: vec![
+                String::from("demon_katana"),
+                String::from("primal_spear"),
+                String::from("aegis_shield"),
+                String::from("colosseum_gladius"),
+                String::from("dragon_slayer"),
+            ],
+            arena_scale: Some(1.0),
+            boss_overrides: None,
+            raider_overrides: None,
+            ..sim_core::RaidWaveConfig::default()
+        }],
+        seed_hunt: sim_core::SeedHuntParams::default(),
+        seed_overrides: std::collections::BTreeMap::new(),
+    };
+    let raid_match = sim_core::build_raid_wave_match(&raid_cfg, 0, 81_132, None, None)?;
+    let raid_world = SimulationWorld::try_new(&raid_match)?;
+    let raid_snap = raid_world.snapshot();
+    let mut raid_fx = FxState::default();
+    raid_fx.update_with_contestants(&raid_snap, &raid_match.contestants);
+    let rgba_raid = r_dark
+        .render_frame_with_banner(
+            &raid_match.arena,
+            &raid_match.contestants,
+            &raid_snap,
+            &raid_fx,
+            Some("CHAMPION BOSS RAID  |  WAVE 6"),
+        )?
+        .to_vec();
+    let (raid_bg_r, raid_bg_g, raid_bg_b) = (rgba_raid[0], rgba_raid[1], rgba_raid[2]);
+    let is_raid_backdrop = |px: usize, py: usize| -> bool {
+        let idx = (py * stride + px) * 4;
+        rgba_raid[idx] == raid_bg_r
+            && rgba_raid[idx + 1] == raid_bg_g
+            && rgba_raid[idx + 2] == raid_bg_b
+    };
+    for py in 140..440_usize {
+        for px in 0..44_usize {
+            assert!(
+                is_raid_backdrop(px, py),
+                "Boss Raid 9:16 top HUD leaked into left <44px safe margin at ({px}, {py})"
+            );
+        }
+        for px in (stride - 44)..stride {
+            assert!(
+                is_raid_backdrop(px, py),
+                "Boss Raid 9:16 top HUD leaked into right <44px safe margin at ({px}, {py})"
+            );
+        }
+    }
+    for py in 1270..1498_usize {
+        for px in 0..44_usize {
+            assert!(
+                is_raid_backdrop(px, py),
+                "Boss Raid 9:16 Raider strip leaked into left <44px safe margin at ({px}, {py})"
+            );
+        }
+        for px in 902..stride {
+            assert!(
+                is_raid_backdrop(px, py),
+                "Boss Raid 9:16 Raider strip leaked past x=900 right Shorts safe zone at ({px}, {py})"
+            );
+        }
     }
 
     Ok(())
