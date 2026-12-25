@@ -18,11 +18,16 @@ use sim_core::{
     starter_weapon_catalog,
 };
 
+use crate::audio_diag::{
+    AudioBatchContext, AudioBusKind, AudioEventDetail, AudioMixObserver, CooldownRejection,
+    EmittedVoiceDetail, EventAudioOutcome, VoiceOrigin,
+};
+use crate::capture::AudioBatchKind;
 use crate::error::RenderError;
 use crate::hitstop::HitstopTier;
 use crate::procedural_sfx::{
-    Ducker, EventCooldown, MasterBus, ParryCombo, SfxKind, SfxParams, db_to_gain, event_seed,
-    impact_sfx_for, synthesize,
+    Ducker, EventCooldown, MasterBus, MicroVariation, ParryCombo, SfxKind, SfxParams, SfxRng,
+    db_to_gain, event_seed, impact_sfx_for, synthesize, synthesize_with_components,
 };
 
 /// Output audio sample rate in Hz (`48_000 / 60 = 800` exact samples per video frame).
@@ -185,6 +190,15 @@ enum Bus {
     Ultimate,
 }
 
+impl Bus {
+    const fn to_diag(self) -> AudioBusKind {
+        match self {
+            Self::Sfx => AudioBusKind::Sfx,
+            Self::Ultimate => AudioBusKind::Ultimate,
+        }
+    }
+}
+
 /// One scheduled procedural voice.
 #[derive(Debug, Clone, Copy)]
 struct Voice {
@@ -194,6 +208,7 @@ struct Voice {
     pan: f32,
     seed: u64,
     bus: Bus,
+    parry_combo_stacks: Option<u32>,
 }
 
 /// Deterministic offline stereo audio buffer synchronized to 60 FPS video frames.
@@ -212,6 +227,8 @@ pub struct AudioTrack {
     combo: ParryCombo,
     cooldown: EventCooldown,
     ducker: Ducker,
+    tail_fade_samples: usize,
+    next_voice_ordinal: u64,
 }
 
 impl AudioTrack {
@@ -245,6 +262,8 @@ impl AudioTrack {
             combo: ParryCombo::default(),
             cooldown: EventCooldown::default(),
             ducker: Ducker::default(),
+            tail_fade_samples: 0,
+            next_voice_ordinal: 0,
         }
     }
 
@@ -291,6 +310,74 @@ impl AudioTrack {
         &self.samples
     }
 
+    /// Returns the raw (un-ducked) regular SFX bus (`[L, R, ...]`).
+    #[must_use]
+    pub fn sfx_bus_raw(&self) -> &[f32] {
+        &self.sfx_bus
+    }
+
+    /// Returns the Ultimate bus (`[L, R, ...]`, never ducked).
+    #[must_use]
+    pub fn ult_bus(&self) -> &[f32] {
+        &self.ult_bus
+    }
+
+    /// Returns all registered ultimate ducking window start positions in stereo sample frames.
+    #[must_use]
+    pub fn duck_starts(&self) -> &[usize] {
+        self.ducker.starts()
+    }
+
+    /// Evaluates the linear ducking gain applied to regular SFX at stereo sample `sample_frame`.
+    #[must_use]
+    pub fn duck_gain_at(&self, sample_frame: usize) -> f32 {
+        self.ducker.gain_at(sample_frame)
+    }
+
+    /// Returns the mono `f32` ducking envelope across stereo frames `start_sample..end_sample`.
+    #[must_use]
+    pub fn duck_envelope_slice(&self, start_sample: usize, end_sample: usize) -> Vec<f32> {
+        let clamped_end = end_sample.min(self.total_frames);
+        let clamped_start = start_sample.min(clamped_end);
+        (clamped_start..clamped_end)
+            .map(|pos| self.ducker.gain_at(pos))
+            .collect()
+    }
+
+    /// Computes the post-ducking regular SFX bus (`sfx_bus_raw * duck_gain_at(pos)`).
+    #[must_use]
+    pub fn sfx_bus_ducked(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.sfx_bus.len());
+        for (pos, &[l, r]) in self.sfx_bus.as_chunks::<2>().0.iter().enumerate() {
+            let duck = self.ducker.gain_at(pos);
+            out.push(l * duck);
+            out.push(r * duck);
+        }
+        out
+    }
+
+    /// Returns the tail fade-out length applied via [`Self::apply_tail_fade_out`] (`0` if none).
+    #[must_use]
+    pub const fn tail_fade_samples(&self) -> usize {
+        self.tail_fade_samples
+    }
+
+    /// Evaluates the exact linear Case A tail fade-out gain applied at stereo `sample_frame`.
+    #[must_use]
+    pub fn tail_fade_gain_at(&self, sample_frame: usize) -> f32 {
+        let len = self.tail_fade_samples.min(self.total_frames);
+        if len == 0 {
+            return 1.0;
+        }
+        let start_frame = self.total_frames - len;
+        if sample_frame < start_frame || sample_frame >= self.total_frames {
+            return 1.0;
+        }
+        let idx = sample_frame - start_frame;
+        let remaining = len.saturating_sub(idx + 1) as f32;
+        (remaining / len as f32).clamp(0.0, 1.0)
+    }
+
     /// Returns the mastered samples (60 Hz HPF + soft clip, peak `<= -1.0 dBFS`).
     #[must_use]
     pub fn mastered_samples(&self) -> Vec<f32> {
@@ -316,9 +403,23 @@ impl AudioTrack {
         arena_half_width: f32,
         tier: HitstopTier,
     ) {
-        self.mix_frame_events_inner(frame_index, events, arena_half_width, tier, None);
+        self.mix_frame_events_inner(
+            &AudioBatchContext {
+                source_index: frame_index,
+                mixer_batch_ordinal: 0,
+                batch_kind: AudioBatchKind::All,
+                output_frame: frame_index,
+                arena_half_width,
+                tier,
+            },
+            events,
+            &[],
+            None,
+            &mut None,
+        );
     }
 
+    #[cfg(test)]
     pub(crate) fn mix_frame_events_observed(
         &mut self,
         frame_index: u64,
@@ -327,17 +428,59 @@ impl AudioTrack {
         tier: HitstopTier,
         callback: &mut dyn FnMut(usize, usize),
     ) {
-        self.mix_frame_events_inner(frame_index, events, arena_half_width, tier, Some(callback));
+        self.mix_frame_events_inner(
+            &AudioBatchContext {
+                source_index: frame_index,
+                mixer_batch_ordinal: 0,
+                batch_kind: AudioBatchKind::All,
+                output_frame: frame_index,
+                arena_half_width,
+                tier,
+            },
+            events,
+            &[],
+            Some(callback),
+            &mut None,
+        );
     }
 
+    /// Mixes one production batch identically to [`Self::mix_frame_events_with_tier`] while
+    /// forwarding exact routing, suppression, voice, and optional in-pass component observations
+    /// to `observer`.
+    pub fn mix_frame_events_detailed(
+        &mut self,
+        ctx: &AudioBatchContext,
+        events: &[SimEvent],
+        original_ordinals: &[usize],
+        observer: &mut dyn AudioMixObserver,
+    ) {
+        let mut diag = Some(observer);
+        self.mix_frame_events_inner(ctx, events, original_ordinals, None, &mut diag);
+    }
+
+    pub(crate) fn mix_frame_events_capture_and_diag(
+        &mut self,
+        ctx: &AudioBatchContext,
+        events: &[SimEvent],
+        original_ordinals: &[usize],
+        capture_cb: Option<&mut dyn FnMut(usize, usize)>,
+        diag: &mut Option<&mut dyn AudioMixObserver>,
+    ) {
+        self.mix_frame_events_inner(ctx, events, original_ordinals, capture_cb, diag);
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn mix_frame_events_inner(
         &mut self,
-        frame_index: u64,
+        ctx: &AudioBatchContext,
         events: &[SimEvent],
-        arena_half_width: f32,
-        tier: HitstopTier,
+        original_ordinals: &[usize],
         mut callback: Option<&mut dyn FnMut(usize, usize)>,
+        diag: &mut Option<&mut dyn AudioMixObserver>,
     ) {
+        let frame_index = ctx.output_frame;
+        let arena_half_width = ctx.arena_half_width;
+        let tier = ctx.tier;
         let start = usize::try_from(frame_index)
             .unwrap_or(usize::MAX)
             .saturating_mul(SAMPLES_PER_TICK);
@@ -363,15 +506,42 @@ impl AudioTrack {
         for (event_id, event) in events.iter().enumerate() {
             let seed = event_seed(self.match_seed, frame_index, event_id as u64);
             let mut voices: Vec<Voice> = Vec::with_capacity(3);
-            self.voices_for_event(event, start, seed, inv_half_w, tier, &mut voices);
+            let outcome = self.voices_for_event(event, start, seed, inv_half_w, tier, &mut voices);
             if let Some(callback) = callback.as_mut() {
                 callback(event_id, voices.len());
+            }
+            let original_event_ordinal =
+                original_ordinals.get(event_id).copied().unwrap_or(event_id);
+            if let Some(obs) = diag.as_deref_mut() {
+                obs.on_event(&AudioEventDetail {
+                    source_index: ctx.source_index,
+                    original_event_ordinal,
+                    mixer_batch_ordinal: ctx.mixer_batch_ordinal,
+                    ordinal_in_batch: event_id,
+                    batch_kind: ctx.batch_kind,
+                    output_frame: frame_index,
+                    sample_frame_offset: start,
+                    hitstop_tier: tier,
+                    event_seed: seed,
+                    outcome,
+                });
             }
             if voices.iter().any(|v| v.kind == SfxKind::ImpactPunch) {
                 punch_emitted = true;
             }
             for voice in voices {
-                self.play(start, voice);
+                self.play(
+                    start,
+                    voice,
+                    diag,
+                    PlayVoiceMeta {
+                        origin: VoiceOrigin::Event,
+                        ctx: *ctx,
+                        original_event_ordinal: Some(original_event_ordinal),
+                        ordinal_in_batch: Some(event_id),
+                        event_seed: seed,
+                    },
+                );
             }
         }
 
@@ -403,6 +573,15 @@ impl AudioTrack {
                     pan,
                     seed,
                     bus: Bus::Sfx,
+                    parry_combo_stacks: None,
+                },
+                diag,
+                PlayVoiceMeta {
+                    origin: VoiceOrigin::FallbackKoPunch,
+                    ctx: *ctx,
+                    original_event_ordinal: None,
+                    ordinal_in_batch: None,
+                    event_seed: seed,
                 },
             );
         }
@@ -417,7 +596,7 @@ impl AudioTrack {
         inv_half_w: f32,
         tier: HitstopTier,
         out: &mut Vec<Voice>,
-    ) {
+    ) -> EventAudioOutcome {
         let pan_of = |p: [f32; 2], limit: f32| sanitize(p[0] * inv_half_w).clamp(-limit, limit);
         let sfx = |kind, gain, pan| Voice {
             kind,
@@ -426,6 +605,7 @@ impl AudioTrack {
             pan,
             seed,
             bus: Bus::Sfx,
+            parry_combo_stacks: None,
         };
         match event {
             SimEvent::Parry {
@@ -436,10 +616,11 @@ impl AudioTrack {
                 ..
             } => {
                 let source = format!("{first_id}|{second_id}");
-                if !self.allow_event(SfxKind::Parry, &source, start) {
-                    return;
+                if let Err(rej) = self.allow_event_detailed(SfxKind::Parry, &source, start) {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
                 }
                 let pitch = self.combo.register(start);
+                let stacks = self.combo.stacks();
                 let pan = pan_of(*position, 0.75);
                 let gain = (sanitize(*impact_speed) / 25.0).clamp(0.0, 0.35) + 0.5;
                 out.push(Voice {
@@ -447,6 +628,7 @@ impl AudioTrack {
                         pitch,
                         intensity: 0.0,
                     },
+                    parry_combo_stacks: Some(stacks),
                     ..sfx(SfxKind::Parry, gain, pan)
                 });
                 let shield_involved = [first_id, second_id]
@@ -458,6 +640,9 @@ impl AudioTrack {
                         ..sfx(SfxKind::ShieldBlock, gain * SHIELD_PARRY_LAYER_GAIN, pan)
                     });
                 }
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
+                }
             }
             SimEvent::Impact {
                 attacker_id,
@@ -467,8 +652,8 @@ impl AudioTrack {
             } => {
                 let archetype = self.archetype(attacker_id);
                 let kind = impact_sfx_for(archetype);
-                if !self.allow_event(kind, attacker_id, start) {
-                    return;
+                if let Err(rej) = self.allow_event_detailed(kind, attacker_id, start) {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
                 }
                 let damage = sanitize(*damage).max(0.0);
                 let pan = pan_of(*position, 0.75);
@@ -503,6 +688,9 @@ impl AudioTrack {
                     },
                     ..sfx(SfxKind::ImpactPunch, punch_gain, pan * 0.7)
                 });
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
+                }
             }
             SimEvent::WallBounce {
                 runner_id,
@@ -512,28 +700,44 @@ impl AudioTrack {
             } => {
                 let bounce_speed = sanitize(*speed);
                 if bounce_speed < 1.5 {
-                    return;
+                    return EventAudioOutcome::BelowThreshold {
+                        metric: "wall_bounce_speed",
+                        value: bounce_speed,
+                        threshold: 1.5,
+                    };
                 }
                 match self.physics {
                     PhysicsProfile::Bouncy => {
-                        if self.allow_event(SfxKind::WallClack, runner_id, start) {
-                            const BOUNCY_CLACK_MIN_SPEED: f32 = 7.0;
-                            const BOUNCY_CLACK_SPAN: f32 = 13.5 - BOUNCY_CLACK_MIN_SPEED;
-                            let intensity = ((bounce_speed - BOUNCY_CLACK_MIN_SPEED)
-                                / BOUNCY_CLACK_SPAN)
-                                .clamp(0.0, 1.0);
-                            let pitch = intensity.mul_add(0.43, 0.85);
-                            let gain = intensity.mul_add(0.16, 0.08);
-                            out.push(Voice {
-                                params: SfxParams { pitch, intensity },
-                                ..sfx(SfxKind::WallClack, gain, pan_of(*position, 0.75))
-                            });
+                        const BOUNCY_CLACK_MIN_SPEED: f32 = 7.0;
+                        const BOUNCY_CLACK_SPAN: f32 = 13.5 - BOUNCY_CLACK_MIN_SPEED;
+                        if let Err(rej) =
+                            self.allow_event_detailed(SfxKind::WallClack, runner_id, start)
+                        {
+                            return EventAudioOutcome::CooldownSuppressed(rej);
+                        }
+                        let intensity = ((bounce_speed - BOUNCY_CLACK_MIN_SPEED)
+                            / BOUNCY_CLACK_SPAN)
+                            .clamp(0.0, 1.0);
+                        let pitch = intensity.mul_add(0.43, 0.85);
+                        let gain = intensity.mul_add(0.16, 0.08);
+                        out.push(Voice {
+                            params: SfxParams { pitch, intensity },
+                            ..sfx(SfxKind::WallClack, gain, pan_of(*position, 0.75))
+                        });
+                        EventAudioOutcome::Emitted {
+                            voice_count: out.len(),
                         }
                     }
                     PhysicsProfile::Classic => {
-                        if self.allow_event(SfxKind::WallTap, runner_id, start) {
-                            let gain = ((bounce_speed / 18.0) * 0.2).clamp(0.06, 0.2);
-                            out.push(sfx(SfxKind::WallTap, gain, pan_of(*position, 0.75)));
+                        if let Err(rej) =
+                            self.allow_event_detailed(SfxKind::WallTap, runner_id, start)
+                        {
+                            return EventAudioOutcome::CooldownSuppressed(rej);
+                        }
+                        let gain = ((bounce_speed / 18.0) * 0.2).clamp(0.06, 0.2);
+                        out.push(sfx(SfxKind::WallTap, gain, pan_of(*position, 0.75)));
+                        EventAudioOutcome::Emitted {
+                            voice_count: out.len(),
                         }
                     }
                 }
@@ -543,8 +747,13 @@ impl AudioTrack {
                 position,
                 ..
             } => {
-                if self.allow_event(SfxKind::HazardGrind, runner_id, start) {
-                    out.push(sfx(SfxKind::HazardGrind, 0.5, pan_of(*position, 0.75)));
+                if let Err(rej) = self.allow_event_detailed(SfxKind::HazardGrind, runner_id, start)
+                {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
+                }
+                out.push(sfx(SfxKind::HazardGrind, 0.5, pan_of(*position, 0.75)));
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
                 }
             }
             SimEvent::Eliminated {
@@ -557,8 +766,12 @@ impl AudioTrack {
                 } else {
                     (SfxKind::KoFinish, 1.0)
                 };
-                if self.allow_event(kind, runner_id, start) {
-                    out.push(sfx(kind, gain, pan_of(*position, 0.5)));
+                if let Err(rej) = self.allow_event_detailed(kind, runner_id, start) {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
+                }
+                out.push(sfx(kind, gain, pan_of(*position, 0.5)));
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
                 }
             }
             SimEvent::UltimateActivated {
@@ -566,11 +779,17 @@ impl AudioTrack {
                 position,
                 ..
             } => {
-                if self.allow_event(SfxKind::UltimateTrigger, runner_id, start) {
-                    out.push(Voice {
-                        bus: Bus::Ultimate,
-                        ..sfx(SfxKind::UltimateTrigger, 0.9, pan_of(*position, 0.6))
-                    });
+                if let Err(rej) =
+                    self.allow_event_detailed(SfxKind::UltimateTrigger, runner_id, start)
+                {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
+                }
+                out.push(Voice {
+                    bus: Bus::Ultimate,
+                    ..sfx(SfxKind::UltimateTrigger, 0.9, pan_of(*position, 0.6))
+                });
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
                 }
             }
             SimEvent::Enraged {
@@ -579,17 +798,23 @@ impl AudioTrack {
                 ..
             } => {
                 let source = format!("{runner_id}#enrage");
-                if self.allow_event(SfxKind::UltimateTrigger, &source, start) {
-                    out.push(Voice {
-                        params: SfxParams {
-                            pitch: 0.86,
-                            intensity: 0.85,
-                        },
-                        ..sfx(SfxKind::UltimateTrigger, 0.65, pan_of(*position, 0.5))
-                    });
+                if let Err(rej) =
+                    self.allow_event_detailed(SfxKind::UltimateTrigger, &source, start)
+                {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
+                }
+                out.push(Voice {
+                    params: SfxParams {
+                        pitch: 0.86,
+                        intensity: 0.85,
+                    },
+                    ..sfx(SfxKind::UltimateTrigger, 0.65, pan_of(*position, 0.5))
+                });
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
                 }
             }
-            SimEvent::UltimateEnded { .. } | SimEvent::Healed { .. } => {}
+            SimEvent::UltimateEnded { .. } | SimEvent::Healed { .. } => EventAudioOutcome::NoRecipe,
             SimEvent::ProjectileSpawned {
                 owner_id,
                 projectile_kind,
@@ -601,8 +826,12 @@ impl AudioTrack {
                     ProjectileKind::ArcaneOrb => (SfxKind::MagicCast, 0.4),
                     ProjectileKind::CrescentSlash => (SfxKind::SlashLight, 0.55),
                 };
-                if self.allow_event(kind, owner_id, start) {
-                    out.push(sfx(kind, gain, pan_of(*position, 0.75)));
+                if let Err(rej) = self.allow_event_detailed(kind, owner_id, start) {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
+                }
+                out.push(sfx(kind, gain, pan_of(*position, 0.75)));
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
                 }
             }
             SimEvent::ProjectileHit {
@@ -619,14 +848,18 @@ impl AudioTrack {
                     ProjectileKind::CrescentSlash => (SfxKind::HitHeavy, 1.05),
                 };
                 let source = format!("{owner_id}#hit");
-                if self.allow_event(kind, &source, start) {
-                    out.push(Voice {
-                        params: SfxParams {
-                            pitch,
-                            intensity: 0.0,
-                        },
-                        ..sfx(kind, gain, pan_of(*position, 0.75))
-                    });
+                if let Err(rej) = self.allow_event_detailed(kind, &source, start) {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
+                }
+                out.push(Voice {
+                    params: SfxParams {
+                        pitch,
+                        intensity: 0.0,
+                    },
+                    ..sfx(kind, gain, pan_of(*position, 0.75))
+                });
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
                 }
             }
             SimEvent::WallSlam {
@@ -638,48 +871,104 @@ impl AudioTrack {
                 let damage = sanitize(*damage).max(0.0);
                 let pan = pan_of(*position, 0.75);
                 let source = format!("{attacker_id}#wall_slam");
-                if self.allow_event(SfxKind::ShieldBlock, &source, start) {
-                    let gain = (damage / 25.0).clamp(0.0, 0.30) + 0.65;
-                    out.push(Voice {
-                        params: SfxParams {
-                            pitch: 0.88,
-                            intensity: (damage / 17.0).clamp(0.4, 1.0),
-                        },
-                        ..sfx(SfxKind::ShieldBlock, gain, pan)
-                    });
-                    let (punch_gain, punch_intensity, punch_pitch) = if tier == HitstopTier::Ko {
-                        (0.66_f32, 1.0_f32, 0.90_f32)
-                    } else if damage >= 12.0 || tier == HitstopTier::Heavy {
-                        (0.52_f32, 0.88_f32, 0.94_f32)
-                    } else {
-                        (0.38_f32, 0.60_f32, 0.98_f32)
-                    };
-                    out.push(Voice {
-                        seed: seed ^ 0x5741_4C4C_u64,
-                        params: SfxParams {
-                            pitch: punch_pitch,
-                            intensity: punch_intensity,
-                        },
-                        ..sfx(SfxKind::ImpactPunch, punch_gain, pan * 0.7)
-                    });
+                if let Err(rej) = self.allow_event_detailed(SfxKind::ShieldBlock, &source, start) {
+                    return EventAudioOutcome::CooldownSuppressed(rej);
+                }
+                let gain = (damage / 25.0).clamp(0.0, 0.30) + 0.65;
+                out.push(Voice {
+                    params: SfxParams {
+                        pitch: 0.88,
+                        intensity: (damage / 17.0).clamp(0.4, 1.0),
+                    },
+                    ..sfx(SfxKind::ShieldBlock, gain, pan)
+                });
+                let (punch_gain, punch_intensity, punch_pitch) = if tier == HitstopTier::Ko {
+                    (0.66_f32, 1.0_f32, 0.90_f32)
+                } else if damage >= 12.0 || tier == HitstopTier::Heavy {
+                    (0.52_f32, 0.88_f32, 0.94_f32)
+                } else {
+                    (0.38_f32, 0.60_f32, 0.98_f32)
+                };
+                out.push(Voice {
+                    seed: seed ^ 0x5741_4C4C_u64,
+                    params: SfxParams {
+                        pitch: punch_pitch,
+                        intensity: punch_intensity,
+                    },
+                    ..sfx(SfxKind::ImpactPunch, punch_gain, pan * 0.7)
+                });
+                EventAudioOutcome::Emitted {
+                    voice_count: out.len(),
                 }
             }
         }
     }
 
     /// Applies the per-event cooldown (`100 ms` for `MagicCast`, `90 ms` for `WallClack`, `30 ms` for all others).
-    fn allow_event(&mut self, kind: SfxKind, source: &str, start: usize) -> bool {
+    fn allow_event_detailed(
+        &mut self,
+        kind: SfxKind,
+        source: &str,
+        start: usize,
+    ) -> Result<(), CooldownRejection> {
         self.cooldown
-            .allow_with_cooldown(kind, source, start, kind.cooldown_samples())
+            .check_and_allow_detailed(kind, source, start, kind.cooldown_samples())
     }
 
     fn archetype(&self, contestant_id: &str) -> Option<WeaponArchetype> {
         self.weapons.get(contestant_id).copied()
     }
 
-    fn play(&mut self, start: usize, voice: Voice) {
-        let mono = synthesize(voice.kind, voice.params, voice.seed);
+    fn play(
+        &mut self,
+        start: usize,
+        voice: Voice,
+        diag: &mut Option<&mut dyn AudioMixObserver>,
+        meta: PlayVoiceMeta,
+    ) {
+        let voice_ordinal = self.next_voice_ordinal;
+        self.next_voice_ordinal = self.next_voice_ordinal.saturating_add(1);
         let (gl, gr) = stereo_gains(voice.gain, voice.pan);
+        let mono = if let Some(obs) = diag.as_deref_mut() {
+            let duration_samples = voice.kind.len_samples();
+            let variation = MicroVariation::from_rng(&mut SfxRng::new(voice.seed));
+            let detail = EmittedVoiceDetail {
+                voice_ordinal,
+                origin: meta.origin,
+                source_index: meta.ctx.source_index,
+                original_event_ordinal: meta.original_event_ordinal,
+                mixer_batch_ordinal: meta.ctx.mixer_batch_ordinal,
+                ordinal_in_batch: meta.ordinal_in_batch,
+                batch_kind: meta.ctx.batch_kind,
+                output_frame: meta.ctx.output_frame,
+                start_sample: start,
+                duration_samples,
+                end_sample: start.saturating_add(duration_samples),
+                hitstop_tier: meta.ctx.tier,
+                kind: voice.kind,
+                bus: voice.bus.to_diag(),
+                event_seed: meta.event_seed,
+                voice_seed: voice.seed,
+                params: voice.params,
+                variation,
+                output_gain_trim: voice.kind.output_gain(),
+                gain: voice.gain,
+                pan: voice.pan,
+                stereo_gains: [gl, gr],
+                parry_combo_stacks: voice.parry_combo_stacks,
+            };
+            if obs.want_components(&detail) {
+                let synth = synthesize_with_components(voice.kind, voice.params, voice.seed);
+                obs.on_voice(&detail, &synth.composite, &synth.components);
+                synth.composite
+            } else {
+                let mono = synthesize(voice.kind, voice.params, voice.seed);
+                obs.on_voice(&detail, &mono, &[]);
+                mono
+            }
+        } else {
+            synthesize(voice.kind, voice.params, voice.seed)
+        };
         let end = start.saturating_add(mono.len()).min(self.total_frames);
         let ducked = voice.bus == Bus::Sfx && self.ducker.overlaps(start, end);
         for (offset, &s) in mono.iter().enumerate() {
@@ -725,6 +1014,7 @@ impl AudioTrack {
         if len == 0 {
             return;
         }
+        self.tail_fade_samples = len;
         let start_frame = self.total_frames - len;
         let denom = len as f32;
         for i in 0..len {
@@ -769,6 +1059,15 @@ fn write_pcm16_wav(path: &Path, samples: &[f32]) -> Result<(), RenderError> {
         writer.write_sample(pcm).map_err(encode_err)?;
     }
     writer.finalize().map_err(encode_err)
+}
+
+#[derive(Clone, Copy)]
+struct PlayVoiceMeta {
+    origin: VoiceOrigin,
+    ctx: AudioBatchContext,
+    original_event_ordinal: Option<usize>,
+    ordinal_in_batch: Option<usize>,
+    event_seed: u64,
 }
 
 fn add_stereo(buf: &mut [f32], frame_idx: usize, left: f32, right: f32) {
@@ -1236,5 +1535,110 @@ mod tests {
             magic_peak > 0.05 && magic_peak < parry_peak * 0.45,
             "MagicCast peak ({magic_peak}) should sit cleanly below Parry ({parry_peak})"
         );
+    }
+
+    struct TailSplitObs {
+        total: usize,
+        sel_sfx: Vec<f32>,
+        sel_ult: Vec<f32>,
+        comp_sfx: Vec<f32>,
+        comp_ult: Vec<f32>,
+    }
+
+    impl crate::audio_diag::AudioMixObserver for TailSplitObs {
+        fn on_event(&mut self, _: &crate::audio_diag::AudioEventDetail) {}
+        fn on_voice(
+            &mut self,
+            detail: &crate::audio_diag::EmittedVoiceDetail,
+            mono: &[f32],
+            _: &[crate::audio_diag::SynthesizedComponent],
+        ) {
+            use crate::audio_diag::AudioBusKind;
+            let buf = match (detail.bus == AudioBusKind::Ultimate, detail.bus) {
+                (true, AudioBusKind::Ultimate) => &mut self.sel_ult,
+                (false, AudioBusKind::Ultimate) => &mut self.comp_ult,
+                (true, _) => &mut self.sel_sfx,
+                (false, _) => &mut self.comp_sfx,
+            };
+            let [gl, gr] = detail.stereo_gains;
+            for (i, &s) in mono.iter().enumerate() {
+                let pos = detail.start_sample + i;
+                if pos >= self.total {
+                    break;
+                }
+                buf[pos * 2] += s * gl;
+                buf[pos * 2 + 1] += s * gr;
+            }
+        }
+    }
+
+    #[test]
+    fn case_a_tail_fade_reconstructs_without_double_fading() {
+        let total = 12 * SAMPLES_PER_TICK;
+        let mut obs = TailSplitObs {
+            total,
+            sel_sfx: vec![0.0; total * 2],
+            sel_ult: vec![0.0; total * 2],
+            comp_sfx: vec![0.0; total * 2],
+            comp_ult: vec![0.0; total * 2],
+        };
+        let mut track = AudioTrack::with_seed(12, 48_209);
+        let events = [
+            SimEvent::UltimateActivated {
+                tick: 6,
+                runner_id: String::from("executioner_axe"),
+                ultimate_name: String::from("Guillotine Rampage"),
+                duration_ticks: 52,
+                position: [-1.0, 0.0],
+            },
+            SimEvent::Enraged {
+                tick: 6,
+                runner_id: String::from("executioner_axe"),
+                hp_ratio: 0.45,
+                position: [-1.0, 0.0],
+            },
+            SimEvent::Impact {
+                tick: 6,
+                attacker_id: String::from("demon_katana"),
+                defender_id: String::from("executioner_axe"),
+                damage: 14.0,
+                position: [1.0, 0.0],
+            },
+        ];
+        track.mix_frame_events_detailed(
+            &AudioBatchContext {
+                source_index: 6,
+                mixer_batch_ordinal: 0,
+                batch_kind: AudioBatchKind::All,
+                output_frame: 6,
+                arena_half_width: 6.0,
+                tier: HitstopTier::None,
+            },
+            &events,
+            &[0, 1, 2],
+            &mut obs,
+        );
+        track.apply_tail_fade_out(2400);
+        assert_eq!(track.tail_fade_samples(), 2400);
+        assert!(track.tail_fade_gain_at(total - 1) <= 1e-6);
+
+        let ducked = track.sfx_bus_ducked();
+        let (mut bus_err, mut split_err, mut dbl_err) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for pos in 0..total {
+            let (duck, tail) = (track.duck_gain_at(pos), track.tail_fade_gain_at(pos));
+            for ch in 0..2 {
+                let idx = pos * 2 + ch;
+                let actual = track.samples()[idx];
+                let bus_sum = ducked[idx] + track.ult_bus()[idx];
+                bus_err = bus_err.max((actual - bus_sum).abs());
+                let sel = obs.sel_sfx[idx].mul_add(duck, obs.sel_ult[idx]) * tail;
+                let comp = obs.comp_sfx[idx].mul_add(duck, obs.comp_ult[idx]) * tail;
+                split_err = split_err.max((actual - (sel + comp)).abs());
+                dbl_err = dbl_err.max((actual - bus_sum * tail).abs());
+            }
+        }
+        assert!(bus_err <= 1e-6, "bus_err={bus_err}");
+        assert!(split_err <= 1e-6, "split_err={split_err}");
+        assert!(dbl_err > 1e-3, "double fade must diverge: {dbl_err}");
     }
 }

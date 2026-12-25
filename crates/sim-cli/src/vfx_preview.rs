@@ -11,14 +11,14 @@ use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const SIDECAR_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
-const MANIFEST_RESERVE_BYTES: u64 = 1024 * 1024;
-const MAX_TIMELINE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_TIMELINE_RECORDS: usize = 100_000;
+pub(crate) const SIDECAR_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MANIFEST_RESERVE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_TIMELINE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_TIMELINE_RECORDS: usize = 100_000;
 const MAX_CLIP_FRAMES: u64 = 300;
 const MAX_RAW_RGBA_FRAMES: usize = 16;
-const DEFAULT_PRE_FRAMES: u64 = 15;
-const DEFAULT_POST_FRAMES: u64 = 30;
+pub(crate) const DEFAULT_PRE_FRAMES: u64 = 15;
+pub(crate) const DEFAULT_POST_FRAMES: u64 = 30;
 const PRESENTATION_FRAME_KINDS: [&str; 5] = [
     "base",
     "hold",
@@ -176,21 +176,21 @@ impl Default for FileOps {
     }
 }
 
-struct PreviewPublisher {
-    dir: PathBuf,
+pub(crate) struct PreviewPublisher {
+    pub(crate) dir: PathBuf,
     limit: u64,
     reserve: u64,
-    written_sidecar_bytes: u64,
+    pub(crate) written_sidecar_bytes: u64,
     raw_rgba_limit: usize,
     raw_rgba_written: usize,
     ops: FileOps,
-    errors: Vec<String>,
-    warnings: Vec<String>,
-    retained_staging_files: BTreeSet<String>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) retained_staging_files: BTreeSet<String>,
 }
 
 impl PreviewPublisher {
-    fn new(dir: PathBuf, limit: u64, reserve: u64, raw_rgba_limit: usize) -> Self {
+    pub(crate) fn new(dir: PathBuf, limit: u64, reserve: u64, raw_rgba_limit: usize) -> Self {
         Self::with_ops(dir, limit, reserve, raw_rgba_limit, FileOps::default())
     }
 
@@ -215,7 +215,7 @@ impl PreviewPublisher {
         }
     }
 
-    fn publish_sidecar(
+    pub(crate) fn publish_sidecar(
         &mut self,
         rel_path: &str,
         bytes: &[u8],
@@ -278,7 +278,7 @@ impl PreviewPublisher {
         Ok(())
     }
 
-    fn publish_video(&mut self, staging_rel: &str, target_rel: &str) -> io::Result<()> {
+    pub(crate) fn publish_video(&mut self, staging_rel: &str, target_rel: &str) -> io::Result<()> {
         let staging = self.dir.join(staging_rel);
         let target = self.dir.join(target_rel);
         let mut file = OpenOptions::new().write(true).open(&staging)?;
@@ -326,7 +326,7 @@ impl PreviewPublisher {
         }
     }
 
-    fn sync_sidecar_usage_from_disk(&mut self) -> io::Result<u64> {
+    pub(crate) fn sync_sidecar_usage_from_disk(&mut self) -> io::Result<u64> {
         let mut total = 0_u64;
         let mut stack = vec![self.dir.clone()];
         while let Some(dir) = stack.pop() {
@@ -355,7 +355,7 @@ fn is_presentation_frame_kind(kind: &str) -> bool {
     PRESENTATION_FRAME_KINDS.contains(&kind)
 }
 
-fn records(path: &Path) -> Result<Vec<Value>> {
+pub(crate) fn records(path: &Path) -> Result<Vec<Value>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     ensure!(
         file.metadata()?.len() <= MAX_TIMELINE_BYTES,
@@ -692,6 +692,14 @@ impl ReplayVerifier {
     }
 
     pub fn finish(&self) -> Result<()> {
+        self.finish_inner(true)
+    }
+
+    pub fn finish_headless(&self) -> Result<()> {
+        self.finish_inner(false)
+    }
+
+    fn finish_inner(&self, require_adapter: bool) -> Result<()> {
         ensure!(
             self.errors.is_empty(),
             "replay mismatch: {}",
@@ -709,7 +717,9 @@ impl ReplayVerifier {
             self.events.len(),
             self.next_event
         );
-        ensure!(self.adapter.is_some(), "renderer adapter was not recorded");
+        if require_adapter {
+            ensure!(self.adapter.is_some(), "renderer adapter was not recorded");
+        }
         ensure!(
             self.timeline_verified,
             "presentation timeline was not verified"
@@ -836,7 +846,7 @@ impl sim_render::capture::CaptureObserver for ReplayVerifier {
     }
 }
 
-fn hash_file(path: &Path) -> Result<String> {
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0_u8; 65_536];
@@ -871,7 +881,7 @@ fn hash_wav_pcm(path: &Path) -> Result<String> {
     Ok(crate::render_cache::hex(&digest.finalize()))
 }
 
-fn display_clean_path(path: &Path) -> String {
+pub(crate) fn display_clean_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
     if let Some(stripped) = raw.strip_prefix(r"\\?\") {
@@ -922,7 +932,7 @@ impl sim_render::export::PreviewFrameObserver for FrameSink<'_> {
 }
 
 #[allow(clippy::indexing_slicing)]
-fn source_options(
+pub(crate) fn source_options(
     manifest: &Value,
     aspect: sim_render::AspectRatio,
     out: PathBuf,
@@ -1189,7 +1199,7 @@ fn owner_projectiles_alive_at_frame(
 }
 
 #[allow(clippy::indexing_slicing)] // serde_json object lookup returns null for missing fields.
-fn capture_aspect(manifest: &Value) -> Result<sim_render::AspectRatio> {
+pub(crate) fn capture_aspect(manifest: &Value) -> Result<sim_render::AspectRatio> {
     match manifest["export_settings"]["aspect"].as_str() {
         Some("Vertical9x16") => Ok(sim_render::AspectRatio::Vertical9x16),
         Some("Widescreen16x9") => Ok(sim_render::AspectRatio::Widescreen16x9),
@@ -1260,7 +1270,7 @@ fn compute_window(
     })
 }
 
-fn probe_ffmpeg_version() -> Option<String> {
+pub(crate) fn probe_ffmpeg_version() -> Option<String> {
     Command::new("ffmpeg")
         .arg("-version")
         .output()
@@ -1274,7 +1284,7 @@ fn probe_ffmpeg_version() -> Option<String> {
         })
 }
 
-fn probe_runtime_git(dir: &Path) -> (Option<String>, Option<bool>) {
+pub(crate) fn probe_runtime_git(dir: &Path) -> (Option<String>, Option<bool>) {
     let run = |args: &[&str]| {
         Command::new("git")
             .arg("-C")

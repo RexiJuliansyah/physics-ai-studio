@@ -6,6 +6,7 @@
 
 pub mod announcer;
 pub mod audio;
+pub mod audio_diag;
 pub mod camera;
 pub mod capture;
 pub mod cinematic;
@@ -46,12 +47,13 @@ pub use error::RenderError;
 pub use export::{
     DEFAULT_ANNOUNCER_DB, DEFAULT_ANNOUNCER_POST_KO_TICKS, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
     DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, ExportSummary,
-    PreviewFrameObserver, PreviewRenderOptions, PreviewViewMode, SHORT_TAIL_FADE_OUT_SECS,
-    SceneAudioOptions, SceneExportSummary, compute_pre_contact_start_tick,
-    compute_short_tail_fade_secs, concat_segments_to_mp4, export_custom_scene_to_mp4,
-    export_match_to_mp4, export_match_to_mp4_observed, export_match_to_mp4_with_renderer,
-    export_vfx_preview, probe_media_av_duration_secs, probe_media_duration_secs,
-    resolve_effective_intro_announcer,
+    PreparedAudioDiagnostic, PreviewFrameObserver, PreviewRenderOptions, PreviewViewMode,
+    ProbedSyncedMp4, ProbedVideoStream, SHORT_TAIL_FADE_OUT_SECS, SceneAudioOptions,
+    SceneExportSummary, compute_pre_contact_start_tick, compute_short_tail_fade_secs,
+    concat_segments_to_mp4, export_custom_scene_to_mp4, export_match_to_mp4,
+    export_match_to_mp4_observed, export_match_to_mp4_with_renderer, export_vfx_preview,
+    mux_video_copy_with_audio_wav, prepare_audio_diagnostic, probe_media_av_duration_secs,
+    probe_media_duration_secs, probe_silent_video_integrity, resolve_effective_intro_announcer,
 };
 pub use fx::{FxState, OrbJitterState};
 pub use gpu::{OffscreenRenderer, align_to_copy_row};

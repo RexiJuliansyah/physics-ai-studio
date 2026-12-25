@@ -19,6 +19,7 @@ use crate::announcer::{
     MatchKoAnnouncer, TAIL_FADE_OUT_SAMPLES,
 };
 use crate::audio::{AUDIO_SAMPLE_RATE, AudioTrack};
+use crate::audio_diag::{AudioBatchContext, AudioMixObserver};
 use crate::camera::Camera2D;
 use crate::capture::{AudioBatchKind, AudioEventObservation, CaptureObserver, MasteredSfxRoute};
 use crate::cinematic::{
@@ -305,6 +306,84 @@ struct PreparedTimeline {
     final_state_hash: String,
     sfx_guard: Option<TempFileGuard>,
     announcer_guard: Option<TempFileGuard>,
+    audio_route: Option<MasteredSfxRoute>,
+    diagnostic_track: Option<AudioTrack>,
+}
+
+/// Controls whether Pass 1 runs for full MP4 export or headless audio diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparePassMode {
+    /// Standard production/preview export: writes SFX & announcer temp WAVs and drops `AudioTrack`.
+    ExportFiles,
+    /// Headless audio diagnostic replay: skips announcer WAV assembly and retains finalized `AudioTrack`.
+    DiagnosticTrack,
+}
+
+/// Result of headless production audio replay via [`prepare_audio_diagnostic`].
+#[derive(Debug)]
+pub struct PreparedAudioDiagnostic {
+    /// Total simulated 60 Hz ticks (including post-KO tail ticks).
+    pub sim_total_frames: u64,
+    /// Exact production presentation schedule after trim and hitstop/slow-mo expansion.
+    pub timeline: ExpandedTimeline,
+    /// Zero-based simulation index of first combat contact, if any.
+    pub first_contact_tick: Option<u64>,
+    /// Winning contestant ID, if the match ended in KO.
+    pub winner_id: Option<String>,
+    /// Canonical SHA-256 simulation state hash at match end.
+    pub final_state_hash: String,
+    /// Production audio route (`DirectAacInput` vs `AutomixInput`) if procedural SFX was enabled.
+    pub audio_route: Option<MasteredSfxRoute>,
+    /// Finalized production [`AudioTrack`] containing raw buses, ducking state, and pre-master mix.
+    pub track: Option<AudioTrack>,
+}
+
+/// Verified stream-level integrity and packet timestamp metadata for an H.264 video stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbedVideoStream {
+    /// Video codec name reported by `ffprobe` (expected `"h264"`).
+    pub codec_name: String,
+    /// Encoded frame width in pixels.
+    pub width: u32,
+    /// Encoded frame height in pixels.
+    pub height: u32,
+    /// Exact video packet/frame count read from the container.
+    pub nb_read_packets: u64,
+    /// Presentation timestamp (seconds) of the first video packet.
+    pub first_pts_secs: f64,
+    /// Presentation timestamp (seconds) of the last video packet.
+    pub last_pts_secs: f64,
+    /// Maximum absolute deviation (seconds) of inter-packet video PTS delta from `1/60 s`.
+    pub max_pts_step_deviation_secs: f64,
+    /// Stream duration in seconds reported by `ffprobe`.
+    pub duration_secs: f64,
+    /// Number of audio streams present in the container (`0` for silent M7.0B preview MP4s).
+    pub audio_stream_count: usize,
+    /// SHA-256 digest of the raw copied video bitstream (`ffmpeg -c copy -f hash -hash sha256`).
+    pub video_stream_sha256: String,
+}
+
+/// Verified A/V stream metadata returned by [`mux_video_copy_with_audio_wav`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbedSyncedMp4 {
+    /// Video stream probe confirming exact frame count, timestamps, and bitstream copy hash.
+    pub video: ProbedVideoStream,
+    /// Encoded audio codec name (`"aac"`).
+    pub audio_codec: String,
+    /// Encoded audio sample rate in Hz (`48000`).
+    pub audio_sample_rate: u32,
+    /// Encoded audio channel count (`2`).
+    pub audio_channels: u16,
+    /// Audio stream `start_time` in seconds reported by `ffprobe` (reflects AAC priming edit list).
+    pub audio_start_time_secs: Option<f64>,
+    /// First audio packet `pts_time` in seconds.
+    pub audio_first_pts_secs: Option<f64>,
+    /// Last audio packet `pts_time` in seconds.
+    pub audio_last_pts_secs: Option<f64>,
+    /// Audio stream duration in seconds reported by `ffprobe`.
+    pub audio_duration_secs: f64,
+    /// Exact audio packet count read from the container.
+    pub audio_nb_packets: u64,
 }
 
 /// Computes the zero-based output start frame from `first_contact_tick` and optional lead seconds.
@@ -425,6 +504,365 @@ pub fn export_match_to_mp4_with_renderer(
     export_match_inner(renderer, config, seed, options, &mut None, None, &mut None)
 }
 
+/// Executes the headless production simulation, presentation timeline, and procedural SFX pass
+/// without initializing WGPU or encoding video.
+///
+/// Shares the exact `prepare_timeline_and_audio_inner` pipeline used by [`export_match_to_mp4`],
+/// returning the finalized [`AudioTrack`] (raw buses, ducking state, pre-master mix) while
+/// reporting full capture and detailed mixer observations.
+///
+/// # Errors
+/// Returns [`RenderError`] if configuration validation, simulation compilation, or WAV export fails.
+pub fn prepare_audio_diagnostic(
+    config: &MatchConfig,
+    seed: u64,
+    options: &ExportOptions,
+    observer: &mut dyn CaptureObserver,
+    audio_observer: &mut dyn AudioMixObserver,
+) -> Result<PreparedAudioDiagnostic, RenderError> {
+    validate_export_options(options)?;
+    let max_ticks = options
+        .max_ticks
+        .unwrap_or_else(|| default_max_ticks(config.max_duration_secs));
+    if max_ticks == 0 {
+        return Err(RenderError::InvalidConfig {
+            field: "max_ticks",
+            reason: String::from("max_ticks must be at least 1"),
+        });
+    }
+    let compiled = CompiledMatch::try_new(config)?;
+    let mut cap = Some(observer);
+    let mut diag = Some(audio_observer);
+    let prepared = prepare_timeline_and_audio_inner(
+        config,
+        &compiled,
+        seed,
+        max_ticks,
+        options,
+        &mut cap,
+        &mut diag,
+        PreparePassMode::DiagnosticTrack,
+    )?;
+    Ok(PreparedAudioDiagnostic {
+        sim_total_frames: prepared.sim_total_frames,
+        timeline: prepared.timeline,
+        first_contact_tick: prepared.first_contact_tick,
+        winner_id: prepared.winner_id,
+        final_state_hash: prepared.final_state_hash,
+        audio_route: prepared.audio_route,
+        track: prepared.diagnostic_track,
+    })
+}
+
+/// Probes a video container via `ffprobe` and `ffmpeg` to verify codec, resolution, exact video
+/// packet/frame count, presentation timestamps, audio stream count, and raw video bitstream SHA-256.
+///
+/// # Errors
+/// Returns [`RenderError`] if `ffprobe`/`ffmpeg` fails or stream metadata is missing/malformed.
+pub fn probe_silent_video_integrity(video_path: &Path) -> Result<ProbedVideoStream, RenderError> {
+    probe_video_stream_info(video_path)
+}
+
+/// Muxes an existing silent preview MP4 (`-c:v copy`) with a 48 kHz WAV into a synchronized MP4
+/// (`aac` 48 kHz stereo 192 kbps) and probes both output streams to confirm bitstream integrity
+/// and actual A/V presentation timestamps.
+///
+/// # Errors
+/// Returns [`RenderError`] if `ffmpeg` or `ffprobe` fails or output streams are malformed.
+pub fn mux_video_copy_with_audio_wav(
+    video_path: &Path,
+    audio_wav_path: &Path,
+    out_path: &Path,
+) -> Result<ProbedSyncedMp4, RenderError> {
+    ensure_parent_dir(out_path)?;
+    let output = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(video_path)
+        .arg("-i")
+        .arg(audio_wav_path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out_path)
+        .output()
+        .map_err(|err| map_ffmpeg_spawn_err(&err))?;
+    if !output.status.success() {
+        return Err(RenderError::FfmpegFailed {
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let video = probe_video_stream_info(out_path)?;
+    if video.audio_stream_count != 1 {
+        return Err(RenderError::FfmpegPipe(format!(
+            "expected exactly 1 audio stream in muxed `{}` (got {})",
+            out_path.display(),
+            video.audio_stream_count
+        )));
+    }
+    let audio_kv = run_ffprobe_kv(
+        out_path,
+        &[
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name,sample_rate,channels,start_time,duration",
+        ],
+    )?;
+    let audio_codec = audio_kv
+        .get("codec_name")
+        .cloned()
+        .ok_or_else(|| RenderError::FfmpegPipe(String::from("missing audio codec_name")))?;
+    let audio_sample_rate: u32 = parse_kv_required(&audio_kv, "sample_rate", out_path)?;
+    let audio_channels: u16 = parse_kv_required(&audio_kv, "channels", out_path)?;
+    let audio_start_time_secs = audio_kv
+        .get("start_time")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    let audio_duration_secs: f64 = parse_kv_required(&audio_kv, "duration", out_path)?;
+    let mut audio_pts = run_ffprobe_packet_pts(out_path, "a:0")?;
+    audio_pts.sort_by(f64::total_cmp);
+    let audio_nb_packets = u64::try_from(audio_pts.len()).unwrap_or(0);
+    let audio_first_pts_secs = audio_pts.first().copied();
+    let audio_last_pts_secs = audio_pts.last().copied();
+    Ok(ProbedSyncedMp4 {
+        video,
+        audio_codec,
+        audio_sample_rate,
+        audio_channels,
+        audio_start_time_secs,
+        audio_first_pts_secs,
+        audio_last_pts_secs,
+        audio_duration_secs,
+        audio_nb_packets,
+    })
+}
+
+fn map_ffmpeg_spawn_err(err: &std::io::Error) -> RenderError {
+    if err.kind() == ErrorKind::NotFound {
+        RenderError::FfmpegNotFound
+    } else {
+        RenderError::FfmpegPipe(format!("failed to spawn ffmpeg/ffprobe: {err}"))
+    }
+}
+
+fn run_ffprobe_kv(
+    path: &Path,
+    extra_args: &[&str],
+) -> Result<BTreeMap<String, String>, RenderError> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error"])
+        .args(extra_args)
+        .args(["-of", "default=noprint_wrappers=1"])
+        .arg(path)
+        .output()
+        .map_err(|err| map_ffmpeg_spawn_err(&err))?;
+    if !output.status.success() {
+        return Err(RenderError::FfmpegFailed {
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let mut map = BTreeMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            map.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    Ok(map)
+}
+
+fn run_ffprobe_packet_pts(path: &Path, stream_spec: &str) -> Result<Vec<f64>, RenderError> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            stream_spec,
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|err| map_ffmpeg_spawn_err(&err))?;
+    if !output.status.success() {
+        return Err(RenderError::FfmpegFailed {
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let mut pts = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "N/A" {
+            continue;
+        }
+        let val: f64 = trimmed.parse().map_err(|err| {
+            RenderError::FfmpegPipe(format!(
+                "invalid packet pts_time `{trimmed}` in `{}`: {err}",
+                path.display()
+            ))
+        })?;
+        if !val.is_finite() {
+            return Err(RenderError::FfmpegPipe(format!(
+                "non-finite packet pts_time in `{}`",
+                path.display()
+            )));
+        }
+        pts.push(val);
+    }
+    Ok(pts)
+}
+
+fn parse_kv_required<T: std::str::FromStr>(
+    kv: &BTreeMap<String, String>,
+    key: &str,
+    path: &Path,
+) -> Result<T, RenderError> {
+    let raw = kv.get(key).ok_or_else(|| {
+        RenderError::FfmpegPipe(format!(
+            "missing ffprobe field `{key}` for `{}`",
+            path.display()
+        ))
+    })?;
+    raw.parse::<T>().map_err(|_| {
+        RenderError::FfmpegPipe(format!(
+            "invalid ffprobe field `{key}`=`{raw}` for `{}`",
+            path.display()
+        ))
+    })
+}
+
+fn probe_video_stream_sha256(path: &Path) -> Result<String, RenderError> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:v:0", "-c", "copy", "-f", "hash", "-hash", "sha256", "-",
+        ])
+        .output()
+        .map_err(|err| map_ffmpeg_spawn_err(&err))?;
+    if !output.status.success() {
+        return Err(RenderError::FfmpegFailed {
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let hex = stdout
+        .trim()
+        .strip_prefix("SHA256=")
+        .unwrap_or(stdout.trim())
+        .to_ascii_lowercase();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RenderError::FfmpegPipe(format!(
+            "unexpected ffmpeg stream hash `{}` for `{}`",
+            stdout.trim(),
+            path.display()
+        )));
+    }
+    Ok(hex)
+}
+
+fn probe_video_stream_info(path: &Path) -> Result<ProbedVideoStream, RenderError> {
+    let types_out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|err| map_ffmpeg_spawn_err(&err))?;
+    if !types_out.status.success() {
+        return Err(RenderError::FfmpegFailed {
+            exit_code: types_out.status.code(),
+            stderr: String::from_utf8_lossy(&types_out.stderr).trim().to_owned(),
+        });
+    }
+    let types_str = String::from_utf8_lossy(&types_out.stdout);
+    let video_count = types_str.lines().filter(|l| l.trim() == "video").count();
+    let audio_stream_count = types_str.lines().filter(|l| l.trim() == "audio").count();
+    if video_count != 1 {
+        return Err(RenderError::FfmpegPipe(format!(
+            "expected exactly 1 video stream in `{}` (got {video_count})",
+            path.display()
+        )));
+    }
+    let kv = run_ffprobe_kv(
+        path,
+        &[
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,duration",
+        ],
+    )?;
+    let codec_name = kv
+        .get("codec_name")
+        .cloned()
+        .ok_or_else(|| RenderError::FfmpegPipe(String::from("missing video codec_name")))?;
+    let width: u32 = parse_kv_required(&kv, "width", path)?;
+    let height: u32 = parse_kv_required(&kv, "height", path)?;
+    let duration_secs: f64 = parse_kv_required(&kv, "duration", path)?;
+    let mut pts = run_ffprobe_packet_pts(path, "v:0")?;
+    // H.264 High profile stores packets in decode order (B-frame reordering); sort into
+    // presentation order before validating exact 60 FPS PTS spacing and endpoints.
+    pts.sort_by(f64::total_cmp);
+    let nb_read_packets = u64::try_from(pts.len()).unwrap_or(0);
+    let first_pts_secs = pts.first().copied().ok_or_else(|| {
+        RenderError::FfmpegPipe(format!(
+            "video `{}` contains 0 video packets",
+            path.display()
+        ))
+    })?;
+    let last_pts_secs = pts.last().copied().unwrap_or(first_pts_secs);
+    let expected_step = 1.0_f64 / 60.0_f64;
+    let max_pts_step_deviation_secs = pts
+        .windows(2)
+        .map(|w| {
+            let delta = match w {
+                [a, b] => *b - *a,
+                _ => expected_step,
+            };
+            (delta - expected_step).abs()
+        })
+        .fold(0.0_f64, f64::max);
+    let video_stream_sha256 = probe_video_stream_sha256(path)?;
+    Ok(ProbedVideoStream {
+        codec_name,
+        width,
+        height,
+        nb_read_packets,
+        first_pts_secs,
+        last_pts_secs,
+        max_pts_step_deviation_secs,
+        duration_secs,
+        audio_stream_count,
+        video_stream_sha256,
+    })
+}
+
 /// Exports a silent diagnostic window while preserving production presentation history.
 ///
 /// # Errors
@@ -490,8 +928,16 @@ fn export_match_inner(
 
     // Pass 1 (ultra-fast headless): determine exact `total_frames` (including post-KO tail)
     // and assemble synchronized SFX + Announcer WAV tracks matching video length to the sample.
-    let prepared =
-        prepare_timeline_and_audio_inner(config, &compiled, seed, max_ticks, options, observer)?;
+    let prepared = prepare_timeline_and_audio_inner(
+        config,
+        &compiled,
+        seed,
+        max_ticks,
+        options,
+        observer,
+        &mut None,
+        PreparePassMode::ExportFiles,
+    )?;
 
     if let Some(view) = preview {
         if view.activation_ordinal == 0 {
@@ -1410,11 +1856,21 @@ fn prepare_timeline_and_audio(
     max_ticks: u64,
     options: &ExportOptions,
 ) -> Result<PreparedTimeline, RenderError> {
-    prepare_timeline_and_audio_inner(config, compiled, seed, max_ticks, options, &mut None)
+    prepare_timeline_and_audio_inner(
+        config,
+        compiled,
+        seed,
+        max_ticks,
+        options,
+        &mut None,
+        &mut None,
+        PreparePassMode::ExportFiles,
+    )
 }
 
 #[allow(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
@@ -1426,6 +1882,8 @@ fn prepare_timeline_and_audio_inner(
     max_ticks: u64,
     options: &ExportOptions,
     observer: &mut Option<&mut dyn CaptureObserver>,
+    audio_observer: &mut Option<&mut dyn AudioMixObserver>,
+    pass_mode: PreparePassMode,
 ) -> Result<PreparedTimeline, RenderError> {
     let mut world = SimulationWorld::from_compiled(compiled, seed)?;
     let initial_snapshot = world.snapshot();
@@ -1578,7 +2036,7 @@ fn prepare_timeline_and_audio_inner(
         (short_tail_fade_secs * f64::from(AUDIO_SAMPLE_RATE)).round() as usize;
     let is_case_a = options.voice_bank_dir.is_none() && options.bgm_path.is_none();
 
-    let sfx_guard = if options.enable_audio {
+    let (sfx_guard, audio_route, diagnostic_track) = if options.enable_audio {
         let mut track = AudioTrack::for_match(output_frames, seed, &config.contestants)
             .with_physics(config.physics);
         let half_w = config.arena.width_meters * 0.5;
@@ -1613,6 +2071,7 @@ fn prepare_timeline_and_audio_inner(
                     &mut mixer_batch_ordinal,
                     AudioBatchKind::Blow,
                     observer,
+                    audio_observer,
                 );
                 let shatter_frame = entry
                     .start_render_frame
@@ -1633,6 +2092,7 @@ fn prepare_timeline_and_audio_inner(
                     &mut mixer_batch_ordinal,
                     AudioBatchKind::Elimination,
                     observer,
+                    audio_observer,
                 );
             } else {
                 mix_capture_batch(
@@ -1646,6 +2106,7 @@ fn prepare_timeline_and_audio_inner(
                     &mut mixer_batch_ordinal,
                     AudioBatchKind::All,
                     observer,
+                    audio_observer,
                 );
             }
         }
@@ -1656,20 +2117,26 @@ fn prepare_timeline_and_audio_inner(
         track.write_wav(guard.path())?;
         #[cfg(test)]
         parity_reference::wav(guard.path());
+        let route = if is_case_a {
+            MasteredSfxRoute::DirectAacInput
+        } else {
+            MasteredSfxRoute::AutomixInput
+        };
         if let Some(observer) = observer.as_deref_mut() {
-            let route = if is_case_a {
-                MasteredSfxRoute::DirectAacInput
-            } else {
-                MasteredSfxRoute::AutomixInput
-            };
             observer.mastered_sfx(guard.path(), route);
         }
-        Some(guard)
+        let diag_track = match pass_mode {
+            PreparePassMode::ExportFiles => None,
+            PreparePassMode::DiagnosticTrack => Some(track),
+        };
+        (Some(guard), Some(route), diag_track)
     } else {
-        None
+        (None, None, None)
     };
 
-    let announcer_guard = if let Some(voice_bank_dir) = &options.voice_bank_dir {
+    let announcer_guard = if pass_mode == PreparePassMode::ExportFiles
+        && let Some(voice_bank_dir) = &options.voice_bank_dir
+    {
         let raid_mode = is_raid_layout(&config.contestants, &last_combat_snapshot);
         let (left_id, right_id) = if raid_mode {
             let boss_id = config
@@ -1763,6 +2230,8 @@ fn prepare_timeline_and_audio_inner(
         final_state_hash,
         sfx_guard,
         announcer_guard,
+        audio_route,
+        diagnostic_track,
     })
 }
 
@@ -1778,9 +2247,10 @@ fn mix_capture_batch(
     mixer_batch_ordinal: &mut u64,
     batch_kind: AudioBatchKind,
     observer: &mut Option<&mut dyn CaptureObserver>,
+    audio_observer: &mut Option<&mut dyn AudioMixObserver>,
 ) {
-    if let Some(observer) = observer.as_deref_mut() {
-        let mut original_ordinals = original
+    if observer.is_some() || audio_observer.is_some() {
+        let original_ordinals: Vec<usize> = original
             .iter()
             .enumerate()
             .filter(|(_, event)| match batch_kind {
@@ -1788,14 +2258,19 @@ fn mix_capture_batch(
                 AudioBatchKind::Blow => !matches!(event, SimEvent::Eliminated { .. }),
                 AudioBatchKind::Elimination => matches!(event, SimEvent::Eliminated { .. }),
             })
-            .map(|(ordinal, _)| ordinal);
-        track.mix_frame_events_observed(
+            .map(|(ordinal, _)| ordinal)
+            .collect();
+        let ctx = AudioBatchContext {
+            source_index,
+            mixer_batch_ordinal: *mixer_batch_ordinal,
+            batch_kind,
             output_frame,
-            batch,
-            half_width,
+            arena_half_width: half_width,
             tier,
-            &mut |ordinal_in_batch, emitted_voices| {
-                if let Some(original_ordinal) = original_ordinals.next() {
+        };
+        if let Some(observer) = observer.as_deref_mut() {
+            let mut cb = |ordinal_in_batch: usize, emitted_voices: usize| {
+                if let Some(&original_ordinal) = original_ordinals.get(ordinal_in_batch) {
                     observer.audio_event(&AudioEventObservation {
                         source_index,
                         original_ordinal,
@@ -1806,8 +2281,23 @@ fn mix_capture_batch(
                         emitted_voices,
                     });
                 }
-            },
-        );
+            };
+            track.mix_frame_events_capture_and_diag(
+                &ctx,
+                batch,
+                &original_ordinals,
+                Some(&mut cb),
+                audio_observer,
+            );
+        } else {
+            track.mix_frame_events_capture_and_diag(
+                &ctx,
+                batch,
+                &original_ordinals,
+                None,
+                audio_observer,
+            );
+        }
     } else {
         track.mix_frame_events_with_tier(output_frame, batch, half_width, tier);
     }
@@ -3051,6 +3541,7 @@ mod tests {
             &mut batch_ordinal,
             AudioBatchKind::Blow,
             &mut Some(&mut observer),
+            &mut None,
         );
         mix_capture_batch(
             &mut track,
@@ -3063,6 +3554,7 @@ mod tests {
             &mut batch_ordinal,
             AudioBatchKind::Elimination,
             &mut Some(&mut observer),
+            &mut None,
         );
         let batch_mapping: Vec<_> = observer
             .audio_events
@@ -3116,6 +3608,8 @@ mod tests {
             120,
             &options,
             &mut Some(&mut observer),
+            &mut None,
+            PreparePassMode::ExportFiles,
         )?;
         assert!(
             prepared.timeline.start_tick > 0,
@@ -3204,6 +3698,8 @@ mod tests {
             1200,
             &options,
             &mut Some(&mut observer),
+            &mut None,
+            PreparePassMode::ExportFiles,
         )?;
         let timeline = observer.timeline.as_ref().ok_or("missing timeline")?;
         assert!(
@@ -3791,5 +4287,177 @@ mod tests {
         assert!(scene_args[fc_pos + 1].contains(&format!("[0:v]{expected_vfilter}[vout]")));
         assert!(has_pair(&scene_args, "-map", "[vout]"));
         assert_common_vui_args(&scene_args, "16:9", "Scene");
+    }
+
+    #[test]
+    fn prepare_audio_diagnostic_matches_production_pcm_and_observes_mini_ko_and_final_ko()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::audio_diag::{
+            AudioEventDetail, AudioMixObserver, EmittedVoiceDetail, VoiceOrigin,
+        };
+
+        #[derive(Default)]
+        struct DiagLog {
+            events: Vec<AudioEventDetail>,
+            voices: Vec<EmittedVoiceDetail>,
+        }
+        impl AudioMixObserver for DiagLog {
+            fn on_event(&mut self, detail: &AudioEventDetail) {
+                self.events.push(detail.clone());
+            }
+            fn on_voice(
+                &mut self,
+                detail: &EmittedVoiceDetail,
+                _mono: &[f32],
+                _components: &[crate::audio_diag::SynthesizedComponent],
+            ) {
+                self.voices.push(detail.clone());
+            }
+        }
+
+        let config = mini_ko_and_final_ko_raid_fixture()?;
+        let compiled = CompiledMatch::try_new(&config)?;
+        let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("diag.mp4"));
+        opts.max_ticks = Some(1200);
+        opts.post_ko_ticks = 20;
+
+        let baseline = prepare_timeline_and_audio(&config, &compiled, 76_003, 1200, &opts)?;
+        let baseline_wav = std::fs::read(
+            baseline
+                .sfx_guard
+                .as_ref()
+                .expect("baseline SFX wav must exist")
+                .path(),
+        )?;
+
+        let mut cap_obs = parity_reference::Data::default();
+        let mut diag_obs = DiagLog::default();
+        let diag = prepare_audio_diagnostic(&config, 76_003, &opts, &mut cap_obs, &mut diag_obs)?;
+
+        assert_eq!(diag.final_state_hash, baseline.final_state_hash);
+        assert_eq!(diag.timeline.output_frames, baseline.timeline.output_frames);
+        assert_eq!(diag.audio_route, Some(MasteredSfxRoute::DirectAacInput));
+        let track = diag
+            .track
+            .as_ref()
+            .expect("diagnostic track must be returned");
+        let diag_wav = cap_obs
+            .wav
+            .as_ref()
+            .expect("observer must receive mastered WAV");
+        assert_eq!(
+            diag_wav, &baseline_wav,
+            "prepare_audio_diagnostic mastered WAV must be bit-identical to production Pass 1"
+        );
+        let encoded_s16 =
+            crate::audio_diag::encode_pcm_s16_wav_bytes(2, &track.mastered_samples())?;
+        assert_eq!(
+            encoded_s16, baseline_wav,
+            "encode_pcm_s16_wav_bytes(track.mastered_samples()) must be bit-identical to write_wav"
+        );
+        assert!(
+            diag_obs
+                .events
+                .iter()
+                .any(|e| e.batch_kind == AudioBatchKind::Blow)
+                && diag_obs
+                    .events
+                    .iter()
+                    .any(|e| e.batch_kind == AudioBatchKind::Elimination),
+            "raid fixture must observe Blow and Elimination split batches"
+        );
+        assert!(
+            diag_obs
+                .voices
+                .iter()
+                .any(|v| v.origin == VoiceOrigin::FallbackKoPunch),
+            "Mini-KO split must observe FallbackKoPunch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mux_video_copy_with_audio_wav_preserves_video_bitstream_and_reports_av_timestamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "kurok_av_mux_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let silent_mp4 = dir.join("silent.mp4");
+        let audio_wav = dir.join("audio.wav");
+        let synced_mp4 = dir.join("synced.mp4");
+
+        // Create a deterministic 30-frame (0.5 s) silent 60 FPS H.264 MP4 matching production flags.
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#16191E:s=320x180:r=60:d=0.5",
+                "-frames:v",
+                "30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-video_track_timescale",
+                "60000",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&silent_mp4)
+            .status()?;
+        assert!(
+            status.success(),
+            "ffmpeg failed generating synthetic silent MP4"
+        );
+
+        // Exact 30 frames * 800 stereo sample frames = 24_000 stereo frames = 0.5 s.
+        let mut track = AudioTrack::with_seed(30, 48_209);
+        track.mix_frame_events(
+            5,
+            &[SimEvent::UltimateActivated {
+                tick: 6,
+                runner_id: String::from("demon_katana"),
+                ultimate_name: String::from("Iaido Flash Cut"),
+                duration_ticks: 44,
+                position: [0.0, 0.0],
+            }],
+            6.0,
+        );
+        track.write_wav(&audio_wav)?;
+
+        let src_probe = probe_silent_video_integrity(&silent_mp4)?;
+        assert_eq!(src_probe.nb_read_packets, 30);
+        assert_eq!(src_probe.audio_stream_count, 0);
+        assert_eq!(src_probe.video_stream_sha256.len(), 64);
+
+        let synced = mux_video_copy_with_audio_wav(&silent_mp4, &audio_wav, &synced_mp4)?;
+        assert_eq!(synced.video.nb_read_packets, 30);
+        assert_eq!(
+            synced.video.video_stream_sha256, src_probe.video_stream_sha256,
+            "video stream-copy bitstream SHA-256 must match source bit-identically"
+        );
+        assert_eq!(synced.audio_codec, "aac");
+        assert_eq!(synced.audio_sample_rate, 48_000);
+        assert_eq!(synced.audio_channels, 2);
+        assert!(
+            (synced.audio_duration_secs - 0.5).abs() < 0.06,
+            "AAC duration {} s should stay within priming/padding bounds of 0.5 s",
+            synced.audio_duration_secs
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

@@ -3,6 +3,7 @@
 mod capture;
 mod raid;
 mod render_cache;
+mod sfx_preview;
 mod tournament;
 mod vfx_preview;
 
@@ -22,7 +23,7 @@ use sim_core::{
 use sim_render::{
     AspectRatio, DEFAULT_ANNOUNCER_DB, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
     DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, MatchIntroAnnouncer, RenderConfig,
-    RenderTheme, export_match_to_mp4, export_match_to_mp4_observed, render_sfx_preview,
+    RenderTheme, export_match_to_mp4, export_match_to_mp4_observed,
 };
 
 /// Visual theme CLI value (`colosseum` or `dark`) for `sim-cli render`.
@@ -295,15 +296,9 @@ enum Commands {
         #[arg(long = "intro-announcer", value_enum, default_value_t = IntroAnnouncerArg::Matchup)]
         intro_announcer: IntroAnnouncerArg,
     },
-    /// Render a demo `.wav` of every procedural SFX (0.4 s gaps) incl. a 6x rapid parry combo.
-    SfxPreview {
-        /// Destination `.wav` output file path.
-        #[arg(long = "out", default_value = "sfx_preview.wav")]
-        out: PathBuf,
-        /// Deterministic seed driving per-event micro-variation.
-        #[arg(long = "seed", default_value_t = 48_209)]
-        seed: u64,
-    },
+    /// Render the legacy 19-cue procedural SFX demo reel, individual/catalog recipes, or an
+    /// occurrence-based Signature SFX Lab diagnostic package (with optional M7.0B AV sync).
+    SfxPreview(sfx_preview::SfxPreviewArgs),
     /// Run a full 16:9 8-weapon single-elimination tournament (BO3/BO1 Grand Final) into one output folder.
     Tournament {
         /// Path to the JSON `TournamentConfig` file.
@@ -516,7 +511,7 @@ fn main() -> Result<()> {
             post_ko_secs,
             intro_announcer,
         }),
-        Commands::SfxPreview { out, seed } => run_sfx_preview(&out, seed),
+        Commands::SfxPreview(args) => sfx_preview::run(&args),
         Commands::Tournament {
             config,
             out_dir,
@@ -600,39 +595,6 @@ fn main() -> Result<()> {
             shorts_hook_callout,
         }),
     }
-}
-
-fn run_sfx_preview(out_path: &Path, seed: u64) -> Result<()> {
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create output directory for {}",
-                out_path.display()
-            )
-        })?;
-    }
-    let started = Instant::now();
-    let preview = render_sfx_preview(seed);
-    preview
-        .track
-        .write_wav(out_path)
-        .with_context(|| format!("failed to write SFX preview to {}", out_path.display()))?;
-    for cue in &preview.cues {
-        println!("{:>6.2}s  {}", cue.start_secs, cue.label);
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let duration = preview.track.total_sample_frames() as f64 / 48_000.0;
-    println!(
-        "SFX_PREVIEW out={} seed={} cues={} duration={:.2}s elapsed={:.2}s",
-        out_path.display(),
-        seed,
-        preview.cues.len(),
-        duration,
-        started.elapsed().as_secs_f64()
-    );
-    Ok(())
 }
 
 fn print_starter_weapons() {

@@ -28,6 +28,8 @@ use std::f32::consts::{PI, TAU};
 
 use sim_core::WeaponArchetype;
 
+use crate::audio_diag::{CooldownRejection, SynthesizedComponent, SynthesizedVoice};
+
 /// Synthesis sample rate in Hz (identical to the video pipeline's audio track).
 pub const SFX_SAMPLE_RATE: u32 = 48_000;
 const SR: f32 = 48_000.0;
@@ -187,6 +189,50 @@ impl SfxKind {
             Self::WallClack => "WallClack",
             Self::HazardGrind => "HazardGrind",
             Self::ImpactPunch => "ImpactPunch",
+        }
+    }
+
+    /// Stable kebab-case CLI/filename slug for this recipe.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Parry => "parry",
+            Self::SlashLight => "slash-light",
+            Self::HitHeavy => "hit-heavy",
+            Self::PierceThrust => "pierce-thrust",
+            Self::BowRelease => "bow-release",
+            Self::MagicCast => "magic-cast",
+            Self::ShieldBlock => "shield-block",
+            Self::UltimateTrigger => "ultimate-trigger",
+            Self::KoFinish => "ko-finish",
+            Self::MiniKo => "mini-ko",
+            Self::WallTap => "wall-tap",
+            Self::WallClack => "wall-clack",
+            Self::HazardGrind => "hazard-grind",
+            Self::ImpactPunch => "impact-punch",
+        }
+    }
+
+    /// Parses a recipe slug (`"ultimate-trigger"`), `snake_case`, or `UpperCamelCase` name.
+    #[must_use]
+    pub fn from_slug(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
+        match normalized.as_str() {
+            "parry" => Some(Self::Parry),
+            "slash-light" | "slashlight" => Some(Self::SlashLight),
+            "hit-heavy" | "hitheavy" => Some(Self::HitHeavy),
+            "pierce-thrust" | "piercethrust" => Some(Self::PierceThrust),
+            "bow-release" | "bowrelease" => Some(Self::BowRelease),
+            "magic-cast" | "magiccast" => Some(Self::MagicCast),
+            "shield-block" | "shieldblock" => Some(Self::ShieldBlock),
+            "ultimate-trigger" | "ultimatetrigger" => Some(Self::UltimateTrigger),
+            "ko-finish" | "kofinish" => Some(Self::KoFinish),
+            "mini-ko" | "miniko" => Some(Self::MiniKo),
+            "wall-tap" | "walltap" => Some(Self::WallTap),
+            "wall-clack" | "wallclack" => Some(Self::WallClack),
+            "hazard-grind" | "hazardgrind" => Some(Self::HazardGrind),
+            "impact-punch" | "impactpunch" => Some(Self::ImpactPunch),
+            _ => None,
         }
     }
 }
@@ -472,33 +518,64 @@ fn secs(n: usize) -> f32 {
 /// variation, about `0.84..=1.19`), and an anti-click fade-out on its final 4 ms.
 #[must_use]
 pub fn synthesize(kind: SfxKind, params: SfxParams, seed: u64) -> Vec<f32> {
+    synthesize_inner(kind, params, seed, false).composite
+}
+
+/// Synthesizes one deterministic mono voice for `kind` while genuinely capturing its additive
+/// internal synthesis components during the exact same synthesis pass.
+///
+/// The composite voice is bit-identical to [`synthesize`], and every component is scaled by the
+/// composite voice's exact 4 ms anti-click fade and peak-normalization scale factor.
+#[must_use]
+pub fn synthesize_with_components(kind: SfxKind, params: SfxParams, seed: u64) -> SynthesizedVoice {
+    synthesize_inner(kind, params, seed, true)
+}
+
+fn synthesize_inner(
+    kind: SfxKind,
+    params: SfxParams,
+    seed: u64,
+    capture_components: bool,
+) -> SynthesizedVoice {
     let params = params.sanitized();
     let mut rng = SfxRng::new(seed);
     let variation = MicroVariation::from_rng(&mut rng);
     let pitch = params.pitch * variation.pitch_mult;
     let n = kind.len_samples();
+    let mut components = Vec::new();
+    let tap = capture_components.then_some(&mut components);
     let mut buf = match kind {
-        SfxKind::Parry => parry(n, pitch, &mut rng),
-        SfxKind::SlashLight => slash_light(n, pitch, params.intensity, &mut rng),
-        SfxKind::HitHeavy => hit_heavy(n, pitch, params.intensity, &mut rng),
-        SfxKind::PierceThrust => pierce_thrust(n, pitch, &mut rng),
-        SfxKind::BowRelease => bow_release(n, pitch, &mut rng),
-        SfxKind::MagicCast => magic_cast(n, pitch),
-        SfxKind::ShieldBlock => shield_block(n, pitch, &mut rng),
-        SfxKind::UltimateTrigger => ultimate_trigger(n, pitch, &mut rng),
-        SfxKind::KoFinish => ko_finish(n, pitch, &mut rng),
-        SfxKind::MiniKo => mini_ko(n, pitch, &mut rng),
-        SfxKind::WallTap => wall_tap(n, pitch, &mut rng),
-        SfxKind::WallClack => wall_clack(n, pitch, params.intensity, &mut rng),
-        SfxKind::HazardGrind => hazard_grind(n, pitch, &mut rng),
-        SfxKind::ImpactPunch => impact_punch(n, pitch, params.intensity, &mut rng),
+        SfxKind::Parry => parry(n, pitch, &mut rng, tap),
+        SfxKind::SlashLight => slash_light(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::HitHeavy => hit_heavy(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::PierceThrust => pierce_thrust(n, pitch, &mut rng, tap),
+        SfxKind::BowRelease => bow_release(n, pitch, &mut rng, tap),
+        SfxKind::MagicCast => magic_cast(n, pitch, tap),
+        SfxKind::ShieldBlock => shield_block(n, pitch, &mut rng, tap),
+        SfxKind::UltimateTrigger => ultimate_trigger(n, pitch, &mut rng, tap),
+        SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
+        SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
+        SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
+        SfxKind::WallClack => wall_clack(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::HazardGrind => hazard_grind(n, pitch, &mut rng, tap),
+        SfxKind::ImpactPunch => impact_punch(n, pitch, params.intensity, &mut rng, tap),
     };
-    finalize(&mut buf, variation.gain_mult * kind.output_gain());
-    buf
+    let output_gain_trim = kind.output_gain();
+    finalize_with_components(
+        &mut buf,
+        variation.gain_mult * output_gain_trim,
+        &mut components,
+    );
+    SynthesizedVoice {
+        composite: buf,
+        variation,
+        output_gain_trim,
+        components,
+    }
 }
 
 /// Anti-click fade-out, peak normalization to `1.0`, then gain jitter.
-fn finalize(buf: &mut [f32], gain: f32) {
+fn finalize_with_components(buf: &mut [f32], gain: f32, components: &mut [SynthesizedComponent]) {
     let len = buf.len();
     let fade = ((SFX_SAMPLE_RATE as usize * 4) / 1000).min(len / 4).max(1);
     for (k, s) in buf.iter_mut().rev().take(fade).enumerate() {
@@ -514,9 +591,46 @@ fn finalize(buf: &mut [f32], gain: f32) {
     for s in buf.iter_mut() {
         *s = if s.is_finite() { *s * scale } else { 0.0 };
     }
+    for comp in components {
+        for (k, s) in comp.samples.iter_mut().rev().take(fade).enumerate() {
+            *s *= k as f32 / fade as f32;
+        }
+        for s in &mut comp.samples {
+            *s = if s.is_finite() { *s * scale } else { 0.0 };
+        }
+    }
 }
 
-fn parry(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn push_component_samples(
+    tap: &mut Option<&mut Vec<SynthesizedComponent>>,
+    names: &[&'static str],
+    n: usize,
+) {
+    if let Some(list) = tap.as_deref_mut() {
+        list.reserve(names.len());
+        for &name in names {
+            list.push(SynthesizedComponent {
+                name,
+                samples: Vec::with_capacity(n),
+            });
+        }
+    }
+}
+
+fn record_components(tap: &mut Option<&mut Vec<SynthesizedComponent>>, values: &[f32]) {
+    if let Some(list) = tap.as_deref_mut() {
+        for (comp, &val) in list.iter_mut().zip(values) {
+            comp.samples.push(val);
+        }
+    }
+}
+
+fn parry(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Transient 0–15 ms: boosted 2.5–6 kHz band-pass noise (+2.8 dB) for sharp steel-scrape bite.
     // Ring 0–180 ms: inharmonic modal partials (1.0, 2.76, 5.40, 8.93) of ~1050 Hz, with drier
     // upper-partial decay so the tail stays crisp instead of bell-like.
@@ -530,6 +644,7 @@ fn parry(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
         *f = f0 * ratio * rng.next_bipolar().mul_add(0.004, 1.0);
     }
     let mut click_bp = Biquad::band(2_500.0, 6_000.0);
+    push_component_samples(&mut tap, &["click", "modal"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -544,18 +659,27 @@ fn parry(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
                 .zip(DECAYS)
                 .map(|((f, a), d)| (TAU * f * t).sin() * a * decay(t, d))
                 .sum();
-            click + modal * 0.5
+            let modal_part = modal * 0.5;
+            record_components(&mut tap, &[click, modal_part]);
+            click + modal_part
         })
         .collect()
 }
 
-fn slash_light(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn slash_light(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Tighter body punch (180 -> 75 Hz, -3.5 dB) so it contrasts with HitHeavy, led by a sharp
     // >4 kHz high-pass wind-slice (52 ms).
     let mut osc = Osc::default();
     let mut hp1 = Biquad::highpass(4_200.0, 0.707);
     let mut hp2 = Biquad::highpass(4_200.0, 0.707);
     let body_gain = 0.2f32.mul_add(intensity, 0.6);
+    push_component_samples(&mut tap, &["body", "slice"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -566,17 +690,25 @@ fn slash_light(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f3
                 * attack(t, 0.001)
                 * decay(t, 0.052)
                 * 1.3;
+            record_components(&mut tap, &[body, slice]);
             body + slice
         })
         .collect()
 }
 
-fn hit_heavy(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn hit_heavy(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Deeper body 150 -> 35 Hz (110 ms) + 800 Hz–2 kHz crunch (50 ms); crits push low-end.
     let mut osc = Osc::default();
     let mut crunch_bp = Biquad::band(800.0, 2_000.0);
     let body_gain = 0.5f32.mul_add(intensity, 1.0);
     let drive = 2.5 + intensity;
+    push_component_samples(&mut tap, &["body", "crunch"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -585,18 +717,25 @@ fn hit_heavy(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32>
                 * decay(t, 0.11)
                 * body_gain;
             let crunch = crunch_bp.process(rng.next_bipolar()) * decay(t, 0.05) * 3.0;
+            record_components(&mut tap, &[body, crunch]);
             body + crunch
         })
         .collect()
 }
 
-fn pierce_thrust(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn pierce_thrust(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Sharp 3.5–7.5 kHz point bite (25 ms) + >4.5 kHz high-pass thrust air (48 ms) over a lean
     // 240 -> 95 Hz body sweep (-3.8 dB) so thrust feels needle-sharp rather than kick-like.
     let mut osc = Osc::default();
     let mut bp = Biquad::band(3_500.0, 7_500.0);
     let mut hp1 = Biquad::highpass(4_500.0, 0.707);
     let mut hp2 = Biquad::highpass(4_500.0, 0.707);
+    push_component_samples(&mut tap, &["tip", "air", "body"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -606,16 +745,23 @@ fn pierce_thrust(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
             let body = saturate(osc.tick(glide(t, 240.0 * pitch, 95.0 * pitch, 0.055)), 1.8)
                 * decay(t, 0.055)
                 * 0.58;
+            record_components(&mut tap, &[tip, air, body]);
             tip + air + body
         })
         .collect()
 }
 
-fn bow_release(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn bow_release(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Damped string 220 -> 140 Hz (80 ms) + boosted band-pass arrow whoosh (+2.5 dB, 55 ms).
     const WHOOSH_SECS: f32 = 0.055;
     let mut osc = Osc::default();
     let mut bp = Biquad::bandpass(1_500.0, 2.0);
+    push_component_samples(&mut tap, &["twang", "whoosh"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -632,38 +778,61 @@ fn bow_release(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
             } else {
                 0.0
             };
+            record_components(&mut tap, &[twang, whoosh]);
             twang + whoosh
         })
         .collect()
 }
 
-fn magic_cast(n: usize, pitch: f32) -> Vec<f32> {
+fn magic_cast(n: usize, pitch: f32, mut tap: Option<&mut Vec<SynthesizedComponent>>) -> Vec<f32> {
     // Soft crystalline FM sparkle: carriers 880 / 1320 / 2640 Hz, ratio 1:2.5, gentle index
     // (0.88) and short 62 ms decay so rapid projectile volleys sit cleanly behind weapon duels.
     const CARRIERS: [(f32, f32); 3] = [(880.0, 1.0), (1_320.0, 0.7), (2_640.0, 0.25)];
+    push_component_samples(
+        &mut tap,
+        &["carrier_880", "carrier_1320", "carrier_2640"],
+        n,
+    );
     (0..n)
         .map(|i| {
             let t = time_at(i);
             let index = 0.88 * decay(t, 0.032);
-            let tone: f32 = CARRIERS
-                .iter()
-                .map(|&(fc, amp)| {
-                    let fc = fc * pitch;
-                    let modulator = (TAU * fc * 2.5 * t).sin() * index;
-                    (TAU * fc * t + modulator).sin() * amp
-                })
-                .sum();
-            tone * attack(t, 0.003) * decay(t, 0.062)
+            let mut parts = [0.0_f32; 3];
+            for (slot, &(fc, amp)) in parts.iter_mut().zip(&CARRIERS) {
+                let fc = fc * pitch;
+                let modulator = (TAU * fc * 2.5 * t).sin() * index;
+                *slot = (TAU * fc * t + modulator).sin() * amp;
+            }
+            let tone: f32 = parts.iter().copied().sum();
+            let att = attack(t, 0.003);
+            let dec = decay(t, 0.062);
+            if tap.is_some() {
+                record_components(
+                    &mut tap,
+                    &[
+                        parts[0] * att * dec,
+                        parts[1] * att * dec,
+                        parts[2] * att * dec,
+                    ],
+                );
+            }
+            tone * att * dec
         })
         .collect()
 }
 
-fn shield_block(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn shield_block(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Resonant clang (320 & 510 Hz + inharmonic 827 Hz, 160 ms) + thud 120 -> 55 Hz (80 ms).
     const MODES: [(f32, f32, f32); 3] =
         [(320.0, 1.0, 0.16), (510.0, 0.8, 0.14), (827.0, 0.35, 0.09)];
     let mut osc = Osc::default();
     let mut click_bp = Biquad::band(1_500.0, 4_000.0);
+    push_component_samples(&mut tap, &["clang", "thud", "click"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -671,6 +840,7 @@ fn shield_block(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
                 .iter()
                 .map(|&(f, a, d)| (TAU * f * pitch * t).sin() * a * decay(t, d))
                 .sum();
+            let clang_part = clang * 0.55;
             let thud = saturate(osc.tick(glide(t, 120.0 * pitch, 55.0 * pitch, 0.08)), 2.2)
                 * decay(t, 0.08)
                 * 0.9;
@@ -679,15 +849,22 @@ fn shield_block(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
             } else {
                 0.0
             };
-            clang * 0.55 + thud + click
+            record_components(&mut tap, &[clang_part, thud, click]);
+            clang_part + thud + click
         })
         .collect()
 }
 
-fn ultimate_trigger(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn ultimate_trigger(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Sub drop 110 -> 35 Hz (300 ms) + short 120 ms noise riser (600 Hz -> 5 kHz).
     let mut osc = Osc::default();
     let mut bp = Biquad::bandpass(600.0, 1.5);
+    push_component_samples(&mut tap, &["sub", "riser"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -709,12 +886,18 @@ fn ultimate_trigger(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
             } else {
                 0.0
             };
+            record_components(&mut tap, &[sub, riser]);
             sub + riser
         })
         .collect()
 }
 
-fn ko_finish(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn ko_finish(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Deep sub impact 90 -> 28 Hz (450 ms) + long, smoothly decaying metallic crash tail.
     const PARTIALS: [(f32, f32, f32); 6] = [
         (1.0, 0.6, 0.85),
@@ -727,6 +910,7 @@ fn ko_finish(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
     let mut osc = Osc::default();
     let mut crash_bp = Biquad::band(2_500.0, 9_000.0);
     let base = 620.0 * pitch;
+    push_component_samples(&mut tap, &["sub", "wash", "metal"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -738,13 +922,23 @@ fn ko_finish(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
                 .iter()
                 .map(|&(r, a, d)| (TAU * base * r * t).sin() * a * decay(t, d))
                 .sum();
-            let crash = (wash + metal * 0.35) * attack(t, 0.002) * 0.5;
+            let att = attack(t, 0.002);
+            let metal_scaled = metal * 0.35;
+            let crash = (wash + metal_scaled) * att * 0.5;
+            if tap.is_some() {
+                record_components(&mut tap, &[sub, wash * att * 0.5, metal_scaled * att * 0.5]);
+            }
             sub + crash
         })
         .collect()
 }
 
-fn mini_ko(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn mini_ko(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Crisp 320 ms metallic shatter break + punchy low thud (155 -> 48 Hz) so mid-raid
     // eliminations pop cleanly without stepping on ongoing multi-fighter combat.
     const PARTIALS: [(f32, f32, f32); 4] = [
@@ -756,6 +950,7 @@ fn mini_ko(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
     let mut osc = Osc::default();
     let mut shatter_bp = Biquad::band(2_200.0, 7_600.0);
     let base = 740.0 * pitch;
+    push_component_samples(&mut tap, &["thud", "crack", "metal_ring"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -767,30 +962,54 @@ fn mini_ko(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
                 .iter()
                 .map(|&(r, a, d)| (TAU * base * r * t).sin() * a * decay(t, d))
                 .sum();
-            thud * 0.85 + (crack + metal_ring * 0.42) * attack(t, 0.0015) * 0.55
+            let thud_part = thud * 0.85;
+            let att = attack(t, 0.0015);
+            let metal_scaled = metal_ring * 0.42;
+            if tap.is_some() {
+                record_components(
+                    &mut tap,
+                    &[thud_part, crack * att * 0.55, metal_scaled * att * 0.55],
+                );
+            }
+            thud_part + (crack + metal_scaled) * att * 0.55
         })
         .collect()
 }
 
-fn wall_tap(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn wall_tap(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Short dry stone knock (~190 Hz damped thump + brief grit).
+    push_component_samples(&mut tap, &["body", "grit"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
             let body =
                 (TAU * 190.0 * pitch * t).sin() * 0.5 + (TAU * 340.0 * pitch * t).sin() * 0.15;
+            let body_part = body * (-t * 115.0).exp();
             let grit = rng.next_bipolar() * (-t * 165.0).exp() * 0.45;
-            body * (-t * 115.0).exp() + grit
+            record_components(&mut tap, &[body_part, grit]);
+            body_part + grit
         })
         .collect()
 }
 
-fn wall_clack(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn wall_clack(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Crisp, short elastic clack/pop (~36 ms): fast pitched sine drop (520 -> 185 Hz) with a soft
     // woody 2nd harmonic and a tight 1.2–3.2 kHz band-pass transient click.
     let mut osc = Osc::default();
     let mut click_bp = Biquad::band(1_200.0, 3_200.0);
     let click_gain = 0.6f32.mul_add(intensity, 1.5);
+    push_component_samples(&mut tap, &["pop", "click"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -804,25 +1023,43 @@ fn wall_clack(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32
             } else {
                 0.0
             };
+            record_components(&mut tap, &[pop, click]);
             pop + click
         })
         .collect()
 }
 
-fn hazard_grind(n: usize, pitch: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn hazard_grind(
+    n: usize,
+    pitch: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Metallic iron cog scrape (~420 Hz FM + grit).
+    push_component_samples(&mut tap, &["fm", "grit"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
             let modulator = (TAU * 95.0 * t).sin() * 2.5;
             let fm = (TAU * 420.0 * pitch * t + modulator).sin();
             let grit = rng.next_bipolar() * 0.3;
-            (fm * 0.7 + grit) * (-t * 20.0).exp()
+            let env = (-t * 20.0).exp();
+            let fm_scaled = fm * 0.7;
+            if tap.is_some() {
+                record_components(&mut tap, &[fm_scaled * env, grit * env]);
+            }
+            (fm_scaled + grit) * env
         })
         .collect()
 }
 
-fn impact_punch(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f32> {
+fn impact_punch(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
     // Compact low-mid body thump (100–215 Hz sweep, ~42 ms) + crisp 1.8–4.8 kHz attack transient
     // so melee hits and KO blows punch cleanly through mobile speakers above the 60 Hz master HPF.
     let start_hz = (-20.0_f32).mul_add(intensity, 215.0) * pitch;
@@ -832,6 +1069,7 @@ fn impact_punch(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f
     let body_dur = 0.008_f32.mul_add(intensity, 0.036);
     let mut osc = Osc::default();
     let mut click_bp = Biquad::band(1_800.0, 4_800.0);
+    push_component_samples(&mut tap, &["body", "snap"], n);
     (0..n)
         .map(|i| {
             let t = time_at(i);
@@ -846,6 +1084,7 @@ fn impact_punch(n: usize, pitch: f32, intensity: f32, rng: &mut SfxRng) -> Vec<f
             } else {
                 0.0
             };
+            record_components(&mut tap, &[body, snap]);
             body + snap
         })
         .collect()
@@ -914,14 +1153,38 @@ impl EventCooldown {
         pos: usize,
         cooldown_samples: usize,
     ) -> bool {
+        self.check_and_allow_detailed(kind, source, pos, cooldown_samples)
+            .is_ok()
+    }
+
+    /// Evaluates the cooldown guard and records `pos` on success, or returns structured
+    /// [`CooldownRejection`] details when the trigger falls within `cooldown_samples`.
+    ///
+    /// # Errors
+    /// Returns [`CooldownRejection`] when `pos` is closer than `cooldown_samples` to the prior
+    /// allowed trigger for `(kind, source)`.
+    pub fn check_and_allow_detailed(
+        &mut self,
+        kind: SfxKind,
+        source: &str,
+        pos: usize,
+        cooldown_samples: usize,
+    ) -> Result<(), CooldownRejection> {
         let key = (kind, source.to_owned());
-        if let Some(&prev) = self.last.get(&key)
-            && pos.abs_diff(prev) < cooldown_samples
-        {
-            return false;
+        if let Some(&prev) = self.last.get(&key) {
+            let delta = pos.abs_diff(prev);
+            if delta < cooldown_samples {
+                return Err(CooldownRejection {
+                    kind,
+                    source_key: key.1,
+                    cooldown_samples,
+                    previous_sample: prev,
+                    delta_samples: delta,
+                });
+            }
         }
         self.last.insert(key, pos);
-        true
+        Ok(())
     }
 }
 
@@ -934,6 +1197,12 @@ pub struct Ducker {
 impl Ducker {
     /// Total span affected by one duck window (attack + hold + release).
     pub const WINDOW_SAMPLES: usize = DUCK_HOLD_SAMPLES + DUCK_RELEASE_SAMPLES;
+
+    /// Returns all registered duck window start sample positions in registration order.
+    #[must_use]
+    pub fn starts(&self) -> &[usize] {
+        &self.starts
+    }
 
     /// Registers a duck window at `start`; returns `false` if one already starts there.
     pub fn add(&mut self, start: usize) -> bool {

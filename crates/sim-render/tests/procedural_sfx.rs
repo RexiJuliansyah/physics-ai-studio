@@ -368,3 +368,394 @@ fn impact_punch_scales_by_tier_is_deterministic_never_clips_and_preserves_parry(
     );
     assert_eq!(parry_base.samples(), parry_tiered.samples());
 }
+
+#[test]
+fn synthesize_with_components_matches_synthesize_bit_identically_for_all_14_recipes() {
+    use sim_render::procedural_sfx::{SfxParams, synthesize, synthesize_with_components};
+
+    let params_cases = [
+        SfxParams::default(),
+        SfxParams {
+            pitch: 1.12,
+            intensity: 0.75,
+        },
+        SfxParams {
+            pitch: 0.86,
+            intensity: 0.85,
+        },
+    ];
+    let seeds = [1_u64, 42, 48_209, 76_003];
+
+    let mut total_components = 0_usize;
+    for kind in SfxKind::ALL {
+        for &params in &params_cases {
+            for &seed in &seeds {
+                let plain = synthesize(kind, params, seed);
+                let detailed = synthesize_with_components(kind, params, seed);
+                assert_eq!(
+                    plain,
+                    detailed.composite,
+                    "{} composite must be bit-identical for params={params:?} seed={seed}",
+                    kind.label()
+                );
+                assert!(
+                    !detailed.components.is_empty(),
+                    "{} must expose additive components",
+                    kind.label()
+                );
+                let mut sum = vec![0.0_f32; plain.len()];
+                for comp in &detailed.components {
+                    assert_eq!(
+                        comp.samples.len(),
+                        plain.len(),
+                        "{}.{} length mismatch",
+                        kind.label(),
+                        comp.name
+                    );
+                    assert!(comp.samples.iter().all(|s| s.is_finite()));
+                    for (acc, &s) in sum.iter_mut().zip(&comp.samples) {
+                        *acc += s;
+                    }
+                }
+                let max_err = plain
+                    .iter()
+                    .zip(&sum)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_err <= 1e-6,
+                    "{} component sum max_err={max_err} exceeds 1e-6",
+                    kind.label()
+                );
+            }
+        }
+        total_components += synthesize_with_components(kind, SfxParams::default(), 48_209)
+            .components
+            .len();
+    }
+    assert_eq!(
+        total_components, 33,
+        "all 14 recipes should expose 33 total additive components"
+    );
+}
+
+#[test]
+fn detailed_cooldown_reports_rejection_metadata_and_preserves_allow_semantics() {
+    use sim_render::procedural_sfx::EventCooldown;
+
+    let mut cd = EventCooldown::default();
+    assert!(
+        cd.check_and_allow_detailed(
+            SfxKind::HitHeavy,
+            "boss_executioner_axe",
+            153_600,
+            SfxKind::HitHeavy.cooldown_samples()
+        )
+        .is_ok()
+    );
+    let rej = cd
+        .check_and_allow_detailed(
+            SfxKind::HitHeavy,
+            "boss_executioner_axe",
+            154_400,
+            SfxKind::HitHeavy.cooldown_samples(),
+        )
+        .expect_err("duplicate hit 16.7 ms later must be suppressed");
+    assert_eq!(rej.kind, SfxKind::HitHeavy);
+    assert_eq!(rej.source_key, "boss_executioner_axe");
+    assert_eq!(rej.previous_sample, 153_600);
+    assert_eq!(rej.delta_samples, 800);
+    assert_eq!(rej.cooldown_samples, SfxKind::HitHeavy.cooldown_samples());
+    assert!(
+        cd.check_and_allow_detailed(
+            SfxKind::HitHeavy,
+            "boss_executioner_axe",
+            153_600 + SfxKind::HitHeavy.cooldown_samples(),
+            SfxKind::HitHeavy.cooldown_samples()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn float32_wav_preserves_over_unity_peaks_and_data_chunk_parser_handles_fact_chunk()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_render::audio_diag::{wav_data_chunk_range, write_pcm_f32_wav};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "kurok_f32_wav_test_{}_{}.wav",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let samples = [0.0_f32, 2.75_f32, -3.125_f32, 0.5_f32];
+    write_pcm_f32_wav(&tmp, 2, &samples)?;
+    let bytes = std::fs::read(&tmp)?;
+    let _ = std::fs::remove_file(&tmp);
+
+    let (offset, len) = wav_data_chunk_range(&bytes)?;
+    assert_eq!(len, samples.len() * 4);
+    let payload = &bytes[offset..offset + len];
+    let decoded: Vec<f32> = payload
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+    assert_eq!(decoded, samples);
+    Ok(())
+}
+
+fn simultaneous_raid_and_suppression_batches() -> (Vec<SimEvent>, Vec<SimEvent>, Vec<SimEvent>) {
+    let opening_batch = vec![
+        SimEvent::Enraged {
+            tick: 1,
+            runner_id: String::from("boss_axe"),
+            hp_ratio: 0.45,
+            position: [0.0, 0.0],
+        },
+        SimEvent::UltimateActivated {
+            tick: 1,
+            runner_id: String::from("boss_axe"),
+            ultimate_name: String::from("Guillotine Rampage"),
+            duration_ticks: 52,
+            position: [-1.0, 0.0],
+        },
+        SimEvent::UltimateActivated {
+            tick: 1,
+            runner_id: String::from("r1"),
+            ultimate_name: String::from("Gladiator Crescent"),
+            duration_ticks: 46,
+            position: [1.0, 0.0],
+        },
+        SimEvent::UltimateActivated {
+            tick: 1,
+            runner_id: String::from("r2"),
+            ultimate_name: String::from("Iaido Flash Cut"),
+            duration_ticks: 44,
+            position: [0.5, 0.0],
+        },
+        SimEvent::UltimateActivated {
+            tick: 1,
+            runner_id: String::from("r3"),
+            ultimate_name: String::from("Aegis Bastion Nova"),
+            duration_ticks: 54,
+            position: [-0.5, 0.0],
+        },
+        SimEvent::UltimateActivated {
+            tick: 1,
+            runner_id: String::from("r4"),
+            ultimate_name: String::from("Cyclone Volley"),
+            duration_ticks: 48,
+            position: [0.2, 0.0],
+        },
+        SimEvent::UltimateActivated {
+            tick: 1,
+            runner_id: String::from("r5"),
+            ultimate_name: String::from("Starfall Ricochet"),
+            duration_ticks: 54,
+            position: [-0.2, 0.0],
+        },
+    ];
+    let combat_batch = vec![
+        SimEvent::WallBounce {
+            tick: 11,
+            runner_id: String::from("r1"),
+            position: [2.0, 0.0],
+            speed: 1.0,
+        },
+        SimEvent::Healed {
+            tick: 11,
+            runner_id: String::from("r1"),
+            amount: 3.5,
+            position: [0.0, 0.0],
+        },
+        SimEvent::UltimateEnded {
+            tick: 11,
+            runner_id: String::from("r2"),
+            position: [0.0, 0.0],
+        },
+        impact("executioner_axe", 15.0),
+        impact("executioner_axe", 15.0),
+    ];
+    let mini_ko_elim = vec![SimEvent::Eliminated {
+        tick: 31,
+        runner_id: String::from("r2"),
+        killer_id: Some(String::from("boss_axe")),
+        position: [1.5, 0.0],
+    }];
+    (opening_batch, combat_batch, mini_ko_elim)
+}
+
+#[derive(Default)]
+struct DetailedCollector {
+    events: Vec<sim_render::audio_diag::AudioEventDetail>,
+    voices: Vec<(
+        sim_render::audio_diag::EmittedVoiceDetail,
+        Vec<f32>,
+        Vec<sim_render::audio_diag::SynthesizedComponent>,
+    )>,
+}
+
+impl sim_render::audio_diag::AudioMixObserver for DetailedCollector {
+    fn on_event(&mut self, detail: &sim_render::audio_diag::AudioEventDetail) {
+        self.events.push(detail.clone());
+    }
+    fn want_components(&self, detail: &sim_render::audio_diag::EmittedVoiceDetail) -> bool {
+        detail.kind == SfxKind::UltimateTrigger
+    }
+    fn on_voice(
+        &mut self,
+        detail: &sim_render::audio_diag::EmittedVoiceDetail,
+        mono: &[f32],
+        components: &[sim_render::audio_diag::SynthesizedComponent],
+    ) {
+        self.voices
+            .push((detail.clone(), mono.to_vec(), components.to_vec()));
+    }
+}
+
+fn run_simultaneous_raid_mix() -> (AudioTrack, AudioTrack, DetailedCollector) {
+    use sim_render::audio_diag::AudioBatchContext;
+    use sim_render::capture::AudioBatchKind;
+    use sim_render::hitstop::HitstopTier;
+
+    let (opening_batch, combat_batch, mini_ko_elim) = simultaneous_raid_and_suppression_batches();
+    let frames = 80_u64;
+    let mut plain = AudioTrack::with_seed(frames, 76_003);
+    plain.mix_frame_events_with_tier(0, &opening_batch, 6.0, HitstopTier::None);
+    plain.mix_frame_events_with_tier(10, &combat_batch, 6.0, HitstopTier::None);
+    plain.mix_frame_events_with_tier(30, &mini_ko_elim, 6.0, HitstopTier::MiniKo);
+    plain.apply_tail_fade_out(2_400);
+
+    let mut diag = AudioTrack::with_seed(frames, 76_003);
+    let mut obs = DetailedCollector::default();
+    let opening_ordinals: Vec<usize> = (0..opening_batch.len()).collect();
+    let combat_ordinals: Vec<usize> = (0..combat_batch.len()).collect();
+    diag.mix_frame_events_detailed(
+        &AudioBatchContext {
+            source_index: 0,
+            mixer_batch_ordinal: 0,
+            batch_kind: AudioBatchKind::All,
+            output_frame: 0,
+            arena_half_width: 6.0,
+            tier: HitstopTier::None,
+        },
+        &opening_batch,
+        &opening_ordinals,
+        &mut obs,
+    );
+    diag.mix_frame_events_detailed(
+        &AudioBatchContext {
+            source_index: 10,
+            mixer_batch_ordinal: 1,
+            batch_kind: AudioBatchKind::All,
+            output_frame: 10,
+            arena_half_width: 6.0,
+            tier: HitstopTier::None,
+        },
+        &combat_batch,
+        &combat_ordinals,
+        &mut obs,
+    );
+    diag.mix_frame_events_detailed(
+        &AudioBatchContext {
+            source_index: 30,
+            mixer_batch_ordinal: 2,
+            batch_kind: AudioBatchKind::Elimination,
+            output_frame: 30,
+            arena_half_width: 6.0,
+            tier: HitstopTier::MiniKo,
+        },
+        &mini_ko_elim,
+        &[1],
+        &mut obs,
+    );
+    diag.apply_tail_fade_out(2_400);
+    (plain, diag, obs)
+}
+
+#[test]
+fn detailed_mixer_observer_matches_production_and_distinguishes_suppression() {
+    use sim_render::audio_diag::{AudioBusKind, EventAudioOutcome, VoiceOrigin};
+
+    let (plain, diag, obs) = run_simultaneous_raid_mix();
+    assert_eq!(plain.samples(), diag.samples());
+    assert_eq!(plain.mastered_samples(), diag.mastered_samples());
+    assert_eq!(diag.tail_fade_samples(), 2_400);
+    assert!(matches!(
+        obs.events[7].outcome,
+        EventAudioOutcome::BelowThreshold {
+            metric: "wall_bounce_speed",
+            ..
+        }
+    ));
+    assert_eq!(obs.events[8].outcome, EventAudioOutcome::NoRecipe);
+    assert_eq!(obs.events[9].outcome, EventAudioOutcome::NoRecipe);
+    assert!(matches!(
+        obs.events[10].outcome,
+        EventAudioOutcome::Emitted { voice_count: 2 }
+    ));
+    assert!(matches!(
+        obs.events[11].outcome,
+        EventAudioOutcome::CooldownSuppressed(_)
+    ));
+    assert_eq!(obs.voices[0].0.bus, AudioBusKind::Sfx);
+    assert_eq!(obs.voices[0].2.len(), 2);
+    assert_eq!(obs.voices[1].0.bus, AudioBusKind::Ultimate);
+
+    let fallback = obs
+        .voices
+        .iter()
+        .find(|(d, _, _)| d.origin == VoiceOrigin::FallbackKoPunch)
+        .expect("MiniKo elimination batch must emit FallbackKoPunch");
+    assert_eq!(fallback.0.kind, SfxKind::ImpactPunch);
+    assert_eq!(fallback.0.original_event_ordinal, None);
+    assert_eq!(
+        fallback.0.voice_seed,
+        sim_render::procedural_sfx::event_seed(76_003, 30, 0x4B4F_504E)
+    );
+}
+
+#[test]
+fn pre_master_buses_reconstruct_linearly_while_nonlinear_master_and_hpf_state_diverge() {
+    use sim_render::procedural_sfx::MasterBus;
+
+    let (_, diag, _) = run_simultaneous_raid_mix();
+    assert!(peak(diag.ult_bus()) > 1.0);
+    assert_eq!(diag.duck_starts(), &[0]);
+
+    let ducked = diag.sfx_bus_ducked();
+    let max_bus_err = diag
+        .samples()
+        .iter()
+        .enumerate()
+        .map(|(i, &mix)| (mix - (ducked[i] + diag.ult_bus()[i])).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_bus_err <= 1e-6, "bus error {max_bus_err}");
+
+    let remastered = MasterBus::new().process_interleaved(diag.samples());
+    assert_eq!(remastered, diag.mastered_samples());
+    let master_sfx = MasterBus::new().process_interleaved(&ducked);
+    let master_ult = MasterBus::new().process_interleaved(diag.ult_bus());
+    let sum_diff = remastered
+        .iter()
+        .enumerate()
+        .map(|(i, &m)| (m - (master_sfx[i] + master_ult[i])).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(sum_diff > 0.05);
+
+    let mid_idx = 10 * SAMPLES_PER_TICK * 2;
+    let fresh_mid = MasterBus::new().process_interleaved(&diag.samples()[mid_idx..]);
+    let sliced_mid = &remastered[mid_idx..];
+    let hpf_diff = fresh_mid
+        .iter()
+        .zip(sliced_mid)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        hpf_diff > 1e-4,
+        "mid-match fresh MasterBus must differ from full-match slice due to 60 Hz HPF IIR state (diff={hpf_diff})"
+    );
+}
