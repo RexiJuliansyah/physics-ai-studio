@@ -4,6 +4,7 @@ mod capture;
 mod raid;
 mod render_cache;
 mod tournament;
+mod vfx_preview;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -195,6 +196,8 @@ struct HuntCliArgs {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Render a diagnostic view of an observed Signature activation.
+    VfxPreview(vfx_preview::PreviewArgs),
     /// List all 8 starter weapon IDs, display names, passives, and ultimates.
     Weapons,
     /// Export AI-ready JSON Schema files for `ArenaConfig`, `WeaponConfig`, `MatchConfig`, and `BossRaidConfig`.
@@ -450,6 +453,7 @@ fn main() -> Result<()> {
         bail!("missing subcommand (use `--help` or `--list-weapons`)");
     };
     match command {
+        Commands::VfxPreview(args) => vfx_preview::run(&args),
         Commands::Weapons => {
             print_starter_weapons();
             Ok(())

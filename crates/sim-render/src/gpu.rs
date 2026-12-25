@@ -9,7 +9,9 @@ use crate::error::RenderError;
 use crate::fx::FxState;
 use crate::mesh::{MeshBuilder, VERTEX_STRIDE_BYTES};
 use crate::palette::{BG_SANDSTONE_DARK, LinearColor, SURFACE};
-use crate::scene::{HookCalloutOverlay, build_scene_mesh_with_overlays, is_raid_layout};
+use crate::scene::{
+    HookCalloutOverlay, PreviewSelection, build_scene_mesh_selected, is_raid_layout,
+};
 use crate::{AspectRatio, RenderConfig, RenderTheme};
 
 const INITIAL_VERTEX_BYTES: usize = 512 * 1024;
@@ -272,6 +274,32 @@ impl OffscreenRenderer {
         match_banner: Option<&str>,
         hook_callout: Option<HookCalloutOverlay<'_>>,
     ) -> Result<&[u8], RenderError> {
+        self.render_frame_selected(
+            arena,
+            contestants,
+            snapshot,
+            fx,
+            match_banner,
+            hook_callout,
+            None,
+        )
+    }
+
+    /// Renders the production display snapshot with optional diagnostic visibility controls.
+    ///
+    /// # Errors
+    /// Returns a readback error if GPU buffer mapping fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_selected(
+        &mut self,
+        arena: &ArenaConfig,
+        contestants: &[ContestantConfig],
+        snapshot: &RenderSnapshot,
+        fx: &FxState,
+        match_banner: Option<&str>,
+        hook_callout: Option<HookCalloutOverlay<'_>>,
+        selection: Option<&PreviewSelection<'_>>,
+    ) -> Result<&[u8], RenderError> {
         let raid_mode = is_raid_layout(contestants, snapshot);
         let raid_clearance = raid_mode.then_some(match self.config.aspect {
             AspectRatio::Vertical9x16 => RAID_9X16_CLEARANCE,
@@ -301,7 +329,7 @@ impl OffscreenRenderer {
         } else {
             self.config.theme
         };
-        build_scene_mesh_with_overlays(
+        build_scene_mesh_selected(
             &mut self.mesh,
             cam,
             arena,
@@ -311,10 +339,15 @@ impl OffscreenRenderer {
             effective_theme,
             match_banner,
             hook_callout,
+            selection,
         );
-        let clear_color = match effective_theme {
-            RenderTheme::Colosseum => BG_SANDSTONE_DARK,
-            RenderTheme::Dark => SURFACE,
+        let clear_color = if selection.is_some() {
+            SURFACE
+        } else {
+            match effective_theme {
+                RenderTheme::Colosseum => BG_SANDSTONE_DARK,
+                RenderTheme::Dark => SURFACE,
+            }
         };
         self.submit_current_mesh_and_readback(clear_color)
     }

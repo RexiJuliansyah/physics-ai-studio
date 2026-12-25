@@ -462,6 +462,68 @@ pub fn build_scene_mesh_with_overlays(
     match_banner: Option<&str>,
     hook_callout: Option<HookCalloutOverlay<'_>>,
 ) {
+    build_scene_mesh_selected(
+        mesh,
+        cam,
+        arena,
+        contestants,
+        snapshot,
+        fx,
+        theme,
+        match_banner,
+        hook_callout,
+        None,
+    );
+}
+
+/// Diagnostic visibility preset applied during scene mesh emission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiagnosticLayerMode {
+    /// Isolates the selected fighter, its motion/slash trails, and the selected Signature overlay.
+    IsolatedCast,
+    /// Isolates only the selected Signature overlay geometry.
+    OverlayOnly,
+}
+
+/// Visibility controls applied while emitting diagnostic scene geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewSelection<'a> {
+    /// Identity of the selected fighter.
+    pub runner_id: &'a str,
+    /// Additional fighter shown for context (effective only in [`DiagnosticLayerMode::IsolatedCast`]).
+    pub context_runner_id: Option<&'a str>,
+    /// Diagnostic view preset (`IsolatedCast` or `OverlayOnly`).
+    pub mode: DiagnosticLayerMode,
+    /// Draw the selected runner's Signature overlay and Ultimate aura for this display frame.
+    pub draw_signature: bool,
+    /// Draw projectiles owned by the selected runner (cast ownership remains unknown).
+    pub owner_projectiles: bool,
+    /// Draw all global particles, rings and callouts as unattributed context.
+    pub global_fx: bool,
+}
+
+impl PreviewSelection<'_> {
+    /// Returns whether the selected fighter and its trails are visible in this mode.
+    #[must_use]
+    pub const fn draws_fighter(&self) -> bool {
+        matches!(self.mode, DiagnosticLayerMode::IsolatedCast)
+    }
+}
+
+/// Builds a diagnostic scene with the production layer ordering and geometry.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn build_scene_mesh_selected(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    arena: &ArenaConfig,
+    contestants: &[ContestantConfig],
+    snapshot: &RenderSnapshot,
+    fx: &FxState,
+    theme: RenderTheme,
+    match_banner: Option<&str>,
+    hook_callout: Option<HookCalloutOverlay<'_>>,
+    selection: Option<&PreviewSelection<'_>>,
+) {
     mesh.clear();
 
     let contestant_map: BTreeMap<&str, &ContestantConfig> =
@@ -473,46 +535,80 @@ pub fn build_scene_mesh_with_overlays(
         .collect();
 
     // 0.5. Warm Sandstone Colosseum outer tribunes, pillars, and cloth banners.
-    match (cam.aspect, theme) {
-        (crate::AspectRatio::Widescreen16x9, RenderTheme::Colosseum) => {
-            draw_tournament_colosseum_surroundings(mesh, cam, &contestant_map, snapshot);
+    if selection.is_none() {
+        match (cam.aspect, theme) {
+            (crate::AspectRatio::Widescreen16x9, RenderTheme::Colosseum) => {
+                draw_tournament_colosseum_surroundings(mesh, cam, &contestant_map, snapshot);
+            }
+            (crate::AspectRatio::Vertical9x16, RenderTheme::Colosseum) => {
+                draw_shorts_colosseum_surroundings(mesh, cam, &contestant_map, snapshot);
+            }
+            (_, RenderTheme::Dark) => {}
         }
-        (crate::AspectRatio::Vertical9x16, RenderTheme::Colosseum) => {
-            draw_shorts_colosseum_surroundings(mesh, cam, &contestant_map, snapshot);
-        }
-        (_, RenderTheme::Dark) => {}
     }
 
     // 1. Colosseum stone floor & architectural rings (zero residual floor X hit-mark decals).
-    draw_arena_floor(mesh, cam, arena, &prefab_poses);
+    if selection.is_none() {
+        draw_arena_floor(mesh, cam, arena, &prefab_poses);
+    }
 
     // 2. Offset 2.5D ground drop shadows (cogs, bodies, weapons — follows victim hitstop jitter).
     // Note: `StoneSpawnPit` prefabs remain active in `sim-core` for spawn coordinates and launch
     // velocity, while their dark circular floor rings are intentionally omitted for a clean arena.
-    draw_drop_shadows(
-        mesh,
-        cam,
-        arena,
-        &prefab_poses,
-        &contestant_map,
-        snapshot,
-        fx,
-    );
+    if selection.is_none() {
+        draw_drop_shadows(
+            mesh,
+            cam,
+            arena,
+            &prefab_poses,
+            &contestant_map,
+            snapshot,
+            fx,
+        );
+    }
 
     let orb_palettes = resolve_scene_orb_palettes(snapshot, &contestant_map);
 
     // 4.5. Subtle low-opacity tapered motion trails behind moving fighter orbs (drawn before walls
     // & cogs so boundary stone naturally clips the oldest trailing rim on tight bounces).
-    draw_orb_motion_trails(mesh, cam, &contestant_map, &orb_palettes, snapshot, fx);
+    if selection.is_none_or(PreviewSelection::draws_fighter) {
+        draw_orb_motion_trails(
+            mesh,
+            cam,
+            &contestant_map,
+            &orb_palettes,
+            snapshot,
+            fx,
+            selection,
+        );
+    }
 
     // 5. Colosseum outer stone walls & RotatingIronCog hazards.
-    draw_arena_walls_and_hazards(mesh, cam, arena, &prefab_poses);
+    if selection.is_none() {
+        draw_arena_walls_and_hazards(mesh, cam, arena, &prefab_poses);
+    }
 
     // 5.5. Semi-transparent 2D weapon arc slash trails (drawn behind balls & blades so ink outlines stay crisp).
-    draw_weapon_slash_trails(mesh, cam, &contestant_map, &orb_palettes, snapshot, fx);
+    if selection.is_none_or(PreviewSelection::draws_fighter) {
+        draw_weapon_slash_trails(
+            mesh,
+            cam,
+            &contestant_map,
+            &orb_palettes,
+            snapshot,
+            fx,
+            selection,
+        );
+    }
 
     // 6. Active runner bodies & rotating weapons (cel-shaded vivid enamel rings, dark core & @kurok2d eyes).
     for body in &snapshot.bodies {
+        if selection.is_some_and(|s| {
+            !s.draws_fighter()
+                || (body.id != s.runner_id && Some(body.id.as_str()) != s.context_runner_id)
+        }) {
+            continue;
+        }
         if body.eliminated {
             continue;
         }
@@ -534,6 +630,7 @@ pub fn build_scene_mesh_with_overlays(
             palette,
             is_solid_flash,
             snapshot.tick,
+            selection,
         );
     }
 
@@ -548,46 +645,56 @@ pub fn build_scene_mesh_with_overlays(
             &orb_palettes,
             snapshot,
             raid_mode,
+            selection,
         );
     }
 
     // 6.5. Deterministic flat 2D projectiles (`Arrow`, `ArcaneOrb`, `CrescentSlash`).
-    draw_projectiles(
-        mesh,
-        cam,
-        &contestant_map,
-        &orb_palettes,
-        snapshot,
-        fx,
-        raid_mode,
-    );
+    if selection.is_none_or(|s| s.owner_projectiles) {
+        draw_projectiles(
+            mesh,
+            cam,
+            &contestant_map,
+            &orb_palettes,
+            snapshot,
+            fx,
+            raid_mode,
+            selection,
+        );
+    }
 
     // 6.75. Bold outlined diegetic HP integers directly beneath alive fighters (above weapons,
     // beneath floating damage popups & HUD so readouts stay legible without covering eyes).
-    draw_runner_hp_readouts(
-        mesh,
-        cam,
-        arena,
-        &prefab_poses,
-        &contestant_map,
-        snapshot,
-        fx,
-    );
+    if selection.is_none() {
+        draw_runner_hp_readouts(
+            mesh,
+            cam,
+            arena,
+            &prefab_poses,
+            &contestant_map,
+            snapshot,
+            fx,
+        );
+    }
 
     // 7. Dynamic FX (shock rings, sparks, dust puffs, floating callouts).
-    draw_fx_layer(mesh, cam, fx, raid_mode);
+    if selection.is_none_or(|s| s.global_fx) {
+        draw_fx_layer(mesh, cam, fx, raid_mode);
+    }
 
     // 8. Clean non-neon HUD bars (top/bottom safe margins), hook callout & KO banner.
-    draw_hud(
-        mesh,
-        cam,
-        &contestant_map,
-        snapshot,
-        fx,
-        theme,
-        match_banner,
-        hook_callout,
-    );
+    if selection.is_none() {
+        draw_hud(
+            mesh,
+            cam,
+            &contestant_map,
+            snapshot,
+            fx,
+            theme,
+            match_banner,
+            hook_callout,
+        );
+    }
 }
 
 fn resolve_scene_orb_palettes<'a>(
@@ -1894,9 +2001,13 @@ fn draw_orb_motion_trails(
     orb_palettes: &BTreeMap<&str, OrbPalette>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
+    selection: Option<&PreviewSelection<'_>>,
 ) {
     let mut scratch: Vec<[f32; 2]> = Vec::with_capacity(crate::fx::MAX_ORB_TRAIL_SAMPLES + 1);
     for body in &snapshot.bodies {
+        if selection.is_some_and(|s| body.id != s.runner_id) {
+            continue;
+        }
         if body.eliminated {
             continue;
         }
@@ -1967,8 +2078,12 @@ fn draw_weapon_slash_trails(
     orb_palettes: &BTreeMap<&str, OrbPalette>,
     snapshot: &RenderSnapshot,
     fx: &FxState,
+    selection: Option<&PreviewSelection<'_>>,
 ) {
     for body in &snapshot.bodies {
+        if selection.is_some_and(|s| body.id != s.runner_id) {
+            continue;
+        }
         if body.eliminated {
             continue;
         }
@@ -2122,6 +2237,7 @@ fn draw_runner_and_weapon(
     palette: OrbPalette,
     is_solid_flash: bool,
     tick: u64,
+    selection: Option<&PreviewSelection<'_>>,
 ) {
     let accent = palette.ring;
     let body_r = effective_body_radius(body, cfg);
@@ -2211,7 +2327,11 @@ fn draw_runner_and_weapon(
 
     // 0.5. Flat 2D concentric aura when Ultimate Skill is active:
     // outer contestant-accent ring -> crisp `#1B1917` ink rim -> inner forged gold (`#F2B84B`) ring.
-    if body.ultimate_active_ticks > 0 {
+    // During diagnostic occurrence isolation, suppress the selected runner's Ultimate aura whenever
+    // a different activation ordinal is active on the display snapshot.
+    if body.ultimate_active_ticks > 0
+        && selection.is_none_or(|s| body.id != s.runner_id || s.draw_signature)
+    {
         let pulse = ((tick as f32) * 0.25).sin() * 0.05;
         mesh.push_world_ring(
             cam,
@@ -2565,6 +2685,7 @@ fn arena_hp_horizontal_bounds(
 }
 
 #[allow(clippy::cast_precision_loss)]
+#[allow(clippy::too_many_arguments)]
 fn draw_projectiles(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
@@ -2573,8 +2694,12 @@ fn draw_projectiles(
     snapshot: &RenderSnapshot,
     fx: &FxState,
     raid_mode: bool,
+    selection: Option<&PreviewSelection<'_>>,
 ) {
     for proj in &snapshot.projectiles {
+        if selection.is_some_and(|s| proj.owner_id != s.runner_id) {
+            continue;
+        }
         let (accent, highlight) = orb_palettes
             .get(proj.owner_id.as_str())
             .map(|p| (p.ring, p.highlight))
@@ -2675,8 +2800,12 @@ fn draw_signature_effects(
     orb_palettes: &BTreeMap<&str, OrbPalette>,
     snapshot: &RenderSnapshot,
     raid_mode: bool,
+    selection: Option<&PreviewSelection<'_>>,
 ) {
     for eff in &snapshot.signature_effects {
+        if selection.is_some_and(|s| !s.draw_signature || eff.runner_id != s.runner_id) {
+            continue;
+        }
         let role = contestant_map
             .get(eff.runner_id.as_str())
             .map_or(FighterRole::Normal, |c| c.role);

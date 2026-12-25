@@ -46,6 +46,508 @@ use sim_render::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn diagnostic_scene_filters_geometry_without_changing_full_scene() -> TestResult {
+    use sim_render::scene::{
+        DiagnosticLayerMode, PreviewSelection, build_scene_mesh_selected,
+        build_scene_mesh_with_overlays,
+    };
+
+    let mut cfg = sim_core::build_duel_match_with_arena(
+        48_209,
+        "titan_bow",
+        "primal_spear",
+        ArenaPreset::ChamferedSquare,
+    )?;
+    cfg.rules.ultimates_enabled = true;
+    cfg.rules.ultimate_mode = sim_core::UltimateMode::Signature;
+    for contestant in &mut cfg.contestants {
+        contestant.overrides = Some(FighterOverride {
+            initial_ult_gauge: Some(100.0),
+            ..FighterOverride::default()
+        });
+    }
+    let mut world = SimulationWorld::try_new(&cfg)?;
+    let snapshot = world.step_tick();
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snapshot, &cfg.contestants);
+    let cam = Camera2D::fit_arena(RenderConfig::new(AspectRatio::Vertical9x16), &cfg.arena);
+    let mut production = MeshBuilder::default();
+    let mut selected = MeshBuilder::default();
+    build_scene_mesh_with_overlays(
+        &mut production,
+        cam,
+        &cfg.arena,
+        &cfg.contestants,
+        &snapshot,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+    );
+    build_scene_mesh_selected(
+        &mut selected,
+        cam,
+        &cfg.arena,
+        &cfg.contestants,
+        &snapshot,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(production.vertex_bytes(), selected.vertex_bytes());
+    assert_eq!(production.index_bytes(), selected.index_bytes());
+
+    let runner_id = snapshot
+        .signature_effects
+        .first()
+        .ok_or("missing signature")?
+        .runner_id
+        .as_str();
+    let mut selection = PreviewSelection {
+        runner_id,
+        context_runner_id: None,
+        mode: DiagnosticLayerMode::OverlayOnly,
+        draw_signature: true,
+        owner_projectiles: false,
+        global_fx: false,
+    };
+    build_scene_mesh_selected(
+        &mut selected,
+        cam,
+        &cfg.arena,
+        &cfg.contestants,
+        &snapshot,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&selection),
+    );
+    assert!(selected.index_count() > 0);
+    selection.draw_signature = false;
+    build_scene_mesh_selected(
+        &mut selected,
+        cam,
+        &cfg.arena,
+        &cfg.contestants,
+        &snapshot,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&selection),
+    );
+    assert_eq!(selected.index_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_signature_mesh_supports_all_weapons_in_both_aspects() -> TestResult {
+    use sim_render::scene::{DiagnosticLayerMode, PreviewSelection, build_scene_mesh_selected};
+    let pairs = [
+        ("titan_bow", "primal_spear"),
+        ("colosseum_gladius", "demon_katana"),
+        ("dragon_slayer", "aegis_shield"),
+        ("arcane_wand", "executioner_axe"),
+    ];
+    for (left, right) in pairs {
+        let mut cfg = sim_core::build_duel_match_with_arena(
+            48_209,
+            left,
+            right,
+            ArenaPreset::ChamferedSquare,
+        )?;
+        cfg.rules.ultimates_enabled = true;
+        cfg.rules.ultimate_mode = sim_core::UltimateMode::Signature;
+        for contestant in &mut cfg.contestants {
+            contestant.overrides = Some(FighterOverride {
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            });
+        }
+        let mut world = SimulationWorld::try_new(&cfg)?;
+        let snapshot = world.step_tick();
+        let mut fx = FxState::default();
+        fx.update_with_contestants(&snapshot, &cfg.contestants);
+        assert_eq!(snapshot.signature_effects.len(), 2);
+        for aspect in [AspectRatio::Widescreen16x9, AspectRatio::Vertical9x16] {
+            let cam = Camera2D::fit_arena(RenderConfig::new(aspect), &cfg.arena);
+            for effect in &snapshot.signature_effects {
+                let selection = PreviewSelection {
+                    runner_id: &effect.runner_id,
+                    context_runner_id: None,
+                    mode: DiagnosticLayerMode::OverlayOnly,
+                    draw_signature: true,
+                    owner_projectiles: false,
+                    global_fx: false,
+                };
+                let mut mesh = MeshBuilder::default();
+                build_scene_mesh_selected(
+                    &mut mesh,
+                    cam,
+                    &cfg.arena,
+                    &cfg.contestants,
+                    &snapshot,
+                    &fx,
+                    RenderTheme::Colosseum,
+                    None,
+                    None,
+                    Some(&selection),
+                );
+                assert!(mesh.index_count() > 0, "{} in {aspect:?}", effect.runner_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_overlapping_duplicate_raid_fixture()
+-> Result<(sim_core::MatchConfig, sim_core::RenderSnapshot, FxState), Box<dyn std::error::Error>> {
+    use sim_core::{ProjectileKind, ProjectileState};
+    let raid_cfg = BossRaidConfig {
+        title: String::from("Duplicate Identity Isolation Test"),
+        boss_weapon_id: String::from("executioner_axe"),
+        boss_base_overrides: FighterOverride {
+            size_scale: Some(1.45),
+            role_hp_mult: Some(3.0),
+            initial_ult_gauge: Some(100.0),
+            ..FighterOverride::default()
+        },
+        raider_base_overrides: FighterOverride {
+            initial_ult_gauge: Some(100.0),
+            ..FighterOverride::default()
+        },
+        arena: ArenaPreset::ChamferedSquare,
+        physics: PhysicsProfile::Bouncy,
+        ultimates: true,
+        ultimate_mode: sim_core::UltimateMode::Signature,
+        raid_seed: 48_209,
+        carry_over: RaidCarryOverMode::ResetPerWave,
+        waves: vec![RaidWaveConfig {
+            label: String::from("W1"),
+            raider_weapon_ids: vec![
+                String::from("colosseum_gladius"),
+                String::from("colosseum_gladius"),
+            ],
+            arena_scale: Some(1.0),
+            boss_overrides: None,
+            raider_overrides: None,
+            ..RaidWaveConfig::default()
+        }],
+        seed_hunt: sim_core::SeedHuntParams::default(),
+        seed_overrides: BTreeMap::new(),
+    };
+    let match_cfg = build_raid_wave_match(&raid_cfg, 0, 48_209, None, None)?;
+    let mut world = SimulationWorld::try_new(&match_cfg)?;
+    let mut snapshot = world.step_tick();
+    let mut fx = FxState::default();
+    fx.update_with_contestants(&snapshot, &match_cfg.contestants);
+
+    let raider_ids: Vec<String> = match_cfg
+        .contestants
+        .iter()
+        .filter(|c| c.role == sim_core::FighterRole::Raider)
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(raider_ids.len(), 2);
+    let shared_pos = [1.5_f32, -0.5_f32];
+    for body in &mut snapshot.bodies {
+        if raider_ids.contains(&body.id) {
+            body.position = shared_pos;
+        }
+    }
+    for eff in &mut snapshot.signature_effects {
+        if raider_ids.contains(&eff.runner_id) {
+            eff.origin = shared_pos;
+        }
+    }
+    for (idx, rid) in raider_ids.iter().enumerate() {
+        snapshot.projectiles.push(ProjectileState {
+            id: 101 + idx as u64,
+            owner_id: rid.clone(),
+            kind: ProjectileKind::CrescentSlash,
+            x: 1.8,
+            y: -0.5,
+            vx: if idx == 0 { 9.0 } else { -9.0 },
+            vy: 0.0,
+            radius: 0.5,
+            damage: 8.0,
+            ttl_ticks: 40,
+            remaining_bounces: 0,
+            bounce_count: 0,
+        });
+    }
+    Ok((match_cfg, snapshot, fx))
+}
+
+#[test]
+fn diagnostic_mesh_masks_by_identity_not_coordinates_and_preserves_owner_projectiles() -> TestResult
+{
+    use sim_render::scene::{DiagnosticLayerMode, PreviewSelection, build_scene_mesh_selected};
+
+    let (match_cfg, snapshot, fx) = build_overlapping_duplicate_raid_fixture()?;
+    let raider_ids: Vec<&str> = match_cfg
+        .contestants
+        .iter()
+        .filter(|c| c.role == sim_core::FighterRole::Raider)
+        .map(|c| c.id.as_str())
+        .collect();
+    let (r1, r2) = (raider_ids[0], raider_ids[1]);
+    let cam = Camera2D::fit_arena_with_clearance(
+        RenderConfig::new(AspectRatio::Vertical9x16),
+        &match_cfg.arena,
+        sim_render::RAID_9X16_CLEARANCE,
+    );
+    let sel_r1 = PreviewSelection {
+        runner_id: r1,
+        context_runner_id: None,
+        mode: DiagnosticLayerMode::OverlayOnly,
+        draw_signature: true,
+        owner_projectiles: false,
+        global_fx: false,
+    };
+    let mut mesh_a = MeshBuilder::default();
+    build_scene_mesh_selected(
+        &mut mesh_a,
+        cam,
+        &match_cfg.arena,
+        &match_cfg.contestants,
+        &snapshot,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&sel_r1),
+    );
+    assert!(mesh_a.index_count() > 0);
+
+    // Mutate overlapping duplicate raider r2: r1's isolated mesh stays byte-identical.
+    let mut mutated = snapshot.clone();
+    for eff in &mut mutated.signature_effects {
+        if eff.runner_id == r2 {
+            eff.angle_rad += 1.25;
+            eff.radius_m += 2.0;
+        }
+    }
+    let mut mesh_b = MeshBuilder::default();
+    build_scene_mesh_selected(
+        &mut mesh_b,
+        cam,
+        &match_cfg.arena,
+        &match_cfg.contestants,
+        &mutated,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&sel_r1),
+    );
+    assert_eq!(mesh_a.vertex_bytes(), mesh_b.vertex_bytes());
+    assert_eq!(mesh_a.index_bytes(), mesh_b.index_bytes());
+
+    // Contextual owner-projectiles emits ONLY r1's projectile (ignoring overlapping r2 projectile).
+    let sel_r1_proj = PreviewSelection {
+        owner_projectiles: true,
+        ..sel_r1
+    };
+    let mut mesh_proj = MeshBuilder::default();
+    build_scene_mesh_selected(
+        &mut mesh_proj,
+        cam,
+        &match_cfg.arena,
+        &match_cfg.contestants,
+        &snapshot,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&sel_r1_proj),
+    );
+    assert!(mesh_proj.index_count() > mesh_a.index_count());
+    let mut without_r2_proj = snapshot;
+    without_r2_proj.projectiles.retain(|p| p.owner_id != r2);
+    let mut mesh_proj_no_r2 = MeshBuilder::default();
+    build_scene_mesh_selected(
+        &mut mesh_proj_no_r2,
+        cam,
+        &match_cfg.arena,
+        &match_cfg.contestants,
+        &without_r2_proj,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&sel_r1_proj),
+    );
+    assert_eq!(mesh_proj.vertex_bytes(), mesh_proj_no_r2.vertex_bytes());
+    assert_eq!(mesh_proj.index_bytes(), mesh_proj_no_r2.index_bytes());
+    Ok(())
+}
+
+#[test]
+fn diagnostic_mesh_suppresses_inactive_aura_and_uses_surface_clear_color() -> TestResult {
+    use sim_render::scene::{DiagnosticLayerMode, PreviewSelection, build_scene_mesh_selected};
+
+    let (match_cfg, snapshot, fx) = build_overlapping_duplicate_raid_fixture()?;
+    let boss = match_cfg
+        .contestants
+        .iter()
+        .find(|c| c.role == sim_core::FighterRole::RaidBoss)
+        .ok_or("missing boss")?
+        .id
+        .as_str();
+    let cam = Camera2D::fit_arena_with_clearance(
+        RenderConfig::new(AspectRatio::Vertical9x16),
+        &match_cfg.arena,
+        sim_render::RAID_9X16_CLEARANCE,
+    );
+    let sel_boss_active = PreviewSelection {
+        runner_id: boss,
+        context_runner_id: None,
+        mode: DiagnosticLayerMode::IsolatedCast,
+        draw_signature: true,
+        owner_projectiles: false,
+        global_fx: false,
+    };
+    let sel_boss_suppressed = PreviewSelection {
+        draw_signature: false,
+        ..sel_boss_active
+    };
+    let mut mesh_boss_on = MeshBuilder::default();
+    let mut mesh_boss_off = MeshBuilder::default();
+    build_scene_mesh_selected(
+        &mut mesh_boss_on,
+        cam,
+        &match_cfg.arena,
+        &match_cfg.contestants,
+        &snapshot,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&sel_boss_active),
+    );
+    build_scene_mesh_selected(
+        &mut mesh_boss_off,
+        cam,
+        &match_cfg.arena,
+        &match_cfg.contestants,
+        &snapshot,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&sel_boss_suppressed),
+    );
+    assert!(mesh_boss_off.index_count() > 0);
+    assert!(mesh_boss_on.index_count() > mesh_boss_off.index_count());
+
+    // Confirm neutral SURFACE clear color matches `render_custom_frame` (empty SURFACE pass) bit-exact.
+    let mut renderer = OffscreenRenderer::try_new(RenderConfig::new(AspectRatio::Vertical9x16))?;
+    let expected_surface = renderer.render_custom_frame(|_, _| {})?[..4].to_vec();
+    let rgba = renderer.render_frame_selected(
+        &match_cfg.arena,
+        &match_cfg.contestants,
+        &snapshot,
+        &fx,
+        None,
+        None,
+        Some(&sel_boss_active),
+    )?;
+    assert_eq!(&rgba[..4], expected_surface.as_slice());
+    Ok(())
+}
+
+#[test]
+fn diagnostic_overlay_reflects_empowered_state_transition_on_display_snapshot() -> TestResult {
+    use sim_render::scene::{DiagnosticLayerMode, PreviewSelection, build_scene_mesh_selected};
+
+    let mut cfg = sim_core::build_duel_match_with_arena(
+        48_209,
+        "executioner_axe",
+        "aegis_shield",
+        ArenaPreset::ChamferedSquare,
+    )?;
+    cfg.rules.ultimates_enabled = true;
+    cfg.rules.ultimate_mode = sim_core::UltimateMode::Signature;
+    cfg.contestants[0].overrides = Some(FighterOverride {
+        initial_ult_gauge: Some(100.0),
+        initial_hp: Some(150.0),
+        enrage_hp_threshold: Some(0.99),
+        ..FighterOverride::default()
+    });
+    let mut world = SimulationWorld::try_new(&cfg)?;
+    let mut snap = None;
+    for _ in 0..60 {
+        let candidate = world.step_tick();
+        if candidate.signature_effects.iter().any(|e| {
+            e.runner_id == "executioner_axe"
+                && e.phase == sim_core::SignaturePhase::Active
+                && e.empowered
+                && e.step_index >= 1
+        }) {
+            snap = Some(candidate);
+            break;
+        }
+    }
+    let snap = snap.ok_or("expected empowered GuillotineRampage step_index >= 1 snapshot")?;
+    let fx = FxState::default();
+    let cam = Camera2D::fit_arena(RenderConfig::new(AspectRatio::Vertical9x16), &cfg.arena);
+    let sel = PreviewSelection {
+        runner_id: "executioner_axe",
+        context_runner_id: None,
+        mode: DiagnosticLayerMode::OverlayOnly,
+        draw_signature: true,
+        owner_projectiles: false,
+        global_fx: false,
+    };
+
+    let mut normal_snap = snap.clone();
+    for eff in &mut normal_snap.signature_effects {
+        eff.empowered = false;
+    }
+    let mut empowered_snap = snap;
+    for eff in &mut empowered_snap.signature_effects {
+        eff.empowered = true;
+    }
+
+    let mut mesh_normal = MeshBuilder::default();
+    let mut mesh_empowered = MeshBuilder::default();
+    build_scene_mesh_selected(
+        &mut mesh_normal,
+        cam,
+        &cfg.arena,
+        &cfg.contestants,
+        &normal_snap,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&sel),
+    );
+    build_scene_mesh_selected(
+        &mut mesh_empowered,
+        cam,
+        &cfg.arena,
+        &cfg.contestants,
+        &empowered_snap,
+        &fx,
+        RenderTheme::Colosseum,
+        None,
+        None,
+        Some(&sel),
+    );
+    assert!(mesh_normal.index_count() > 0);
+    assert!(
+        mesh_empowered.index_count() > mesh_normal.index_count(),
+        "empowered Guillotine Rampage shockwave must emit additional geometry on display snapshot"
+    );
+    Ok(())
+}
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -1829,6 +2331,47 @@ fn signature_vfx_all_eight_weapons_render_cleanly_in_16x9_and_9x16_safe_zone() -
                 assert_eq!(buf16.len(), 1920 * 1080 * 4);
                 let buf9 = r9.render_frame(&cfg.arena, &cfg.contestants, &snap, &fx)?;
                 assert_eq!(buf9.len(), 1080 * 1920 * 4);
+                for effect in &snap.signature_effects {
+                    for mode in [
+                        sim_render::DiagnosticLayerMode::IsolatedCast,
+                        sim_render::DiagnosticLayerMode::OverlayOnly,
+                    ] {
+                        let selection = sim_render::scene::PreviewSelection {
+                            runner_id: &effect.runner_id,
+                            context_runner_id: None,
+                            mode,
+                            draw_signature: true,
+                            owner_projectiles: false,
+                            global_fx: false,
+                        };
+                        assert_eq!(
+                            r16.render_frame_selected(
+                                &cfg.arena,
+                                &cfg.contestants,
+                                &snap,
+                                &fx,
+                                None,
+                                None,
+                                Some(&selection)
+                            )?
+                            .len(),
+                            1920 * 1080 * 4
+                        );
+                        assert_eq!(
+                            r9.render_frame_selected(
+                                &cfg.arena,
+                                &cfg.contestants,
+                                &snap,
+                                &fx,
+                                None,
+                                None,
+                                Some(&selection)
+                            )?
+                            .len(),
+                            1080 * 1920 * 4
+                        );
+                    }
+                }
             }
         }
         assert!(

@@ -955,7 +955,7 @@ fn canonicalize_json_value(value: Value) -> Value {
     }
 }
 
-fn compute_config_fingerprint(
+pub(crate) fn compute_config_fingerprint(
     config_value: &Value,
     seed: u64,
     settings: &Value,

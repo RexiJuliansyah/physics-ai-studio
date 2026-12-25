@@ -46,10 +46,11 @@ pub use error::RenderError;
 pub use export::{
     DEFAULT_ANNOUNCER_DB, DEFAULT_ANNOUNCER_POST_KO_TICKS, DEFAULT_BGM_DB, DEFAULT_BGM_START_SECS,
     DEFAULT_BGM_VOLUME, DEFAULT_POST_KO_TICKS, DEFAULT_SFX_DB, ExportOptions, ExportSummary,
-    SHORT_TAIL_FADE_OUT_SECS, SceneAudioOptions, SceneExportSummary,
-    compute_pre_contact_start_tick, compute_short_tail_fade_secs, concat_segments_to_mp4,
-    export_custom_scene_to_mp4, export_match_to_mp4, export_match_to_mp4_observed,
-    export_match_to_mp4_with_renderer, probe_media_av_duration_secs, probe_media_duration_secs,
+    PreviewFrameObserver, PreviewRenderOptions, PreviewViewMode, SHORT_TAIL_FADE_OUT_SECS,
+    SceneAudioOptions, SceneExportSummary, compute_pre_contact_start_tick,
+    compute_short_tail_fade_secs, concat_segments_to_mp4, export_custom_scene_to_mp4,
+    export_match_to_mp4, export_match_to_mp4_observed, export_match_to_mp4_with_renderer,
+    export_vfx_preview, probe_media_av_duration_secs, probe_media_duration_secs,
     resolve_effective_intro_announcer,
 };
 pub use fx::{FxState, OrbJitterState};
@@ -84,8 +85,9 @@ pub use raid_scenes::{
     resolve_raid_spotlight_frames,
 };
 pub use scene::{
-    DEFAULT_HOOK_CALLOUT_DURATION_SECS, HOOK_CALLOUT_FADE_OUT_SECS, HookCalloutOverlay,
-    format_hud_hp_pair, hook_callout_alpha, hook_callout_rect, is_raid_layout,
+    DEFAULT_HOOK_CALLOUT_DURATION_SECS, DiagnosticLayerMode, HOOK_CALLOUT_FADE_OUT_SECS,
+    HookCalloutOverlay, PreviewSelection, format_hud_hp_pair, hook_callout_alpha,
+    hook_callout_rect, is_raid_layout,
 };
 pub use tournament_scenes::{
     BRACKET_INTRO_FRAMES, BRACKET_TRANSITION_FRAMES, BracketSceneMode, BracketSceneSpec,

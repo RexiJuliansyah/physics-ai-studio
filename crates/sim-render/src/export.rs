@@ -34,7 +34,8 @@ use crate::hitstop::{
 };
 use crate::mesh::MeshBuilder;
 use crate::scene::{
-    DEFAULT_HOOK_CALLOUT_DURATION_SECS, HookCalloutOverlay, hud_contestant_order, is_raid_layout,
+    DEFAULT_HOOK_CALLOUT_DURATION_SECS, DiagnosticLayerMode, HookCalloutOverlay, PreviewSelection,
+    hud_contestant_order, is_raid_layout,
 };
 use crate::{AspectRatio, RenderConfig, RenderTheme};
 
@@ -112,6 +113,50 @@ pub struct ExportOptions {
     pub post_ko_secs: Option<f32>,
     /// Destination `.mp4` file path.
     pub out_path: PathBuf,
+}
+
+/// Output view rendered by [`export_vfx_preview`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PreviewViewMode {
+    /// Full production scene layers (Match reference).
+    Match,
+    /// Diagnostic view isolating the selected fighter, its trails, and the selected Signature overlay.
+    IsolatedCast,
+    /// Diagnostic view isolating only the selected Signature overlay geometry.
+    OverlayOnly,
+}
+
+/// Frame and layer selection for a diagnostic replay of a production match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewRenderOptions {
+    /// First global presentation frame, inclusive.
+    pub first_frame: u64,
+    /// Last global presentation frame, inclusive.
+    pub last_frame: u64,
+    /// Selected runner identifier.
+    pub runner_id: String,
+    /// One-based per-runner activation ordinal selected for occurrence filtering.
+    pub activation_ordinal: u64,
+    /// View mode to render (`Match`, `IsolatedCast`, or `OverlayOnly`).
+    pub view: PreviewViewMode,
+    /// Additional runner shown for context (`IsolatedCast` only).
+    pub context_runner_id: Option<String>,
+    /// Whether projectiles owned by the selected runner are visible as context.
+    pub owner_projectiles: bool,
+    /// Whether all global dynamic effects are visible as context.
+    pub global_fx: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PreviewFrameState<'a> {
+    options: &'a PreviewRenderOptions,
+    occurrence_active: bool,
+}
+
+/// Receives selected diagnostic RGBA frames after they have been written to the encoder.
+pub trait PreviewFrameObserver {
+    /// Receives packed RGBA data and the global presentation frame number.
+    fn frame(&mut self, output_frame: u64, width: u32, height: u32, rgba: &[u8]);
 }
 
 impl ExportOptions {
@@ -353,7 +398,15 @@ pub fn export_match_to_mp4_observed(
     validate_export_options(options)?;
     let render_config = RenderConfig::new(options.aspect).with_theme(options.theme);
     let mut renderer = OffscreenRenderer::try_new_observed(render_config, observer)?;
-    export_match_inner(&mut renderer, config, seed, options, &mut Some(observer))
+    export_match_inner(
+        &mut renderer,
+        config,
+        seed,
+        options,
+        &mut Some(observer),
+        None,
+        &mut None,
+    )
 }
 
 /// Same as [`export_match_to_mp4`], reusing an existing [`OffscreenRenderer`] whose
@@ -369,7 +422,32 @@ pub fn export_match_to_mp4_with_renderer(
     seed: u64,
     options: &ExportOptions,
 ) -> Result<ExportSummary, RenderError> {
-    export_match_inner(renderer, config, seed, options, &mut None)
+    export_match_inner(renderer, config, seed, options, &mut None, None, &mut None)
+}
+
+/// Exports a silent diagnostic window while preserving production presentation history.
+///
+/// # Errors
+/// Returns a validation, renderer, simulation, or encoder error.
+pub fn export_vfx_preview(
+    config: &MatchConfig,
+    seed: u64,
+    options: &ExportOptions,
+    preview: &PreviewRenderOptions,
+    observer: &mut dyn CaptureObserver,
+    frames: &mut dyn PreviewFrameObserver,
+) -> Result<ExportSummary, RenderError> {
+    let render_config = RenderConfig::new(options.aspect).with_theme(options.theme);
+    let mut renderer = OffscreenRenderer::try_new_observed(render_config, observer)?;
+    export_match_inner(
+        &mut renderer,
+        config,
+        seed,
+        options,
+        &mut Some(observer),
+        Some(preview),
+        &mut Some(frames),
+    )
 }
 
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
@@ -379,6 +457,8 @@ fn export_match_inner(
     seed: u64,
     options: &ExportOptions,
     observer: &mut Option<&mut dyn CaptureObserver>,
+    preview: Option<&PreviewRenderOptions>,
+    preview_frames: &mut Option<&mut dyn PreviewFrameObserver>,
 ) -> Result<ExportSummary, RenderError> {
     validate_export_options(options)?;
     if renderer.config().aspect != options.aspect {
@@ -413,18 +493,69 @@ fn export_match_inner(
     let prepared =
         prepare_timeline_and_audio_inner(config, &compiled, seed, max_ticks, options, observer)?;
 
+    if let Some(view) = preview {
+        if view.activation_ordinal == 0 {
+            return Err(RenderError::InvalidConfig {
+                field: "activation_ordinal",
+                reason: String::from("activation_ordinal must be at least 1"),
+            });
+        }
+        if view.first_frame > view.last_frame
+            || view.last_frame >= prepared.timeline.output_frames
+            || view.last_frame - view.first_frame >= 300
+        {
+            return Err(RenderError::InvalidConfig {
+                field: "preview frames",
+                reason: String::from(
+                    "preview must contain between 1 and 300 available output frames",
+                ),
+            });
+        }
+        if view.view == PreviewViewMode::Match
+            && (view.owner_projectiles || view.global_fx || view.context_runner_id.is_some())
+        {
+            return Err(RenderError::InvalidConfig {
+                field: "preview context",
+                reason: String::from("Match view cannot enable diagnostic context layers"),
+            });
+        }
+        if view.view == PreviewViewMode::OverlayOnly && view.context_runner_id.is_some() {
+            return Err(RenderError::InvalidConfig {
+                field: "context_runner_id",
+                reason: String::from("context_runner_id is only valid in IsolatedCast view"),
+            });
+        }
+    }
+
     // Pass 2 (offscreen WGPU -> ffmpeg stdin pipe): step the exact same `total_frames`.
     let render_config = renderer.config();
     let (width, height) = render_config.dimensions();
 
+    let mut encoder_options = options.clone();
+    if preview.is_some() {
+        encoder_options.enable_audio = false;
+        encoder_options.bgm_path = None;
+        encoder_options.voice_bank_dir = None;
+    }
+    let output_frames = preview.map_or(prepared.timeline.output_frames, |view| {
+        view.last_frame - view.first_frame + 1
+    });
     let mut ffmpeg_cmd = build_ffmpeg_command(
         width,
         height,
         render_config.fps,
-        prepared.timeline.output_frames,
-        prepared.sfx_guard.as_ref().map(TempFileGuard::path),
-        prepared.announcer_guard.as_ref().map(TempFileGuard::path),
-        options,
+        output_frames,
+        if preview.is_none() {
+            prepared.sfx_guard.as_ref().map(TempFileGuard::path)
+        } else {
+            None
+        },
+        if preview.is_none() {
+            prepared.announcer_guard.as_ref().map(TempFileGuard::path)
+        } else {
+            None
+        },
+        &encoder_options,
     );
 
     let mut child = spawn_ffmpeg(&mut ffmpeg_cmd)?;
@@ -449,11 +580,26 @@ fn export_match_inner(
     let mut follow_through_frames: u32 = 0;
     let mut follow_through_duration_secs: f32 = 0.0;
     let mut follow_through_arc_deg: f32 = 0.0;
+    let mut activation_ordinals: BTreeMap<String, u64> = BTreeMap::new();
 
     'render_loop: for sim_idx in 0..prepared.sim_total_frames {
+        if preview.is_some_and(|view| output_frame > view.last_frame) {
+            break 'render_loop;
+        }
         let Some(snapshot) = current_opt.take() else {
             break 'render_loop;
         };
+        for event in &snapshot.events {
+            if let SimEvent::UltimateActivated { runner_id, .. } = event {
+                let count = activation_ordinals.entry(runner_id.clone()).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+        let frame_preview = preview.map(|view| PreviewFrameState {
+            options: view,
+            occurrence_active: activation_ordinals.get(&view.runner_id).copied()
+                == Some(view.activation_ordinal),
+        });
         let next_snapshot = (sim_idx + 1 < prepared.sim_total_frames).then(|| world.step_tick());
 
         // Track each living fighter's latest signed weapon angular velocity (`rad/s`) on active
@@ -513,6 +659,8 @@ fn export_match_inner(
                 options,
                 output_frame,
                 observer,
+                frame_preview,
+                preview_frames,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -530,6 +678,8 @@ fn export_match_inner(
                     options,
                     output_frame,
                     observer,
+                    frame_preview,
+                    preview_frames,
                 ) {
                     pipe_error = Some(err);
                     break 'render_loop;
@@ -576,6 +726,8 @@ fn export_match_inner(
                 options,
                 output_frame,
                 observer,
+                frame_preview,
+                preview_frames,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -609,6 +761,8 @@ fn export_match_inner(
                 options,
                 output_frame,
                 observer,
+                frame_preview,
+                preview_frames,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -626,6 +780,8 @@ fn export_match_inner(
                     options,
                     output_frame,
                     observer,
+                    frame_preview,
+                    preview_frames,
                 ) {
                     pipe_error = Some(err);
                     break 'render_loop;
@@ -649,6 +805,8 @@ fn export_match_inner(
                 options,
                 output_frame,
                 observer,
+                frame_preview,
+                preview_frames,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -677,6 +835,8 @@ fn export_match_inner(
                 options,
                 output_frame,
                 observer,
+                frame_preview,
+                preview_frames,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -717,6 +877,8 @@ fn export_match_inner(
                 options,
                 output_frame,
                 observer,
+                frame_preview,
+                preview_frames,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -738,6 +900,8 @@ fn export_match_inner(
                     options,
                     output_frame,
                     observer,
+                    frame_preview,
+                    preview_frames,
                 ) {
                     pipe_error = Some(err);
                     break 'render_loop;
@@ -764,6 +928,8 @@ fn export_match_inner(
                 options,
                 output_frame,
                 observer,
+                frame_preview,
+                preview_frames,
             ) {
                 pipe_error = Some(err);
                 break 'render_loop;
@@ -784,6 +950,8 @@ fn export_match_inner(
                     options,
                     output_frame,
                     observer,
+                    frame_preview,
+                    preview_frames,
                 ) {
                     pipe_error = Some(err);
                     break 'render_loop;
@@ -816,11 +984,12 @@ fn export_match_inner(
         seed,
         width,
         height,
-        total_frames: prepared.timeline.output_frames,
-        duration_secs: (prepared.timeline.output_frames as f32) * FIXED_DT,
-        audio_enabled: options.enable_audio
-            || options.bgm_path.is_some()
-            || options.voice_bank_dir.is_some(),
+        total_frames: output_frames,
+        duration_secs: (output_frames as f32) * FIXED_DT,
+        audio_enabled: preview.is_none()
+            && (options.enable_audio
+                || options.bgm_path.is_some()
+                || options.voice_bank_dir.is_some()),
         winner_id: prepared.winner_id,
         start_tick: prepared.timeline.start_tick,
         first_contact_tick: prepared.first_contact_tick,
@@ -843,7 +1012,14 @@ fn pipe_single_frame(
     options: &ExportOptions,
     output_frame: u64,
     observer: &mut Option<&mut dyn CaptureObserver>,
+    preview: Option<PreviewFrameState<'_>>,
+    preview_frames: &mut Option<&mut dyn PreviewFrameObserver>,
 ) -> Result<(), RenderError> {
+    if preview.is_some_and(|state| {
+        output_frame < state.options.first_frame || output_frame > state.options.last_frame
+    }) {
+        return Ok(());
+    }
     let output_t_secs = (output_frame as f32) * FIXED_DT;
     let hook_overlay = options
         .hook_callout
@@ -853,22 +1029,44 @@ fn pipe_single_frame(
             output_t_secs,
             duration_secs: options.hook_callout_duration_secs,
         });
-    let rgba = renderer.render_frame_with_overlays(
+    let selection = preview.and_then(|state| {
+        let mode = match state.options.view {
+            PreviewViewMode::Match => return None,
+            PreviewViewMode::IsolatedCast => DiagnosticLayerMode::IsolatedCast,
+            PreviewViewMode::OverlayOnly => DiagnosticLayerMode::OverlayOnly,
+        };
+        Some(PreviewSelection {
+            runner_id: &state.options.runner_id,
+            context_runner_id: state.options.context_runner_id.as_deref(),
+            mode,
+            draw_signature: state.occurrence_active,
+            owner_projectiles: state.options.owner_projectiles,
+            global_fx: state.options.global_fx,
+        })
+    });
+    let rgba = renderer.render_frame_selected(
         &config.arena,
         &config.contestants,
         snapshot,
         fx,
         options.match_banner.as_deref(),
         hook_overlay,
+        selection.as_ref(),
     )?;
     stdin.write_all(rgba).map_err(|err| {
         RenderError::FfmpegPipe(format!("failed writing RGBA frame to ffmpeg stdin: {err}"))
     })?;
     #[cfg(test)]
     parity_reference::frame(output_frame, rgba);
-    if let Some(observer) = observer.as_deref_mut() {
+    if preview.is_none()
+        && let Some(observer) = observer.as_deref_mut()
+    {
         let (width, height) = RenderConfig::new(options.aspect).dimensions();
         observer.frame(output_frame, width, height, rgba);
+    }
+    if let Some(frames) = preview_frames.as_deref_mut() {
+        let (width, height) = RenderConfig::new(options.aspect).dimensions();
+        frames.frame(output_frame, width, height, rgba);
     }
     Ok(())
 }
@@ -2330,6 +2528,491 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_window_retains_prior_fx_history() -> Result<(), Box<dyn std::error::Error>> {
+        use sim_core::{FighterOverride, UltimateMode};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        #[derive(Default)]
+        struct FrameProbe(Option<Vec<u8>>);
+        impl PreviewFrameObserver for FrameProbe {
+            fn frame(&mut self, output_frame: u64, _: u32, _: u32, rgba: &[u8]) {
+                if output_frame == 18 {
+                    self.0 = Some(rgba.to_vec());
+                }
+            }
+        }
+        impl CaptureObserver for FrameProbe {
+            fn frame(&mut self, output_frame: u64, _: u32, _: u32, rgba: &[u8]) {
+                if output_frame == 18 {
+                    self.0 = Some(rgba.to_vec());
+                }
+            }
+        }
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("kurok-preview-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut config = sim_core::build_duel_match(48_209, "titan_bow", "arcane_wand")?;
+        config.rules.ultimates_enabled = true;
+        config.rules.ultimate_mode = UltimateMode::Signature;
+        for contestant in &mut config.contestants {
+            contestant.overrides = Some(FighterOverride {
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            });
+        }
+        let mut options = ExportOptions::new(AspectRatio::Vertical9x16, dir.join("full.mp4"));
+        options.max_ticks = Some(25);
+        options.intro_announcer = MatchIntroAnnouncer::Disabled;
+        let mut preview = PreviewRenderOptions {
+            first_frame: 0,
+            last_frame: 20,
+            runner_id: config.contestants[0].id.clone(),
+            activation_ordinal: 1,
+            view: PreviewViewMode::IsolatedCast,
+            context_runner_id: None,
+            owner_projectiles: true,
+            global_fx: true,
+        };
+        let mut full = FrameProbe::default();
+        let mut observer = parity_reference::Data::default();
+        let full_summary = export_vfx_preview(
+            &config,
+            48_209,
+            &options,
+            &preview,
+            &mut observer,
+            &mut full,
+        )?;
+        options.out_path = dir.join("slice.mp4");
+        preview.first_frame = 18;
+        let mut slice = FrameProbe::default();
+        let slice_summary = export_vfx_preview(
+            &config,
+            48_209,
+            &options,
+            &preview,
+            &mut observer,
+            &mut slice,
+        )?;
+        assert!(full.0.is_some());
+        assert_eq!(full.0, slice.0);
+        assert_eq!(
+            full_summary.final_state_hash,
+            slice_summary.final_state_hash
+        );
+        assert_eq!(slice_summary.total_frames, 3);
+        assert!(!slice_summary.audio_enabled);
+        options.out_path = dir.join("production.mp4");
+        let mut production = FrameProbe::default();
+        let production_summary =
+            export_match_to_mp4_observed(&config, 48_209, &options, &mut production)?;
+        options.out_path = dir.join("match-preview.mp4");
+        preview.view = PreviewViewMode::Match;
+        preview.owner_projectiles = false;
+        preview.global_fx = false;
+        let mut match_frame = FrameProbe::default();
+        let match_summary = export_vfx_preview(
+            &config,
+            48_209,
+            &options,
+            &preview,
+            &mut observer,
+            &mut match_frame,
+        )?;
+        assert!(production.0.is_some());
+        assert_eq!(production.0, match_frame.0);
+        assert_eq!(
+            production_summary.final_state_hash,
+            match_summary.final_state_hash
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn is_flat_surface(rgba: &[u8]) -> bool {
+        let Some(&first) = rgba.as_chunks::<4>().0.first() else {
+            return false;
+        };
+        // `SURFACE` (`#16191E`) cleared via `srgb_hex`'s const linear approx renders uniformly near dark slate.
+        first[3] == 255
+            && first[0] <= 32
+            && first[1] <= 36
+            && first[2] <= 42
+            && rgba.as_chunks::<4>().0.iter().all(|&px| px == first)
+    }
+
+    #[derive(Default)]
+    struct TestFrameCollector(BTreeMap<u64, Vec<u8>>);
+    impl CaptureObserver for TestFrameCollector {
+        fn frame(&mut self, output_frame: u64, _: u32, _: u32, rgba: &[u8]) {
+            self.0.insert(output_frame, rgba.to_vec());
+        }
+    }
+    impl PreviewFrameObserver for TestFrameCollector {
+        fn frame(&mut self, output_frame: u64, _: u32, _: u32, rgba: &[u8]) {
+            self.0.insert(output_frame, rgba.to_vec());
+        }
+    }
+
+    fn temp_preview_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kurok-preview-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn preview_display_snapshot_isolates_repeated_activations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sim_core::{FighterOverride, UltimateMode};
+        let dir = temp_preview_dir("repeat")?;
+        let mut axe_cfg = sim_core::build_duel_match_with_arena(
+            48_209,
+            "executioner_axe",
+            "aegis_shield",
+            sim_core::ArenaPreset::ChamferedSquare,
+        )?;
+        axe_cfg.rules.ultimates_enabled = true;
+        axe_cfg.rules.ultimate_mode = UltimateMode::Signature;
+        axe_cfg.contestants[0].overrides = Some(FighterOverride {
+            initial_ult_gauge: Some(100.0),
+            initial_hp: Some(150.0),
+            enrage_hp_threshold: Some(0.99),
+            ..FighterOverride::default()
+        });
+        let mut options = ExportOptions::new(AspectRatio::Vertical9x16, dir.join("ord1.mp4"));
+        options.max_ticks = Some(275);
+        options.intro_announcer = MatchIntroAnnouncer::Disabled;
+
+        let ord1_preview = PreviewRenderOptions {
+            first_frame: 256,
+            last_frame: 266,
+            runner_id: String::from("executioner_axe"),
+            activation_ordinal: 1,
+            view: PreviewViewMode::OverlayOnly,
+            context_runner_id: None,
+            owner_projectiles: false,
+            global_fx: false,
+        };
+        let mut ord1_probe = TestFrameCollector::default();
+        let mut obs = parity_reference::Data::default();
+        export_vfx_preview(
+            &axe_cfg,
+            48_209,
+            &options,
+            &ord1_preview,
+            &mut obs,
+            &mut ord1_probe,
+        )?;
+        assert_eq!(ord1_probe.0.len(), 11);
+        for (&frame, rgba) in &ord1_probe.0 {
+            assert!(
+                is_flat_surface(rgba),
+                "ordinal 2 signature overlay leaked into ordinal 1 preview at frame {frame}"
+            );
+        }
+
+        options.out_path = dir.join("ord2.mp4");
+        let ord2_preview = PreviewRenderOptions {
+            activation_ordinal: 2,
+            ..ord1_preview
+        };
+        let mut ord2_probe = TestFrameCollector::default();
+        export_vfx_preview(
+            &axe_cfg,
+            48_209,
+            &options,
+            &ord2_preview,
+            &mut obs,
+            &mut ord2_probe,
+        )?;
+        assert!(is_flat_surface(
+            ord2_probe.0.get(&256).ok_or("missing frame 256")?
+        ));
+        assert!(!is_flat_surface(
+            ord2_probe.0.get(&262).ok_or("missing frame 262")?
+        ));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn preview_display_snapshot_handles_post_cast_projectiles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sim_core::{FighterOverride, UltimateMode};
+        let dir = temp_preview_dir("postcast")?;
+        let mut wand_cfg = sim_core::build_duel_match_with_arena(
+            48_209,
+            "arcane_wand",
+            "aegis_shield",
+            sim_core::ArenaPreset::ChamferedSquare,
+        )?;
+        wand_cfg.rules.ultimates_enabled = true;
+        wand_cfg.rules.ultimate_mode = UltimateMode::Signature;
+        wand_cfg.contestants[0].overrides = Some(FighterOverride {
+            initial_ult_gauge: Some(100.0),
+            ..FighterOverride::default()
+        });
+        let mut wand_opts =
+            ExportOptions::new(AspectRatio::Vertical9x16, dir.join("wand_strict.mp4"));
+        wand_opts.max_ticks = Some(75);
+        wand_opts.intro_announcer = MatchIntroAnnouncer::Disabled;
+
+        let wand_strict = PreviewRenderOptions {
+            first_frame: 64,
+            last_frame: 66,
+            runner_id: String::from("arcane_wand"),
+            activation_ordinal: 1,
+            view: PreviewViewMode::OverlayOnly,
+            context_runner_id: None,
+            owner_projectiles: false,
+            global_fx: false,
+        };
+        let mut obs = parity_reference::Data::default();
+        let mut strict_probe = TestFrameCollector::default();
+        export_vfx_preview(
+            &wand_cfg,
+            48_209,
+            &wand_opts,
+            &wand_strict,
+            &mut obs,
+            &mut strict_probe,
+        )?;
+        assert!(
+            is_flat_surface(strict_probe.0.get(&65).ok_or("missing strict frame 65")?),
+            "strict post-cast OverlayOnly must not draw owner projectiles"
+        );
+
+        wand_opts.out_path = dir.join("wand_ctx.mp4");
+        let wand_ctx = PreviewRenderOptions {
+            owner_projectiles: true,
+            ..wand_strict
+        };
+        let mut ctx_probe = TestFrameCollector::default();
+        export_vfx_preview(
+            &wand_cfg,
+            48_209,
+            &wand_opts,
+            &wand_ctx,
+            &mut obs,
+            &mut ctx_probe,
+        )?;
+        assert!(
+            !is_flat_surface(ctx_probe.0.get(&65).ok_or("missing ctx frame 65")?),
+            "owner-projectiles post-cast OverlayOnly must draw live owner projectiles"
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn collect_preview_frames(
+        config: &MatchConfig,
+        seed: u64,
+        options: &ExportOptions,
+        preview: &PreviewRenderOptions,
+    ) -> Result<BTreeMap<u64, Vec<u8>>, Box<dyn std::error::Error>> {
+        let mut obs = parity_reference::Data::default();
+        let mut frames = TestFrameCollector::default();
+        export_vfx_preview(config, seed, options, preview, &mut obs, &mut frames)?;
+        Ok(frames.0)
+    }
+
+    #[test]
+    fn preview_display_snapshot_handles_slowmo_ko_hold_and_shatter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sim_core::{ArenaPreset, FighterOverride, UltimateMode};
+        let dir = temp_preview_dir("ko")?;
+        let mut ko_cfg = sim_core::build_duel_match_with_arena(
+            48_209,
+            "demon_katana",
+            "aegis_shield",
+            ArenaPreset::ChamferedSquare,
+        )?;
+        ko_cfg.rules.ultimates_enabled = true;
+        ko_cfg.rules.ultimate_mode = UltimateMode::Signature;
+        ko_cfg.contestants[0].overrides = Some(FighterOverride {
+            initial_ult_gauge: Some(100.0),
+            ..FighterOverride::default()
+        });
+        ko_cfg.contestants[1].overrides = Some(FighterOverride {
+            initial_hp: Some(12.0),
+            ..FighterOverride::default()
+        });
+        let mut ko_opts = ExportOptions::new(AspectRatio::Vertical9x16, dir.join("ko_prod.mp4"));
+        ko_opts.max_ticks = Some(80);
+        ko_opts.post_ko_ticks = 10;
+        ko_opts.intro_announcer = MatchIntroAnnouncer::Disabled;
+
+        let mut prod_obs = parity_reference::Data::default();
+        let prod_summary = export_match_to_mp4_observed(&ko_cfg, 48_209, &ko_opts, &mut prod_obs)?;
+        assert!(prod_summary.slowmo_lead_frames > 0);
+        let timeline = prod_obs.timeline.as_ref().ok_or("missing timeline")?;
+        let slowmo_frame = timeline
+            .entries()
+            .iter()
+            .find(|e| e.slowmo_frames > 1)
+            .map(|e| e.start_render_frame + 1)
+            .ok_or("missing interpolated slowmo frame")?;
+        let ko_entry = timeline
+            .entries()
+            .iter()
+            .find(|e| e.is_ko_split && e.extra_holds > 0)
+            .ok_or("missing KO split entry")?;
+        let ko_hold_frame = ko_entry.start_render_frame + 1;
+        let ko_shatter_frame = ko_entry.start_render_frame + u64::from(ko_entry.extra_holds);
+
+        let mut prod_frames = TestFrameCollector::default();
+        export_match_to_mp4_observed(&ko_cfg, 48_209, &ko_opts, &mut prod_frames)?;
+
+        let slice_first = slowmo_frame.saturating_sub(1);
+        let slice_last = (ko_shatter_frame + 2).min(timeline.output_frames - 1);
+        let ko_match_preview = PreviewRenderOptions {
+            first_frame: slice_first,
+            last_frame: slice_last,
+            runner_id: String::from("demon_katana"),
+            activation_ordinal: 1,
+            view: PreviewViewMode::Match,
+            context_runner_id: None,
+            owner_projectiles: false,
+            global_fx: false,
+        };
+        ko_opts.out_path = dir.join("ko_match_preview.mp4");
+        let match_frames = collect_preview_frames(&ko_cfg, 48_209, &ko_opts, &ko_match_preview)?;
+        for f in [slowmo_frame, ko_hold_frame, ko_shatter_frame] {
+            assert_eq!(prod_frames.0.get(&f), match_frames.get(&f));
+        }
+
+        let iso_full = PreviewRenderOptions {
+            first_frame: 0,
+            last_frame: slice_last,
+            view: PreviewViewMode::IsolatedCast,
+            ..ko_match_preview
+        };
+        ko_opts.out_path = dir.join("ko_iso_full.mp4");
+        let iso_full_frames = collect_preview_frames(&ko_cfg, 48_209, &ko_opts, &iso_full)?;
+        let iso_slice = PreviewRenderOptions {
+            first_frame: slice_first,
+            ..iso_full
+        };
+        ko_opts.out_path = dir.join("ko_iso_slice.mp4");
+        let iso_slice_frames = collect_preview_frames(&ko_cfg, 48_209, &ko_opts, &iso_slice)?;
+        for f in [slowmo_frame, ko_hold_frame, ko_shatter_frame] {
+            assert_eq!(iso_full_frames.get(&f), iso_slice_frames.get(&f));
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn preview_display_snapshot_handles_mini_ko_hold_and_shatter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sim_core::{
+            ArenaPreset, BossRaidConfig, FighterOverride, RaidWaveConfig, UltimateMode,
+        };
+        let dir = temp_preview_dir("miniko")?;
+        let raid_cfg = BossRaidConfig {
+            title: String::from("Mini KO Preview Test"),
+            boss_weapon_id: String::from("executioner_axe"),
+            boss_base_overrides: FighterOverride {
+                size_scale: Some(1.45),
+                role_hp_mult: Some(3.0),
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            },
+            raider_base_overrides: FighterOverride::default(),
+            arena: ArenaPreset::ChamferedSquare,
+            physics: sim_core::PhysicsProfile::Bouncy,
+            ultimates: true,
+            ultimate_mode: UltimateMode::Signature,
+            raid_seed: 48_209,
+            carry_over: sim_core::RaidCarryOverMode::ResetPerWave,
+            waves: vec![RaidWaveConfig {
+                label: String::from("W1"),
+                raider_weapon_ids: vec![
+                    String::from("colosseum_gladius"),
+                    String::from("aegis_shield"),
+                ],
+                arena_scale: Some(1.0),
+                boss_overrides: None,
+                raider_overrides: None,
+                ..RaidWaveConfig::default()
+            }],
+            seed_hunt: sim_core::SeedHuntParams::default(),
+            seed_overrides: BTreeMap::new(),
+        };
+        let mut mini_cfg = sim_core::build_raid_wave_match(&raid_cfg, 0, 48_209, None, None)?;
+        if let Some(raider) = mini_cfg
+            .contestants
+            .iter_mut()
+            .find(|c| c.role == sim_core::FighterRole::Raider)
+        {
+            let mut ov = raider.overrides.clone().unwrap_or_default();
+            ov.initial_hp = Some(10.0);
+            raider.overrides = Some(ov);
+        }
+        let mut mini_opts =
+            ExportOptions::new(AspectRatio::Vertical9x16, dir.join("mini_prod.mp4"));
+        mini_opts.max_ticks = Some(90);
+        mini_opts.post_ko_ticks = 5;
+        mini_opts.intro_announcer = MatchIntroAnnouncer::Disabled;
+
+        let mut mini_obs = parity_reference::Data::default();
+        export_match_to_mp4_observed(&mini_cfg, 48_209, &mini_opts, &mut mini_obs)?;
+        let mini_tl = mini_obs
+            .timeline
+            .as_ref()
+            .ok_or("missing mini-ko timeline")?;
+        let mini_entry = mini_tl
+            .entries()
+            .iter()
+            .find(|e| e.is_mini_ko_split && e.extra_holds > 0)
+            .ok_or("expected a Mini-KO split entry in low-HP raid")?;
+        let hold_f = mini_entry.start_render_frame;
+        let shatter_f = mini_entry.start_render_frame + u64::from(mini_entry.extra_holds);
+
+        let mut mini_prod_frames = TestFrameCollector::default();
+        export_match_to_mp4_observed(&mini_cfg, 48_209, &mini_opts, &mut mini_prod_frames)?;
+
+        mini_opts.out_path = dir.join("mini_match_preview.mp4");
+        let mut preview_obs = parity_reference::Data::default();
+        let mut mini_match_frames = TestFrameCollector::default();
+        let mini_preview = PreviewRenderOptions {
+            first_frame: hold_f.saturating_sub(1),
+            last_frame: (shatter_f + 1).min(mini_tl.output_frames - 1),
+            runner_id: String::from("boss_executioner_axe"),
+            activation_ordinal: 1,
+            view: PreviewViewMode::Match,
+            context_runner_id: None,
+            owner_projectiles: false,
+            global_fx: false,
+        };
+        export_vfx_preview(
+            &mini_cfg,
+            48_209,
+            &mini_opts,
+            &mini_preview,
+            &mut preview_obs,
+            &mut mini_match_frames,
+        )?;
+        assert_eq!(
+            mini_prod_frames.0.get(&hold_f),
+            mini_match_frames.0.get(&hold_f)
+        );
+        assert_eq!(
+            mini_prod_frames.0.get(&shatter_f),
+            mini_match_frames.0.get(&shatter_f)
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn split_mixer_batches_preserve_original_event_ordinals() {
         let activation = |runner: &str| SimEvent::UltimateActivated {
             tick: 1,
@@ -2596,6 +3279,8 @@ mod tests {
             48_209,
             &options,
             &mut Some(&mut observed),
+            None,
+            &mut None,
         )?;
         assert_eq!(disabled.final_state_hash, enabled.final_state_hash);
         assert_eq!(disabled.total_frames, enabled.total_frames);
