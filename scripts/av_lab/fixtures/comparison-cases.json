@@ -1,0 +1,421 @@
+{
+  "registry_version": 1,
+  "path_base": "repository",
+  "cases": [
+    {
+      "fixture_id": "01-demon_katana",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/01-demon_katana",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/01-katana-iso-9x16"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/03-demon_katana-runner"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/03-demon_katana-runner"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "8101d22a38869e3c78773ea9ddea7b65ef02d258334395806e4b29acb62f4b51",
+        "final_hash": "bc6fbaec69effdbf9cfe70af166f7614b3595f2703145bb7e34f28e677c1d6bd",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "02-dragon_slayer",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/02-dragon_slayer",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/02-dragon-overlay-16x9"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/04-dragon_slayer-runner"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/04-dragon_slayer-runner"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "3c5542fdd367bad1d2632cc1d4f1b5ff76e20f05651e8d0df7a60d1964d8ad31",
+        "final_hash": "da377048f12dd36f4ce2d46650904dc804da6b26c5e6b0411ce57c06e55f1c72",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "03-colosseum_gladius",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/03-colosseum_gladius",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/03-gladius-iso-proj-9x16"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/05-colosseum_gladius-runner"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/05-colosseum_gladius-runner"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "eac154f1a166d137c2419719c46250cea8c5c19c781a5cb48985d014276b019a",
+        "final_hash": "e56a50a3af09c07c06dd34579543beb5ec0412dd60ab311b7d5c90883d3ab6e9",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "04-executioner_axe-normal",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": true
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/04-executioner_axe-normal",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/04-axe-normal-match-9x16"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/06-executioner_axe-normal-runner"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/06-executioner_axe-normal-runner"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "9cb9848bf0da477cecd806946344e9b6ecf4c8e028423ac8ac3c867f1ebe60e8",
+        "final_hash": "69d7d0211124817094211ac7343c5d5f00ab4f83ba3e17611e31d275a11e38d2",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "05-primal_spear",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/05-primal_spear",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/05-spear-iso-16x9"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/07-primal_spear-runner"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/07-primal_spear-runner"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "de342f5b5559ec6691e11dbde98d800a9f3b24cbf0029407894e5ab768e903ba",
+        "final_hash": "d6a262029f7e55b1ab803a029a90a32ca1a7793165f70c8b3ce7918d210a4b7f",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "06-aegis_shield",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/06-aegis_shield",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/06-aegis-overlay-9x16"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/08-aegis_shield-runner"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/08-aegis_shield-runner"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "5ba38d219da707577a81109e63280245572ce69b6a089d2a62c65694cda0f98f",
+        "final_hash": "189ff338a9c79a505a7af26b95d30506a37d11c454adc50589ac8dc175ab5ff8",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "07-titan_bow",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/07-titan_bow",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/07-bow-iso-proj-16x9"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/09-titan_bow-postcast-runner"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/09-titan_bow-postcast-runner"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "1f75120c900158c76b2699e359f63b3a3f0c32f9e8da2334f5aba6a2dd491087",
+        "final_hash": "a0e6692dc334f862c6ad88ec4c140d05efc53d70bd4ed5a4ab2f1961b1707129",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "08-arcane_wand",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/08-arcane_wand",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/08-wand-tail-proj-9x16"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/10-arcane_wand-runner"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/10-arcane_wand-runner"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "f63a7e3c56d49f8f4ce3830ab731ddd4444c2eaf7a34ec663dc7b607519b7c5d",
+        "final_hash": "49dcae18c6cfbc90d36b4e4ecdb6007259be0148508b4bc4f5eb4c21684dd7e7",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "09-executioner_axe-empowered",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/09-executioner_axe-empowered",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "primary": "out/vfx-preview-demo/m7.0b/09-axe-empowered-overlay-16x9"
+        },
+        "sfx": {
+          "primary": "out/sfx-preview-demo/m7.0c/11-executioner_axe-empowered-ord1",
+          "pre_window_tail": "out/sfx-preview-demo/m7.0c/12-axe-empowered-prewindow-tail"
+        },
+        "analysis": {
+          "primary": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/11-executioner_axe-empowered-ord1",
+          "pre_window_tail": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/12-axe-empowered-prewindow-tail"
+        }
+      },
+      "reference": {
+        "seed": 48209,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 300,
+        "initial_observed_hash": "cc22d2354bf2f7017518357d8019ade5b71d8e384505e898b255df0ff0130998",
+        "final_hash": "74d7eb0cf57350b1bcdc63392676b6122e4227e6624639668dbe70a37ba17001",
+        "tick_start": 1
+      }
+    },
+    {
+      "fixture_id": "10-test-raid-w6-1v5",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": true
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/10-test-raid-w6-1v5",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "vfx": {
+          "boss_second": "out/vfx-preview-demo/m7.0b/10-raid-boss-ord2-miniko-9x16",
+          "six_activations": "out/vfx-preview-demo/m7.0b/11-raid-raider-simul-16x9"
+        },
+        "sfx": {
+          "strict": "out/sfx-preview-demo/m7.0c/13-raid-boss-ord2-strict",
+          "runner_context": "out/sfx-preview-demo/m7.0c/14-raid-boss-ord2-runner-sync",
+          "match_context": "out/sfx-preview-demo/m7.0c/15-raid-boss-ord2-match",
+          "w6": "out/sfx-preview-demo/m7.0c/16-raid-simul-6x-sync"
+        },
+        "analysis": {
+          "strict": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/13-raid-boss-ord2-strict",
+          "runner_context": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/14-raid-boss-ord2-runner-sync",
+          "match_context": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/15-raid-boss-ord2-match",
+          "w6": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/16-raid-simul-6x-sync"
+        }
+      },
+      "reference": {
+        "seed": 76003,
+        "aspect": "9:16",
+        "fps": 60,
+        "output_frames": 304,
+        "initial_observed_hash": "7b22f0bea3716700511212499e1548c75e3f0e576e2774c7ad18fb3a2def4e63",
+        "final_hash": "8aeadd1b54afff3c51cb52682cec7612701f3e7ee33b551f72c833e161426881",
+        "tick_start": 1
+      }
+    }
+  ],
+  "diagnostics": [
+    {
+      "fixture_id": "duplicate-weapon-raider",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/vfx-preview-demo/duplicate-source",
+        "video": "match.mp4",
+        "vfx": {
+          "duplicate": "out/vfx-preview-demo/m7.0b/12-dup-raider-ctx-9x16"
+        },
+        "sfx": {
+          "duplicate": "out/sfx-preview-demo/m7.0c/17-dup-weapon-raider2-sync"
+        },
+        "analysis": {
+          "duplicate": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/17-dup-weapon-raider2-sync"
+        }
+      }
+    },
+    {
+      "fixture_id": "component-energy-controls",
+      "self_comparison": true,
+      "policy": {
+        "acceptance_profile": "diagnostic",
+        "initial_state_policy": "legacy_tick1",
+        "scope": {
+          "kind": "diagnostic"
+        },
+        "render_visuals": false
+      },
+      "baseline": {
+        "root": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/01-demon_katana",
+        "provenance": "out/av-lab/m7.0a.4/20261225T003456Z-717ad9c-b383f1/provenance.json",
+        "sfx": {
+          "catalog": "out/sfx-preview-demo/m7.0c/01-recipe-catalog-all14",
+          "hazard_grind_solo": "out/sfx-preview-demo/m7.0c/02-recipe-hazard-grind-solo"
+        },
+        "analysis": {
+          "catalog": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/01-recipe-catalog-all14",
+          "hazard_grind_solo": "out/audio-analysis-demo/m7.0d-final-20261225T060330Z/items/02-recipe-hazard-grind-solo"
+        }
+      }
+    }
+  ],
+  "coverage_gaps": [
+    "independent equivalent-release replay",
+    "capture and DSP observer ON/OFF",
+    "production 16:9 reference",
+    "Classic and non-Signature controls",
+    "Tournament",
+    "dedicated Axe Raider",
+    "Boss before Enrage",
+    "natural activation with pre-roll",
+    "miss or interrupted cast",
+    "mirror",
+    "maximum-density Raid",
+    "full Final KO with trim and cinematic",
+    "distribution with BGM and announcer"
+  ]
+}
