@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta
+import hashlib
 from itertools import groupby
 import math
 from pathlib import Path
@@ -167,8 +168,105 @@ def _state_index(side):
         for name in ("signature_effects", "projectiles"):
             _assert_evidence(isinstance(row.get(name), list), f"missing {name} at simulation row {index}")
     final = side["manifest"]["result"].get("final_state_hash")
-    _assert_evidence(final == rows[-1]["state_hash_sha256"], "final state hash disagrees with final observed row")
+    _assert_evidence(_is_sha256(final), "manifest final_state_hash is missing or invalid")
     return rows
+
+
+def _validate_result_hash_anchor(side, simulation, events, mapping):
+    """Resolve and validate manifest.result.final_state_hash against the authoritative combat state."""
+    manifest = side["manifest"]
+    final = manifest["result"].get("final_state_hash")
+    frames = mapping["frames"]
+    effective = manifest.get("effective_export_settings") or {}
+    post_ko_ticks = effective.get("post_ko_ticks", (manifest.get("export_settings") or {}).get("post_ko_ticks"))
+    ko_sources = sorted({row["source_index"] for row in frames if row.get("ko_split") is True})
+    _assert_evidence(len(ko_sources) <= 1, f"ambiguous multiple Final KO anchors at source indices {ko_sources}")
+
+    terminal_index = len(simulation) - 1
+    terminal_row = simulation[terminal_index]
+    if len(ko_sources) == 1:
+        ko_src = ko_sources[0]
+        _assert_evidence(_index(post_ko_ticks), f"Final KO requires non-negative integer post_ko_ticks, got {post_ko_ticks!r}")
+        ko_rows = [row for row in frames if row["source_index"] == ko_src]
+        shatter_rows = [row for row in ko_rows if row["kind"] == "shatter"]
+        _assert_evidence(
+            bool(ko_rows) and len(shatter_rows) == 1
+            and all(row["ko_split"] is True and row["mini_ko_split"] is False for row in ko_rows),
+            f"inconsistent Final KO presentation rows at source_index {ko_src}",
+        )
+        has_elim = any(
+            source == ko_src and row["event"].get("kind") == "eliminated"
+            for (source, _), row in events.items()
+        )
+        _assert_evidence(has_elim, f"Final KO anchor at source_index {ko_src} lacks an eliminated combat event")
+        after_rows = [row for row in frames if row["source_index"] > ko_src]
+        _assert_evidence(
+            all(row["kind"] == "base" and row["ko_split"] is False and row["mini_ko_split"] is False for row in after_rows),
+            f"unexpected non-base or KO presentation rows after Final KO source_index {ko_src}",
+        )
+        observed_post_ko = terminal_index - ko_src
+        # crates/sim-render/src/export.rs sets remaining_tail = post_ko_ticks - 1 on the KO tick;
+        # when ko_src + post_ko_ticks >= max_ticks, the post-loop extension steps tail_left ticks
+        # (emitting post_ko_ticks - 1 post-KO rows instead of post_ko_ticks).
+        max_ticks_cfg = effective.get("max_ticks", (manifest.get("export_settings") or {}).get("max_ticks"))
+        if not (_index(max_ticks_cfg) and max_ticks_cfg > 0):
+            max_dur = ((side.get("config") or {}).get("rules") or {}).get("max_duration_secs")
+            if isinstance(max_dur, (int, float)) and not isinstance(max_dur, bool) and math.isfinite(max_dur) and max_dur > 0:
+                max_ticks_cfg = max(1, round(max_dur * 60.0))
+            else:
+                max_ticks_cfg = None
+        near_max_ticks_shortfall = (
+            max_ticks_cfg is not None
+            and post_ko_ticks > 0
+            and (ko_src + post_ko_ticks) >= max_ticks_cfg
+            and observed_post_ko == post_ko_ticks - 1
+        )
+        _assert_evidence(
+            observed_post_ko == post_ko_ticks or near_max_ticks_shortfall,
+            f"Final KO post-KO row count {observed_post_ko} disagrees with configured post_ko_ticks {post_ko_ticks} "
+            f"(ko_source_index={ko_src}, terminal_source_index={terminal_index})",
+        )
+        anchor_row = simulation[ko_src]
+        _assert_evidence(
+            final == anchor_row["state_hash_sha256"],
+            f"final state hash disagrees with authoritative Final KO row at source_index {ko_src} "
+            f"(tick {anchor_row['simulation_tick']})",
+        )
+        return {
+            "anchor_kind": "final_ko",
+            "source_index": ko_src,
+            "simulation_tick": anchor_row["simulation_tick"],
+            "array_index": ko_src,
+            "state_hash_sha256": anchor_row["state_hash_sha256"],
+            "ko_presentation_rows": len(ko_rows),
+            "post_ko_ticks_configured": post_ko_ticks,
+            "post_ko_rows_observed": observed_post_ko,
+            "near_max_ticks_tail_shortfall": near_max_ticks_shortfall,
+            "terminal_source_index": terminal_index,
+            "terminal_simulation_tick": terminal_row["simulation_tick"],
+            "terminal_state_hash_sha256": terminal_row["state_hash_sha256"],
+        }
+
+    # Note: Capture schema v1 does not record per-tick `is_finished`, so timeout-draw captures
+    # (no Final KO `ko_split: true` anchor) validate against the terminal observed row.
+    _assert_evidence(
+        final == terminal_row["state_hash_sha256"],
+        "final state hash disagrees with terminal observed row (no Final KO split anchor present)",
+    )
+    return {
+        "anchor_kind": "terminal_row",
+        "source_index": terminal_index,
+        "simulation_tick": terminal_row["simulation_tick"],
+        "array_index": terminal_index,
+        "state_hash_sha256": terminal_row["state_hash_sha256"],
+        "ko_presentation_rows": 0,
+        "post_ko_ticks_configured": post_ko_ticks,
+        "post_ko_rows_observed": 0,
+        "near_max_ticks_tail_shortfall": False,
+        "terminal_source_index": terminal_index,
+        "terminal_simulation_tick": terminal_row["simulation_tick"],
+        "terminal_state_hash_sha256": terminal_row["state_hash_sha256"],
+    }
 
 
 def _event_key(row):
@@ -353,6 +451,8 @@ def _validate_timeline(side, label):
         simulation = _state_index(side)
         events = _event_index(side, simulation)
         mapping = _presentation_index(side, simulation, events)
+        anchor = _validate_result_hash_anchor(side, simulation, events, mapping)
+        mapping["result_hash_anchor"] = anchor
     except (ValueError, KeyError, TypeError) as error:
         return gate(f"{label}_timeline", group, "FAIL", reason=str(error), observed_counts=actual), None
     split = [{
@@ -360,6 +460,7 @@ def _validate_timeline(side, label):
                                     "output_frame", "audio_sample_frame_offset")
     } for row in mapping["scheduled"] if row.get("batch_kind") in ("blow", "elimination")]
     return gate(f"{label}_timeline", group, "PASS", observed_counts=actual,
+                result_hash_anchor=anchor,
                 split_audio_anchors=split[:40], split_audio_anchor_count=len(split)), mapping
 
 
@@ -632,6 +733,8 @@ def compare_engineering(a, b, policy):
                     "final_export_audio_enabled")
     checks.append(_exact("final_and_export_summary", group, _fields(a["manifest"]["result"], summary_keys),
                          _fields(b["manifest"]["result"], summary_keys)))
+    checks.append(_exact("result_hash_anchor", group, mappings[0]["result_hash_anchor"],
+                         mappings[1]["result_hash_anchor"]))
     checks.extend(_observation_checks(a, b, mappings, policy))
     return checks
 
@@ -886,3 +989,646 @@ def independent_invocations(a, b, mode="repeat"):
                              [*second[:3], _fields(b["provenance"], env_fields)], mismatch="INCOMPARABLE")
     return [gate(identifier, group, "PASS", reason="distinct recorded invocations and bound original outputs",
                  execution_authenticity_attested=False, mode=mode), condition_check]
+
+
+REQUIRED_DSP_OBSERVER_RELEASE_TESTS = {
+    "audio::tests::observed_mixer_matches_unobserved_samples_across_combo_ducking_pan_and_ko_fallback":
+        "mixer_observed_vs_unobserved_parity",
+    "detailed_mixer_observer_matches_production_and_distinguishes_suppression":
+        "detailed_audio_mix_observer_parity",
+    "synthesize_with_components_matches_synthesize_bit_identically_for_all_14_recipes":
+        "component_synthesis_observer_parity",
+    "export::tests::prepare_audio_diagnostic_matches_production_pcm_and_observes_mini_ko_and_final_ko":
+        "diagnostic_replay_production_pcm_parity",
+}
+OPTIONAL_SUPPLEMENTARY_OBSERVER_TESTS = {
+    "export::tests::capture_observer_preserves_production_state_pixels_and_pcm":
+        "capture_observer_export_invariance",
+}
+_DSP_EXPECTED_TEST_TARGETS = {
+    "audio::tests::observed_mixer_matches_unobserved_samples_across_combo_ducking_pan_and_ko_fallback": ("lib", "lib"),
+    "detailed_mixer_observer_matches_production_and_distinguishes_suppression": ("test", "procedural_sfx"),
+    "synthesize_with_components_matches_synthesize_bit_identically_for_all_14_recipes": ("test", "procedural_sfx"),
+    "export::tests::prepare_audio_diagnostic_matches_production_pcm_and_observes_mini_ko_and_final_ko": ("lib", "lib"),
+    "export::tests::capture_observer_preserves_production_state_pixels_and_pcm": ("lib", "lib"),
+}
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_TEST_RESULT_RE = re.compile(
+    r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
+)
+_CONCAT_LINE_RE = re.compile(r"^file '([^']+)'\Z")
+
+
+def _pos_finite_num(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def _validate_cargo_test_argv(argv: list[str], tid: str, tkind: str, tname: str) -> bool:
+    """Validate ordered locked release sim-render cargo test invocation (rejecting --no-run)."""
+    if len(argv) < 7 or argv[0] != "cargo" or argv[1] != "test":
+        return False
+    if "--no-run" in argv:
+        return False
+    before_sep = argv[2:argv.index("--")] if "--" in argv else argv[2:]
+    if "--locked" not in before_sep or "--release" not in before_sep or tid not in before_sep:
+        return False
+    has_pkg = any(
+        (before_sep[i] == "-p" and i + 1 < len(before_sep) and before_sep[i + 1] == "sim-render")
+        or before_sep[i] == "-p=sim-render"
+        or (before_sep[i] == "--package" and i + 1 < len(before_sep) and before_sep[i + 1] == "sim-render")
+        or before_sep[i] == "--package=sim-render"
+        for i in range(len(before_sep))
+    )
+    if not has_pkg:
+        return False
+    if tkind == "lib":
+        return "--lib" in before_sep
+    return any(
+        (before_sep[i] == "--test" and i + 1 < len(before_sep) and before_sep[i + 1] == tname)
+        or before_sep[i] == f"--test={tname}"
+        for i in range(len(before_sep))
+    )
+
+
+def _extract_single_flag(argv: list[str], flag: str) -> str | None:
+    """Extract a single CLI option value (--flag val or --flag=val); reject duplicates or missing values."""
+    values = []
+    i = 2
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok == flag:
+            if i + 1 >= len(argv):
+                return None
+            values.append(argv[i + 1])
+            i += 2
+            continue
+        if tok.startswith(flag + "="):
+            values.append(tok.split("=", 1)[1])
+        i += 1
+    if len(values) != 1 or not values[0]:
+        return None
+    return values[0]
+
+
+def _resolve_invocation_arg(arg: str, cwd) -> Path:
+    p = Path(arg)
+    target = p if p.is_absolute() else _invocation_target(arg, cwd)
+    _no_reparse(target)
+    return target
+
+
+def _decode_test_log(raw: bytes) -> str:
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8")
+
+
+def validate_dsp_release_test_evidence(reference, base, candidate_side):
+    """Validate typed release-mode Rust DSP observer parity test evidence bound to candidate source/build."""
+    from scripts.av_lab.comparison_inputs import (
+        IntegrityError, InvalidInput, MAX_INDEX_BYTES, Unavailable, digest_value, local_path, strict_json,
+    )
+
+    group = "candidate_repeatability"
+    if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
+        raise InvalidInput("evidence_reports.dsp_observer requires path and evidence_sha256")
+    expected_sha = digest_value(reference.get("evidence_sha256"), "evidence_reports.dsp_observer.evidence_sha256")
+    try:
+        ev_path = local_path(reference["path"], base)
+        if checked_sha256(ev_path, MAX_INDEX_BYTES) != expected_sha:
+            return [gate("dsp_observer", "artifact_integrity", "FAIL",
+                         reason="DSP release-test evidence file SHA-256 mismatch")]
+        doc = strict_json(ev_path)
+    except (InvalidInput, IntegrityError, Unavailable, OSError) as exc:
+        return [gate("dsp_observer", "artifact_integrity", "FAIL",
+                     reason=f"invalid or unreadable DSP release-test evidence: {exc}")]
+
+    if (
+        not isinstance(doc, dict)
+        or doc.get("evidence_schema_version") != 1
+        or doc.get("evidence_type") != "dsp_observer_release_test_evidence"
+    ):
+        return [gate("dsp_observer", group, "INCOMPARABLE",
+                     reason="unsupported DSP release-test evidence schema or type")]
+
+    ctx = doc.get("build_context")
+    cand_prov = candidate_side.get("provenance") or {}
+    cand_exe = cand_prov.get("executable_sha256")
+    if not isinstance(ctx, dict) or not _is_sha256(cand_exe):
+        return [gate("dsp_observer", group, "INCOMPARABLE",
+                     reason="missing build_context or candidate executable provenance")]
+    if ctx.get("build_profile") != "release" or ctx.get("locked_dependencies") is not True or cand_prov.get("build_profile") != "release":
+        return [gate("dsp_observer", group, "INCOMPARABLE",
+                     reason="DSP release-test evidence requires locked release profile on both test build and candidate build")]
+    commit = ctx.get("source_commit")
+    cand_commit = cand_prov.get("source_commit")
+    if not isinstance(commit, str) or not _COMMIT_SHA.fullmatch(commit) or not isinstance(cand_commit, str) or commit != cand_commit:
+        return [gate("dsp_observer", group, "INCOMPARABLE",
+                     reason="DSP release-test source_commit missing or disagrees with candidate build provenance")]
+    cand_dirty = cand_prov.get("dirty")
+    rust_dirty = ctx.get("rust_source_dirty", ctx.get("dirty"))
+    non_rust_only = ctx.get("working_tree_dirty_non_rust_only", False)
+    if (
+        type(cand_dirty) is not bool
+        or type(rust_dirty) is not bool
+        or type(non_rust_only) is not bool
+        or rust_dirty is not cand_dirty
+        or (ctx.get("dirty") is True and rust_dirty is False and non_rust_only is not True)
+    ):
+        return [gate("dsp_observer", group, "INCOMPARABLE",
+                     reason="DSP release-test Rust source dirty state missing or disagrees with candidate build")]
+    lock_sha = ctx.get("cargo_lock_sha256")
+    cand_lock = cand_prov.get("lock_sha256", cand_prov.get("cargo_lock_sha256"))
+    if not _is_sha256(lock_sha) or not _is_sha256(cand_lock) or lock_sha != cand_lock:
+        return [gate("dsp_observer", group, "INCOMPARABLE",
+                     reason="DSP release-test Cargo.lock SHA-256 missing or disagrees with candidate build")]
+    for field in ("target", "rustc", "cargo"):
+        val = ctx.get(field)
+        cval = cand_prov.get(field)
+        if not isinstance(val, str) or not val.strip() or not isinstance(cval, str) or not cval.strip() or val != cval:
+            return [gate("dsp_observer", group, "INCOMPARABLE",
+                         reason=f"DSP release-test {field} missing or disagrees with candidate build provenance")]
+    cli_ref = ctx.get("controlled_production_cli")
+    if (
+        not isinstance(cli_ref, dict)
+        or cli_ref.get("executable_sha256") != cand_exe
+        or cli_ref.get("test_binary_distinct_from_production_cli") is not True
+    ):
+        return [gate("dsp_observer", group, "INCOMPARABLE",
+                     reason="DSP release-test evidence does not bind candidate sim-cli executable separately from test binaries")]
+
+    tests = doc.get("tests")
+    if not isinstance(tests, list) or not 1 <= len(tests) <= 32:
+        return [gate("dsp_observer", group, "INCOMPARABLE", reason="DSP release-test evidence lacks test records")]
+
+    ev_base = ev_path.parent
+    seen_ids = {}
+    verified_rows = []
+    for row in tests:
+        if not isinstance(row, dict):
+            return [gate("dsp_observer", "artifact_integrity", "FAIL", reason="malformed DSP test record")]
+        tid = row.get("test_id")
+        if not isinstance(tid, str) or not tid.strip() or tid in seen_ids:
+            return [gate("dsp_observer", "artifact_integrity", "FAIL", reason=f"invalid or duplicate test_id: {tid!r}")]
+        tkind = row.get("target_kind")
+        tname = row.get("target_name")
+        gclass = row.get("guarantee_class")
+        argv = row.get("argv")
+        if (
+            row.get("crate") != "sim-render"
+            or tkind not in ("lib", "test")
+            or not isinstance(tname, str) or not tname.strip()
+            or not isinstance(gclass, str) or not gclass.strip()
+            or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv)
+        ):
+            return [gate("dsp_observer", group, "INCOMPARABLE", reason=f"invalid crate/target/argv metadata for {tid}")]
+        expected_target = _DSP_EXPECTED_TEST_TARGETS.get(tid)
+        if expected_target is not None and (tkind, tname) != expected_target:
+            return [gate("dsp_observer", group, "INCOMPARABLE",
+                         reason=f"test {tid} declared wrong target {(tkind, tname)}, expected {expected_target}")]
+        if not _validate_cargo_test_argv(argv, tid, tkind, tname):
+            return [gate("dsp_observer", group, "INCOMPARABLE",
+                         reason=f"test argv for {tid} must execute locked release sim-render test without --no-run")]
+
+        inv = row.get("invocation")
+        try:
+            if not isinstance(inv, dict) or not isinstance(inv.get("invocation_id"), str) or not inv["invocation_id"].strip():
+                raise ValueError("missing invocation_id")
+            if not (_utc_timestamp(inv["started_at"]) < _utc_timestamp(inv["finished_at"])):
+                raise ValueError("invocation timestamps not increasing")
+        except (ValueError, KeyError, TypeError) as exc:
+            return [gate("dsp_observer", group, "INCOMPARABLE", reason=f"invalid invocation for {tid}: {exc}")]
+
+        tbin = row.get("test_executable")
+        if (
+            not isinstance(tbin, dict)
+            or not isinstance(tbin.get("path"), str)
+            or type(tbin.get("bytes")) is not int or tbin["bytes"] <= 0
+            or not _is_sha256(tbin.get("sha256"))
+        ):
+            return [gate("dsp_observer", group, "INCOMPARABLE", reason=f"missing test_executable provenance for {tid}")]
+        if tbin["sha256"] == cand_exe:
+            return [gate("dsp_observer", group, "INCOMPARABLE",
+                         reason=f"test_executable for {tid} must not reuse production sim-cli executable digest")]
+        try:
+            tbin_path = local_path(tbin["path"], ev_base)
+            if not tbin_path.is_file() or tbin_path.stat().st_size != tbin["bytes"] or checked_sha256(tbin_path) != tbin["sha256"]:
+                return [gate("dsp_observer", "artifact_integrity", "FAIL",
+                             reason=f"test executable missing or size/SHA-256 mismatch on disk for {tid}")]
+        except (InvalidInput, IntegrityError, Unavailable, OSError) as exc:
+            return [gate("dsp_observer", "artifact_integrity", "FAIL",
+                         reason=f"unsafe or unreadable test executable for {tid}: {exc}")]
+
+        log_spec = row.get("log")
+        if (
+            not isinstance(log_spec, dict)
+            or not isinstance(log_spec.get("path"), str)
+            or type(log_spec.get("bytes")) is not int or log_spec["bytes"] <= 0
+            or not _is_sha256(log_spec.get("sha256"))
+        ):
+            return [gate("dsp_observer", "artifact_integrity", "FAIL", reason=f"invalid log descriptor for {tid}")]
+        try:
+            log_path = local_path(log_spec["path"], ev_base)
+            if not log_path.is_file():
+                raise IntegrityError("missing test log")
+            size = log_path.stat().st_size
+            if size > MAX_INDEX_BYTES:
+                raise Unavailable("test log exceeds index byte limit")
+            raw_log = log_path.read_bytes()
+            if len(raw_log) != log_spec["bytes"] or hashlib.sha256(raw_log).hexdigest() != log_spec["sha256"]:
+                return [gate("dsp_observer", "artifact_integrity", "FAIL",
+                             reason=f"test log size or SHA-256 mismatch for {tid}")]
+            log_text = _decode_test_log(raw_log)
+        except (InvalidInput, IntegrityError, Unavailable, UnicodeDecodeError, OSError) as exc:
+            return [gate("dsp_observer", "artifact_integrity", "FAIL",
+                         reason=f"unreadable test log for {tid}: {exc}")]
+
+        if "Finished `release` profile" not in log_text:
+            return [gate("dsp_observer", group, "INCOMPARABLE",
+                         reason=f"test log for {tid} does not attest Finished `release` profile")]
+        run_pat = (
+            rf"Running\s+unittests\s+\S+\s+\([^)\r\n]*{re.escape(tbin_path.name)}\)"
+            if tkind == "lib"
+            else rf"Running\s+tests[/\\]{re.escape(tname)}\.rs\s+\([^)\r\n]*{re.escape(tbin_path.name)}\)"
+        )
+        if not re.search(run_pat, log_text):
+            return [gate("dsp_observer", group, "INCOMPARABLE",
+                         reason=f"test log for {tid} does not bind executed test binary {tbin_path.name}")]
+        if type(row.get("exit_code")) is not int or row["exit_code"] != 0:
+            return [gate("dsp_observer", group, "FAIL", reason=f"DSP release test {tid} exited non-zero: {row.get('exit_code')!r}")]
+        res_matches = _TEST_RESULT_RE.findall(log_text)
+        if len(res_matches) != 1:
+            return [gate("dsp_observer", group, "FAIL",
+                         reason=f"test log for {tid} must contain exactly one cargo test result summary (found {len(res_matches)})")]
+        status_word, passed_s, failed_s, ignored_s = res_matches[0]
+        passed_n, failed_n, ignored_n = int(passed_s), int(failed_s), int(ignored_s)
+        passed_line_re = re.compile(rf"^test {re.escape(tid)} \.\.\. ok\r?$", re.MULTILINE)
+        if (
+            status_word != "ok"
+            or passed_n < 1
+            or failed_n != 0
+            or ignored_n != 0
+            or type(row.get("executed_passed_count")) is not int or row["executed_passed_count"] != passed_n
+            or type(row.get("executed_failed_count")) is not int or row["executed_failed_count"] != 0
+            or type(row.get("executed_ignored_count")) is not int or row["executed_ignored_count"] != 0
+            or not passed_line_re.search(log_text)
+        ):
+            return [gate("dsp_observer", group, "FAIL",
+                         reason=f"DSP release test {tid} did not record a passing non-zero test execution in its verified log")]
+
+        seen_ids[tid] = gclass
+        verified_rows.append({
+            "test_id": tid, "guarantee_class": gclass, "passed": passed_n,
+            "test_executable_sha256": tbin["sha256"], "log_sha256": log_spec["sha256"],
+        })
+
+    missing_or_wrong = [
+        tid for tid, expected_class in REQUIRED_DSP_OBSERVER_RELEASE_TESTS.items()
+        if seen_ids.get(tid) != expected_class
+    ]
+    if missing_or_wrong:
+        return [gate("dsp_observer", group, "INCOMPARABLE",
+                     reason=f"DSP release-test evidence lacks required observer parity tests or guarantee classes: {missing_or_wrong}")]
+
+    supplementary = [
+        tid for tid, expected_class in OPTIONAL_SUPPLEMENTARY_OBSERVER_TESTS.items()
+        if seen_ids.get(tid) == expected_class
+    ]
+    return [
+        gate(
+            "dsp_observer", group, "PASS", required=True,
+            evidence_method="release_test_evidence",
+            evidence_sha256=expected_sha,
+            dsp_observer_release_tests_status="PASS",
+            dsp_observer_cli_pair_status="NOT_EVALUATED",
+            dsp_observer_cli_pair_reason="sim-cli exposes no standalone CLI DSP observer ON/OFF toggle; parity verified via release_test_evidence",
+            verified_tests=verified_rows,
+            supplementary_tests=supplementary,
+            source_commit=commit,
+            cargo_lock_sha256=lock_sha,
+            rust_source_dirty=rust_dirty,
+            working_tree_dirty_non_rust_only=non_rust_only,
+        ),
+        gate(
+            "dsp_observer_cli_pair", group, "NOT_EVALUATED", required=False,
+            reason="standalone CLI DSP observer ON/OFF pair was not executed; integration requirement satisfied via release_test_evidence",
+        ),
+    ]
+
+
+def validate_aggregate_export_evidence(name, reference, base, candidate_side, *, timeout=60):
+    """Validate typed Tournament or Boss Raid aggregate export evidence without fabricating capture v1."""
+    from scripts.av_lab.comparison_inputs import (
+        IntegrityError, InvalidInput, MAX_INDEX_BYTES, Unavailable, digest_value,
+        local_path, normalize_provenance, safe_path, strict_json,
+    )
+    from scripts.av_lab.comparison_media import MediaContractError, inspect_aggregate_mp4
+
+    group = "authorized_change_scope"
+    if name not in ("tournament", "raid"):
+        return gate(name, group, "INCOMPARABLE", reason="aggregate_production_export_evidence applies only to tournament or raid")
+    if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
+        raise InvalidInput(f"evidence_reports.{name} requires path and evidence_sha256")
+    expected_sha = digest_value(reference.get("evidence_sha256"), f"evidence_reports.{name}.evidence_sha256")
+    try:
+        ev_path = local_path(reference["path"], base)
+        if checked_sha256(ev_path, MAX_INDEX_BYTES) != expected_sha:
+            return gate(name, "artifact_integrity", "FAIL",
+                        reason=f"{name} aggregate evidence file SHA-256 mismatch")
+        doc = strict_json(ev_path)
+    except (InvalidInput, IntegrityError, Unavailable, OSError) as exc:
+        return gate(name, "artifact_integrity", "FAIL",
+                    reason=f"invalid or unreadable {name} aggregate evidence: {exc}")
+
+    if (
+        not isinstance(doc, dict)
+        or doc.get("evidence_schema_version") != 1
+        or doc.get("evidence_type") != "aggregate_production_export_evidence"
+        or doc.get("export_kind") != name
+    ):
+        return gate(name, group, "INCOMPARABLE",
+                    reason=f"aggregate evidence type or export_kind does not match {name}")
+
+    ev_base = ev_path.parent
+    cand_prov = candidate_side.get("provenance") or {}
+    cand_exe = cand_prov.get("executable_sha256")
+    if not _is_sha256(cand_exe) or cand_prov.get("build_profile") != "release":
+        return gate(name, group, "INCOMPARABLE", reason="missing release candidate executable provenance")
+
+    try:
+        prov_path = local_path(doc.get("provenance"), ev_base)
+        prov = normalize_provenance(None, strict_json(prov_path), prov_path)
+    except (InvalidInput, IntegrityError, Unavailable, OSError, TypeError) as exc:
+        return gate(name, "artifact_integrity", "FAIL", reason=f"unreadable aggregate provenance: {exc}")
+    cand_lock = cand_prov.get("lock_sha256", cand_prov.get("cargo_lock_sha256"))
+    prov_lock = prov.get("lock_sha256", prov.get("cargo_lock_sha256"))
+    if (
+        prov.get("executable_sha256") != cand_exe
+        or prov.get("build_profile") != "release"
+        or not isinstance(cand_prov.get("target"), str) or prov.get("target") != cand_prov.get("target")
+        or not isinstance(cand_prov.get("source_commit"), str) or prov.get("source_commit") != cand_prov.get("source_commit")
+        or type(cand_prov.get("dirty")) is not bool or prov.get("dirty") is not cand_prov.get("dirty")
+        or (cand_lock is not None and prov_lock != cand_lock)
+    ):
+        return gate(name, group, "INCOMPARABLE",
+                    reason=f"{name} aggregate provenance does not bind the controlled release candidate build")
+
+    if type(doc.get("production_exit_code")) is not int or doc["production_exit_code"] != 0:
+        return gate(name, group, "FAIL", reason=f"{name} aggregate production exit code is non-zero or non-integer")
+
+    try:
+        export_root = local_path(doc.get("export_root"), ev_base)
+        if not export_root.is_dir():
+            raise IntegrityError(f"export_root is not a directory: {export_root}")
+        cfg_spec = doc.get("config")
+        if not isinstance(cfg_spec, dict) or not isinstance(cfg_spec.get("path"), str) or not _is_sha256(cfg_spec.get("sha256")):
+            raise InvalidInput("missing aggregate config binding")
+        cfg_path = local_path(cfg_spec["path"], ev_base)
+        if checked_sha256(cfg_path, MAX_INDEX_BYTES) != cfg_spec["sha256"]:
+            raise IntegrityError("aggregate config SHA-256 mismatch")
+        inv_path = local_path(doc.get("invocation"), ev_base)
+        inv = strict_json(inv_path)
+    except (InvalidInput, IntegrityError, Unavailable, OSError) as exc:
+        return gate(name, "artifact_integrity", "FAIL", reason=f"aggregate build/config/invocation error: {exc}")
+
+    try:
+        if not isinstance(inv, dict) or not isinstance(inv.get("invocation_id"), str) or not inv["invocation_id"].strip():
+            raise ValueError("missing invocation_id")
+        if not (_utc_timestamp(inv["started_at"]) < _utc_timestamp(inv["finished_at"])):
+            raise ValueError("invocation timestamps not increasing")
+        if inv.get("executable_sha256") != cand_exe:
+            raise ValueError("invocation executable disagrees with candidate build")
+        argv = inv.get("argv")
+        if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(a, str) for a in argv) or argv[1] != name:
+            raise ValueError(f"invocation argv does not run subcommand {name}")
+        cfg_arg = _extract_single_flag(argv, "--config")
+        out_arg = _extract_single_flag(argv, "--out-dir")
+        if not cfg_arg or not out_arg:
+            raise ValueError("invocation argv must provide single --config and --out-dir options")
+        inv_cwd = inv.get("cwd")
+        if not _same_path(_resolve_invocation_arg(cfg_arg, inv_cwd), cfg_path):
+            raise ValueError("invocation --config does not bind declared config")
+        if not _same_path(_resolve_invocation_arg(out_arg, inv_cwd), export_root):
+            raise ValueError("invocation --out-dir does not bind declared export_root")
+    except (ValueError, KeyError, IndexError, TypeError, InvalidInput, IntegrityError, OSError) as exc:
+        return gate(name, group, "INCOMPARABLE", reason=f"aggregate invocation not bound: {exc}")
+
+    # Load optional checksums.json inside export_root and enforce full coverage if present.
+    checksums = None
+    chk_path = safe_path(export_root, "checksums.json")
+    if chk_path.is_file():
+        try:
+            checksums = strict_json(chk_path)
+            if not isinstance(checksums, dict):
+                raise IntegrityError("export checksums.json must be a JSON object")
+        except (InvalidInput, IntegrityError, Unavailable, OSError) as exc:
+            return gate(name, "artifact_integrity", "FAIL", reason=f"corrupt export checksums.json: {exc}")
+
+    def check_export_file(entry, label, *, expected_name=None, max_bytes=None):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("path"), str)
+            or (expected_name is not None and entry["path"] != expected_name)
+            or type(entry.get("bytes")) is not int or entry["bytes"] <= 0
+            or not _is_sha256(entry.get("sha256"))
+        ):
+            raise InvalidInput(f"malformed aggregate entry for {label}")
+        fpath = safe_path(export_root, entry["path"])
+        if not fpath.is_file() or fpath.stat().st_size != entry["bytes"]:
+            raise IntegrityError(f"missing or size-mismatched aggregate file {label}: {entry['path']}")
+        actual_sha = checked_sha256(fpath, max_bytes) if max_bytes else checked_sha256(fpath)
+        if actual_sha != entry["sha256"]:
+            raise IntegrityError(f"SHA-256 mismatch on aggregate file {label}: {entry['path']}")
+        rel = fpath.relative_to(export_root).as_posix()
+        if checksums is not None:
+            if rel not in checksums:
+                raise IntegrityError(f"export checksums.json omits verified file {rel}")
+            chk_entry = checksums[rel]
+            if isinstance(chk_entry, str):
+                recorded = chk_entry
+            elif isinstance(chk_entry, dict) and isinstance(chk_entry.get("sha256"), str):
+                recorded = chk_entry["sha256"]
+            else:
+                raise IntegrityError(f"malformed export checksums.json entry for {rel}")
+            if recorded != actual_sha:
+                raise IntegrityError(f"export checksums.json disagrees with {rel}")
+        return fpath, actual_sha
+
+    expected_final_name = "tournament_final.mp4" if name == "tournament" else "raid_final.mp4"
+    try:
+        res_path, _ = check_export_file(doc.get("results_json"), "results_json", expected_name="results.json", max_bytes=MAX_INDEX_BYTES)
+        man_path, _ = check_export_file(doc.get("manifest_json"), "manifest_json", expected_name="manifest.json", max_bytes=MAX_INDEX_BYTES)
+        concat_path, _ = check_export_file(doc.get("concat_list_txt"), "concat_list_txt", expected_name="concat_list.txt", max_bytes=MAX_INDEX_BYTES)
+        chapters_path, _ = check_export_file(doc.get("chapters_txt"), "chapters_txt", expected_name="chapters.txt", max_bytes=MAX_INDEX_BYTES)
+        final_path, final_sha = check_export_file(doc.get("final_media"), "final_media", expected_name=expected_final_name)
+        results_doc = strict_json(res_path)
+        manifest_doc = strict_json(man_path)
+        concat_text = concat_path.read_text(encoding="utf-8")
+        chapters_text = chapters_path.read_text(encoding="utf-8")
+        if not chapters_text.strip():
+            raise IntegrityError("chapters.txt is empty")
+    except (InvalidInput, IntegrityError, Unavailable, UnicodeDecodeError, OSError) as exc:
+        return gate(name, "artifact_integrity", "FAIL", reason=str(exc))
+
+    if (
+        not isinstance(results_doc, dict) or not isinstance(manifest_doc, dict)
+        or not isinstance(results_doc.get("config_hash"), str) or not results_doc["config_hash"]
+        or results_doc["config_hash"] != manifest_doc.get("config_hash")
+    ):
+        return gate(name, group, "FAIL", reason=f"{name} results.json and manifest.json config_hash mismatch")
+
+    long_form = manifest_doc.get("long_form")
+    if (
+        not isinstance(long_form, dict)
+        or long_form.get("concat_list") != "concat_list.txt"
+        or long_form.get("chapters") != "chapters.txt"
+        or long_form.get("final_video") != expected_final_name
+        or not _pos_finite_num(long_form.get("final_video_duration_secs"))
+    ):
+        return gate(name, group, "FAIL", reason=f"{name} manifest long_form pointers or duration do not match contract")
+
+    man_segs = long_form.get("segments")
+    ev_segs = doc.get("segments")
+    if (
+        not isinstance(man_segs, list) or not 1 <= len(man_segs) <= 256
+        or not all(isinstance(seg, dict) for seg in man_segs)
+        or not isinstance(ev_segs, list) or len(ev_segs) != len(man_segs)
+    ):
+        return gate(name, group, "FAIL", reason=f"{name} segment list or count mismatch between manifest and evidence")
+
+    # Verify concat_list.txt exact order, syntax, and uniqueness.
+    concat_names = []
+    for raw_line in concat_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _CONCAT_LINE_RE.match(line)
+        if not m:
+            return gate(name, group, "FAIL", reason=f"malformed concat_list.txt line: {line!r}")
+        concat_names.append(m.group(1))
+    man_names = [seg.get("filename") for seg in man_segs]
+    if (
+        not all(isinstance(fn, str) and fn for fn in man_names)
+        or len(concat_names) != len(man_names)
+        or len(set(concat_names)) != len(concat_names)
+        or concat_names != man_names
+    ):
+        return gate(name, group, "FAIL", reason=f"{name} concat_list.txt is reordered, duplicated, or inconsistent with manifest segments")
+
+    # Verify declared segment inventory matches manifest order & exact bytes/SHA-256 on disk.
+    verified_seg_paths = []
+    for man_seg, ev_seg in zip(man_segs, ev_segs):
+        if (
+            not isinstance(ev_seg, dict)
+            or ev_seg.get("filename") != man_seg.get("filename")
+            or ev_seg.get("kind") != man_seg.get("kind")
+            or not _pos_finite_num(man_seg.get("video_duration_secs"))
+        ):
+            return gate(name, group, "FAIL", reason=f"{name} evidence segment inventory disagrees with manifest order/kind/duration")
+        try:
+            spath, _ = check_export_file({"path": ev_seg["filename"], "bytes": ev_seg.get("bytes"), "sha256": ev_seg.get("sha256")},
+                                         f"segment:{ev_seg['filename']}")
+        except (InvalidInput, IntegrityError, Unavailable, OSError) as exc:
+            return gate(name, "artifact_integrity", "FAIL", reason=str(exc))
+        verified_seg_paths.append((spath, man_seg))
+
+    # Validate domain counts, coverage qualification, and deterministic state hashes.
+    cov = doc.get("coverage")
+    bounded_smoke_flags = any(
+        tok in ("--max-ticks", "--scene-frames") or tok.startswith(("--max-ticks=", "--scene-frames="))
+        for tok in argv[2:]
+    )
+    if (
+        not isinstance(cov, dict)
+        or cov.get("segment_count") != len(man_segs)
+        or cov.get("per_tick_capture_compared") is not False
+        or cov.get("independent_repeatability_verified") is not False
+        or type(cov.get("full_length_completed")) is not bool
+        or (bounded_smoke_flags and cov["full_length_completed"] is True)
+    ):
+        return gate(name, group, "FAIL", reason=f"{name} aggregate coverage qualification is invalid or overstates completion/capture")
+
+    kinds_present = {seg.get("kind") for seg in man_segs}
+    if name == "tournament":
+        matches = results_doc.get("matches")
+        match_segs = [seg for seg in man_segs if seg.get("kind") == "match"]
+        req_kinds = {"intro_bracket", "spotlight", "match", "transition", "champion_podium"}
+        if (
+            not isinstance(matches, list) or not matches
+            or cov.get("matches_played") != len(matches)
+            or len(match_segs) != len(matches)
+            or not req_kinds.issubset(kinds_present)
+            or not isinstance(results_doc.get("champion_id"), str) or not results_doc["champion_id"].strip()
+        ):
+            return gate(name, group, "FAIL", reason="tournament match count, required segments, or champion_id inconsistent")
+        for res_m, seg in zip(matches, match_segs):
+            seg_m = seg.get("match")
+            if (
+                not isinstance(res_m, dict) or not isinstance(seg_m, dict)
+                or not _is_sha256(seg_m.get("final_state_hash"))
+                or seg_m.get("final_state_hash") != res_m.get("final_state_hash")
+            ):
+                return gate(name, group, "FAIL", reason="tournament segment final_state_hash disagrees with results.json")
+    else:
+        waves = results_doc.get("waves")
+        wave_segs = [seg for seg in man_segs if seg.get("kind") == "wave"]
+        req_kinds = {"raid_intro", "spotlight", "wave", "raid_finale"}
+        boss_id = manifest_doc.get("boss_weapon_id")
+        if (
+            not isinstance(waves, list) or not waves
+            or cov.get("waves_played") != len(waves)
+            or len(wave_segs) != len(waves)
+            or not req_kinds.issubset(kinds_present)
+            or not isinstance(boss_id, str) or not boss_id.strip()
+            or boss_id != results_doc.get("boss_weapon_id")
+        ):
+            return gate(name, group, "FAIL", reason="raid wave count, required segments, or boss_weapon_id inconsistent")
+        for res_w, seg in zip(waves, wave_segs):
+            seg_w = seg.get("wave")
+            if (
+                not isinstance(res_w, dict) or not isinstance(seg_w, dict)
+                or not _is_sha256(seg_w.get("final_state_hash"))
+                or seg_w.get("final_state_hash") != res_w.get("final_state_hash")
+            ):
+                return gate(name, group, "FAIL", reason="raid wave segment final_state_hash disagrees with results.json")
+
+    # Probe and fully decode final MP4 and every constituent segment; verify summed video duration.
+    try:
+        final_media_info = inspect_aggregate_mp4(
+            final_path, expected_width=1920, expected_height=1080,
+            expected_duration_secs=long_form["final_video_duration_secs"],
+            duration_tolerance_secs=0.25, timeout=timeout,
+        )
+        sum_seg_video_secs = 0.0
+        for spath, man_seg in verified_seg_paths:
+            seg_info = inspect_aggregate_mp4(
+                spath, expected_width=1920, expected_height=1080,
+                expected_duration_secs=man_seg["video_duration_secs"],
+                duration_tolerance_secs=0.15, timeout=timeout,
+            )
+            sum_seg_video_secs += seg_info["video_duration_secs"]
+        if abs(final_media_info["video_duration_secs"] - sum_seg_video_secs) > 0.25:
+            raise MediaContractError(
+                f"final video duration {final_media_info['video_duration_secs']:.4f}s disagrees with segment sum {sum_seg_video_secs:.4f}s"
+            )
+    except Unavailable as exc:
+        return gate(name, group, "NOT_EVALUATED", reason=f"{name} aggregate media inspection unavailable: {exc}")
+    except (MediaContractError, InvalidInput) as exc:
+        return gate(name, group, "FAIL", reason=f"{name} aggregate media decode/contract failure: {exc}")
+
+    return gate(
+        name, group, "PASS", required=True,
+        evidence_method="aggregate_production_export_evidence",
+        evidence_sha256=expected_sha,
+        export_kind=name,
+        coverage=cov,
+        segments_verified=len(verified_seg_paths),
+        final_media_sha256=final_sha,
+        final_media_duration_secs=final_media_info["video_duration_secs"],
+        segment_video_duration_sum_secs=round(sum_seg_video_secs, 6),
+        full_decode_verified=True,
+        per_tick_capture_compared=False,
+        independent_repeatability_verified=False,
+    )

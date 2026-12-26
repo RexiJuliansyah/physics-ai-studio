@@ -289,6 +289,88 @@ def inspect_media(path, *, width, height, expected_frames, audio, timeout=PROCES
     }
 
 
+def inspect_aggregate_mp4(
+    path,
+    *,
+    expected_width=1920,
+    expected_height=1080,
+    expected_duration_secs=None,
+    duration_tolerance_secs=0.25,
+    timeout=PROCESS_TIMEOUT,
+):
+    """Validate and fully decode a concatenated or segment aggregate MP4 without single-capture PCM rules."""
+    _mp4_bounded(path)
+    input_args = ["-protocol_whitelist", "file,pipe", "-f", "mov"]
+    stream_fields = (
+        "index,codec_type,codec_name,width,height,pix_fmt,sample_aspect_ratio,"
+        "r_frame_rate,avg_frame_rate,sample_rate,channels,channel_layout,duration"
+    )
+    probe = strict_loads(_run_bounded([
+        "ffprobe", "-v", "error", *input_args, "-show_entries",
+        f"stream={stream_fields}:format=duration", "-of", "json", str(path),
+    ], timeout))
+    streams = probe.get("streams", [])
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    if len(video_streams) != 1 or len(audio_streams) != 1 or len(streams) != 2:
+        raise MediaContractError("aggregate MP4 must contain exactly one video and one audio stream")
+    video, audio = video_streams[0], audio_streams[0]
+    if (
+        video.get("codec_name") != "h264"
+        or video.get("width") != expected_width
+        or video.get("height") != expected_height
+        or video.get("pix_fmt") != "yuv420p"
+        or video.get("r_frame_rate") != "60/1"
+        or video.get("avg_frame_rate") != "60/1"
+        or video.get("sample_aspect_ratio") not in ("1:1", None)
+    ):
+        raise MediaContractError("aggregate video codec, dimensions, pix_fmt, aspect, or 60 FPS contract violated")
+    if (
+        audio.get("codec_name"),
+        audio.get("sample_rate"),
+        audio.get("channels"),
+        audio.get("channel_layout"),
+    ) != ("aac", "48000", 2, "stereo"):
+        raise MediaContractError("aggregate audio codec, 48 kHz rate, or stereo layout contract violated")
+    try:
+        v_dur = float(video.get("duration") or (probe.get("format") or {}).get("duration"))
+        a_dur = float(audio.get("duration") or (probe.get("format") or {}).get("duration"))
+    except (TypeError, ValueError) as exc:
+        raise MediaContractError("aggregate MP4 lacks parseable stream durations") from exc
+    if not (math.isfinite(v_dur) and v_dur > 0 and math.isfinite(a_dur) and a_dur > 0):
+        raise MediaContractError("aggregate MP4 durations must be finite and positive")
+    if abs(a_dur - v_dur) > duration_tolerance_secs:
+        raise MediaContractError(
+            f"aggregate MP4 audio duration {a_dur:.4f}s drifts beyond {duration_tolerance_secs}s of video duration {v_dur:.4f}s"
+        )
+    if expected_duration_secs is not None:
+        if (
+            not isinstance(expected_duration_secs, (int, float))
+            or isinstance(expected_duration_secs, bool)
+            or not math.isfinite(expected_duration_secs)
+            or expected_duration_secs <= 0
+        ):
+            raise MediaContractError("expected_duration_secs must be a finite positive number")
+        if abs(v_dur - expected_duration_secs) > duration_tolerance_secs:
+            raise MediaContractError(
+                f"aggregate MP4 video duration {v_dur:.4f}s drifts beyond {duration_tolerance_secs}s of expected {expected_duration_secs:.4f}s"
+            )
+    # Complete bitstream decode to EOF via null muxer with -xerror.
+    _run_bounded([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
+        *input_args, "-noautorotate", "-i", str(path),
+        "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-",
+    ], timeout)
+    return {
+        "width": expected_width,
+        "height": expected_height,
+        "pix_fmt": "yuv420p",
+        "video_duration_secs": v_dur,
+        "audio_duration_secs": a_dur,
+        "full_decode_ok": True,
+    }
+
+
 def compare_pixel_stages(left_stage, right_stage, left, right):
     """Compare pixel buffers only when both sides share identical stage provenance."""
     raw_stages = {"raw_rgba", "production_encoder_input"}

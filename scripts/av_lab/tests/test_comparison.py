@@ -2207,3 +2207,997 @@ class FinalContractHardeningTests(unittest.TestCase):
         self.assertFalse(gain_meta["true_peak_evaluated"])
         self.assertIsNone(gain_meta["true_peak_ceiling_dbtp"])
         self.assertTrue(any(k.endswith("listening.wav") for k in published_ok))
+
+
+class FinalKoResultHashTests(unittest.TestCase):
+    """RED->GREEN TDD tests for BLK-01: authoritative Final KO result-hash validation across 11 cases."""
+
+    @staticmethod
+    def _make_side(
+        *,
+        pre_ko_ticks: int = 5,
+        post_ko_ticks: int = 90,
+        final_ko: bool = True,
+        mini_ko_at: int | None = None,
+        trim_start: int = 0,
+        configured_post_ko_ticks: int | None = None,
+        override_final_hash: str | None = None,
+        mutate_post_ko_idx: int | None = None,
+        corrupt_terminal_row: bool = False,
+        drop_ko_split_flag: bool = False,
+        duplicate_ko_split: bool = False,
+    ) -> dict:
+        import hashlib
+
+        total_sim = pre_ko_ticks + (post_ko_ticks if final_ko else 0)
+        ko_src = pre_ko_ticks - 1 if final_ko else None
+        cfg_post_ko = post_ko_ticks if configured_post_ko_ticks is None else configured_post_ko_ticks
+
+        sim_rows = []
+        for idx in range(total_sim):
+            h = hashlib.sha256(f"sim:{idx + 1}".encode()).hexdigest()
+            if mutate_post_ko_idx is not None and idx == mutate_post_ko_idx:
+                h = "c" * 64
+            row = {
+                "source_index": idx,
+                "simulation_tick": idx + 1,
+                "state_hash_sha256": "not-a-sha" if (corrupt_terminal_row and idx == total_sim - 1) else h,
+                "ultimate_mode": "signature",
+                "signature_effects": [],
+                "projectiles": [],
+            }
+            sim_rows.append(row)
+
+        events = []
+        if trim_start > 0:
+            events.append({
+                "source_index": 0, "simulation_tick": 1, "original_event_ordinal": 0,
+                "event": {"kind": "wall_bounce", "tick": 1, "runner_id": "executioner_axe"},
+            })
+        if mini_ko_at is not None:
+            events.append({
+                "source_index": mini_ko_at, "simulation_tick": mini_ko_at + 1, "original_event_ordinal": 0,
+                "event": {"kind": "eliminated", "tick": mini_ko_at + 1, "runner_id": "raider_1"},
+            })
+        if final_ko:
+            events.append({
+                "source_index": ko_src, "simulation_tick": ko_src + 1, "original_event_ordinal": 0,
+                "event": {"kind": "impact", "tick": ko_src + 1, "attacker_id": "executioner_axe"},
+            })
+            events.append({
+                "source_index": ko_src, "simulation_tick": ko_src + 1, "original_event_ordinal": 1,
+                "event": {"kind": "eliminated", "tick": ko_src + 1, "runner_id": "aegis_shield"},
+            })
+        events.sort(key=lambda r: (r["source_index"], r["original_event_ordinal"]))
+
+        pres = []
+        out_f = 0
+        src_start = {}
+        src_shatter = {}
+        for src in range(trim_start, total_sim):
+            is_fko = (final_ko and src == ko_src and not drop_ko_split_flag) or (duplicate_ko_split and src == max(trim_start, (ko_src or 1) - 1))
+            is_mko = (mini_ko_at is not None and src == mini_ko_at and not is_fko)
+            src_start[src] = out_f
+            if is_fko:
+                holds = 8
+                for sub in range(holds + 1):
+                    kind = "shatter" if sub == holds else "pre_shatter_hold"
+                    if kind == "shatter":
+                        src_shatter[src] = out_f
+                    pres.append({
+                        "kind": kind, "output_frame": out_f, "source_index": src, "subframe": sub,
+                        "interpolation_alpha": None, "extra_holds": holds,
+                        "ko_split": True, "mini_ko_split": False,
+                        "audio_sample_frame_offset": out_f * 800,
+                    })
+                    out_f += 1
+            elif is_mko:
+                holds = 4
+                for sub in range(holds + 1):
+                    kind = "shatter" if sub == holds else "pre_shatter_hold"
+                    if kind == "shatter":
+                        src_shatter[src] = out_f
+                    pres.append({
+                        "kind": kind, "output_frame": out_f, "source_index": src, "subframe": sub,
+                        "interpolation_alpha": None, "extra_holds": holds,
+                        "ko_split": False, "mini_ko_split": True,
+                        "audio_sample_frame_offset": out_f * 800,
+                    })
+                    out_f += 1
+            else:
+                pres.append({
+                    "kind": "base", "output_frame": out_f, "source_index": src, "subframe": 0,
+                    "interpolation_alpha": None, "extra_holds": 0,
+                    "ko_split": False, "mini_ko_split": False,
+                    "audio_sample_frame_offset": out_f * 800,
+                })
+                out_f += 1
+
+        batch_ord = 0
+        for ev in events:
+            src = ev["source_index"]
+            if src < trim_start:
+                pres.append({
+                    "kind": "trimmed_event", "source_index": src,
+                    "original_event_ordinal": ev["original_event_ordinal"],
+                    "output_frame": None, "audio_sample_frame_offset": None,
+                })
+                continue
+            shat = src_shatter.get(src)
+            if shat is not None:
+                bkind = "elimination" if ev["event"]["kind"] == "eliminated" else "blow"
+                frame = shat if bkind == "elimination" else src_start[src]
+            else:
+                bkind = "all"
+                frame = src_start[src]
+            pres.append({
+                "kind": "audio_event", "source_index": src,
+                "original_event_ordinal": ev["original_event_ordinal"],
+                "mixer_batch_ordinal": batch_ord, "ordinal_in_batch": 0,
+                "batch_kind": bkind, "output_frame": frame,
+                "audio_sample_frame_offset": frame * 800,
+                "emitted_voice_count": 1, "voice_status": "emitted",
+            })
+            batch_ord += 1
+
+        for f in range(out_f):
+            pres.append({"kind": "encoder_frame", "output_frame": f})
+
+        default_final = sim_rows[ko_src]["state_hash_sha256"] if final_ko else sim_rows[-1]["state_hash_sha256"]
+        final_hash = default_final if override_final_hash is None else override_final_hash
+        pcm_stub = type("PcmStub", (), {
+            "sample_rate_hz": 48_000, "channels": 2, "sample_format": "pcm_s16le",
+            "sample_frames": out_f * 800, "sha256_pcm": "a" * 64, "path": Path("synthetic.wav"),
+        })()
+        cfg = {
+            "seed": 48219, "rules": {"ultimate_mode": "signature", "ultimates_enabled": True},
+            "contestants": [
+                {"id": "executioner_axe", "weapon": {"id": "executioner_axe"}},
+                {"id": "aegis_shield", "weapon": {"id": "aegis_shield"}},
+            ],
+        }
+        manifest = {
+            "capture_schema_version": 1, "effective_seed": 48219,
+            "configuration_fingerprint": {"version": 1, "algorithm": "sha256", "format": "v1", "path_identity_lossless": True, "value": "d" * 64},
+            "output": {"width": 1080, "height": 1920, "fps": 60},
+            "audio_format": {"channels": 2, "format": "pcm_s16le", "sample_rate": 48000},
+            "export_settings": {"procedural_sfx_enabled": True, "post_ko_ticks": cfg_post_ko},
+            "effective_export_settings": {"procedural_sfx_enabled": True, "post_ko_ticks": cfg_post_ko, "audio_routing": "direct_aac"},
+            "planned_output_frames": out_f, "trim_start_source_index": trim_start,
+            "capture_window": {"first_output_frame": 0, "last_output_frame": out_f - 1},
+            "record_counts": [len(sim_rows), len(events), len(pres)],
+            "result": {
+                "output_frames": out_f, "start_tick": trim_start, "first_contact_tick": trim_start + 1,
+                "final_state_hash": final_hash, "final_export_audio_enabled": True,
+            },
+        }
+        return {
+            "root": Path("synthetic-root"), "manifest": manifest, "config": cfg,
+            "simulation": sim_rows, "events": events, "presentation": pres,
+            "pcm": pcm_stub, "sfx": {}, "inventory_complete": True,
+            "provenance": {"build_profile": "release", "target": "x86_64-pc-windows-msvc"},
+        }
+
+    def test_1_to_6_valid_unfinished_final_ko_90_120_0_trimmed_and_miniko(self):
+        from scripts.av_lab.comparison_gates import _validate_timeline
+
+        # 1. Unfinished max-tick fixture
+        g1, m1 = _validate_timeline(self._make_side(pre_ko_ticks=10, final_ko=False), "baseline")
+        self.assertEqual(g1["status"], "PASS")
+        self.assertEqual(g1["result_hash_anchor"]["anchor_kind"], "terminal_row")
+        self.assertEqual(g1["result_hash_anchor"]["source_index"], 9)
+        self.assertEqual(g1["result_hash_anchor"]["simulation_tick"], 10)
+
+        # 2. Final KO with 90 post-KO ticks
+        g2, _ = _validate_timeline(self._make_side(pre_ko_ticks=12, post_ko_ticks=90, final_ko=True), "baseline")
+        self.assertEqual(g2["status"], "PASS")
+        self.assertEqual(g2["result_hash_anchor"]["anchor_kind"], "final_ko")
+        self.assertEqual(g2["result_hash_anchor"]["source_index"], 11)
+        self.assertEqual(g2["result_hash_anchor"]["simulation_tick"], 12)
+        self.assertEqual(g2["result_hash_anchor"]["post_ko_rows_observed"], 90)
+        self.assertEqual(g2["result_hash_anchor"]["terminal_source_index"], 101)
+
+        # 3. Final KO with 120 post-KO ticks
+        g3, _ = _validate_timeline(self._make_side(pre_ko_ticks=8, post_ko_ticks=120, final_ko=True), "baseline")
+        self.assertEqual(g3["status"], "PASS")
+        self.assertEqual(g3["result_hash_anchor"]["post_ko_rows_observed"], 120)
+        self.assertEqual(g3["result_hash_anchor"]["terminal_source_index"], 127)
+
+        # 4. Final KO with 0 post-KO ticks
+        g4, _ = _validate_timeline(self._make_side(pre_ko_ticks=8, post_ko_ticks=0, final_ko=True), "baseline")
+        self.assertEqual(g4["status"], "PASS")
+        self.assertEqual(g4["result_hash_anchor"]["anchor_kind"], "final_ko")
+        self.assertEqual(g4["result_hash_anchor"]["source_index"], 7)
+        self.assertEqual(g4["result_hash_anchor"]["post_ko_rows_observed"], 0)
+
+        # 5. Trimmed Final KO
+        g5, _ = _validate_timeline(self._make_side(pre_ko_ticks=15, post_ko_ticks=90, final_ko=True, trim_start=4), "baseline")
+        self.assertEqual(g5["status"], "PASS")
+        self.assertEqual(g5["result_hash_anchor"]["source_index"], 14)
+
+        # 6. Mini-KO without Final KO (must anchor on terminal row, NOT Mini-KO row!)
+        mko_side = self._make_side(pre_ko_ticks=10, final_ko=False, mini_ko_at=4)
+        g6, _ = _validate_timeline(mko_side, "baseline")
+        self.assertEqual(g6["status"], "PASS")
+        self.assertEqual(g6["result_hash_anchor"]["anchor_kind"], "terminal_row")
+        self.assertEqual(g6["result_hash_anchor"]["source_index"], 9)
+        mko_wrong_hash = self._make_side(pre_ko_ticks=10, final_ko=False, mini_ko_at=4,
+                                         override_final_hash=mko_side["simulation"][4]["state_hash_sha256"])
+        g6_bad, _ = _validate_timeline(mko_wrong_hash, "baseline")
+        self.assertEqual(g6_bad["status"], "FAIL")
+
+    def test_7_to_11_rejects_bad_ko_hash_mutated_post_ko_missing_ambiguous_inconsistent_and_corrupt_terminal(self):
+        from scripts.av_lab.comparison_gates import _validate_timeline, compare_engineering
+
+        # 7. Incorrect result hash at authoritative KO anchor -> FAIL
+        g7, _ = _validate_timeline(self._make_side(pre_ko_ticks=8, post_ko_ticks=10, final_ko=True, override_final_hash="e" * 64), "baseline")
+        self.assertEqual(g7["status"], "FAIL")
+
+        # 8. Mutated post-KO state despite matching authoritative combat result hash -> FAIL ordered_simulation
+        base = self._make_side(pre_ko_ticks=8, post_ko_ticks=10, final_ko=True)
+        mut = self._make_side(pre_ko_ticks=8, post_ko_ticks=10, final_ko=True, mutate_post_ko_idx=12)
+        rows = compare_engineering(base, mut, {"acceptance_profile": "diagnostic", "initial_state_policy": "legacy_tick1"})
+        by_id = {r["id"]: r for r in rows}
+        self.assertEqual(by_id["baseline_timeline"]["status"], "PASS")
+        self.assertEqual(by_id["candidate_timeline"]["status"], "PASS")
+        self.assertEqual(by_id["ordered_simulation"]["status"], "FAIL")
+
+        # 9a. Missing Final KO anchor (ko_split dropped while result hash points to earlier KO tick) -> FAIL
+        g9a, _ = _validate_timeline(self._make_side(pre_ko_ticks=8, post_ko_ticks=10, final_ko=True, drop_ko_split_flag=True), "baseline")
+        self.assertEqual(g9a["status"], "FAIL")
+
+        # 9b. Ambiguous duplicate Final KO anchors -> FAIL
+        g9b, _ = _validate_timeline(self._make_side(pre_ko_ticks=8, post_ko_ticks=10, final_ko=True, duplicate_ko_split=True), "baseline")
+        self.assertEqual(g9b["status"], "FAIL")
+
+        # 10. Inconsistent post_ko_ticks count vs observed post-KO simulation rows -> FAIL
+        g10, _ = _validate_timeline(self._make_side(pre_ko_ticks=8, post_ko_ticks=10, final_ko=True, configured_post_ko_ticks=90), "baseline")
+        self.assertEqual(g10["status"], "FAIL")
+
+        # 11. Invalid terminal state record (corrupt hash on final post-KO row) -> FAIL
+        g11, _ = _validate_timeline(self._make_side(pre_ko_ticks=8, post_ko_ticks=10, final_ko=True, corrupt_terminal_row=True), "baseline")
+        self.assertEqual(g11["status"], "FAIL")
+
+
+class DspReleaseTestEvidenceTests(unittest.TestCase):
+    """RED->GREEN TDD tests for BLK-02: typed DSP observer release-test evidence contract."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def _build_dsp_evidence(
+        self,
+        *,
+        build_profile: str = "release",
+        source_commit: str | None = None,
+        lock_sha: str | None = None,
+        cli_sha: str | None = None,
+        same_binary_as_cli: bool = False,
+        omit_test_idx: int | None = None,
+        zero_passed_idx: int | None = None,
+        failed_test_idx: int | None = None,
+        corrupt_log_after: bool = False,
+        unrelated_only: bool = False,
+    ) -> tuple[dict, dict, Path, str]:
+        commit = source_commit or ("1" * 40)
+        lock = lock_sha or ("2" * 64)
+        exe = cli_sha or ("a" * 64)
+        cand_side = {
+            "capture_manifest_sha256": "3" * 64,
+            "manifest": {
+                "effective_seed": 48209,
+                "output": {"width": 1080, "height": 1920, "fps": 60},
+                "effective_export_settings": {"audio_routing": "direct_aac"},
+                "result": {"final_state_hash": "4" * 64},
+            },
+            "config": {"rules": {"ultimate_mode": "signature"}, "contestants": []},
+            "provenance": {
+                "executable_sha256": exe,
+                "source_commit": commit,
+                "dirty": False,
+                "lock_sha256": lock,
+                "build_profile": "release",
+                "target": "x86_64-pc-windows-msvc",
+                "rustc": "rustc 1.100.1",
+                "cargo": "cargo 1.100.1",
+            },
+            "analysis": {},
+        }
+        test_bin_lib = self.tmp / "sim_render-test-bin.exe"
+        test_bin_int = self.tmp / "procedural_sfx-test-bin.exe"
+        test_bin_lib.write_bytes(b"synthetic-release-lib-test-binary")
+        test_bin_int.write_bytes(b"synthetic-release-int-test-binary")
+
+        specs = [
+            ("audio::tests::observed_mixer_matches_unobserved_samples_across_combo_ducking_pan_and_ko_fallback",
+             "lib", "lib", "mixer_observed_vs_unobserved_parity", test_bin_lib),
+            ("detailed_mixer_observer_matches_production_and_distinguishes_suppression",
+             "test", "procedural_sfx", "detailed_audio_mix_observer_parity", test_bin_int),
+            ("synthesize_with_components_matches_synthesize_bit_identically_for_all_14_recipes",
+             "test", "procedural_sfx", "component_synthesis_observer_parity", test_bin_int),
+            ("export::tests::prepare_audio_diagnostic_matches_production_pcm_and_observes_mini_ko_and_final_ko",
+             "lib", "lib", "diagnostic_replay_production_pcm_parity", test_bin_lib),
+        ]
+        if unrelated_only:
+            specs = [("unrelated::tests::some_other_pass", "lib", "lib", "unrelated", test_bin_lib)]
+
+        records = []
+        for idx, (tid, tkind, tname, gclass, tbin) in enumerate(specs):
+            if omit_test_idx == idx:
+                continue
+            log_p = self.tmp / f"test-{idx}.log"
+            passed = 0 if zero_passed_idx == idx else 1
+            failed = 1 if failed_test_idx == idx else 0
+            status_word = "FAILED" if failed else "ok"
+            run_hdr = "Running unittests src\\lib.rs" if tkind == "lib" else f"Running tests\\{tname}.rs"
+            body = (
+                f"    Finished `{build_profile}` profile [optimized] target(s) in 0.10s\n"
+                f"     {run_hdr} ({tbin})\n\n"
+                f"running {passed + failed} test\n"
+                + (f"test {tid} ... {status_word}\n\n" if passed + failed else "\n")
+                + f"test result: {status_word}. {passed} passed; {failed} failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.02s\n"
+            )
+            log_p.write_text(body, encoding="utf-8")
+            argv = [
+                "cargo", "test", "--locked", f"--{build_profile}", "-p", "sim-render",
+                *(["--lib"] if tkind == "lib" else ["--test", tname]),
+                tid, "--", "--exact", "--nocapture",
+            ]
+            tbin_sha = exe if same_binary_as_cli else sha256_file(tbin)
+            records.append({
+                "test_id": tid, "crate": "sim-render", "target_kind": tkind, "target_name": tname,
+                "guarantee_class": gclass, "argv": argv,
+                "exit_code": 101 if failed else 0,
+                "executed_passed_count": passed, "executed_failed_count": failed, "executed_ignored_count": 0,
+                "invocation": {
+                    "invocation_id": f"dsp-rel-{idx}",
+                    "started_at": f"2026-12-25T13:0{idx}:00Z",
+                    "finished_at": f"2026-12-25T13:0{idx}:01Z",
+                },
+                "test_executable": {"path": str(tbin), "bytes": tbin.stat().st_size, "sha256": tbin_sha},
+                "log": {"path": str(log_p), "bytes": log_p.stat().st_size, "sha256": sha256_file(log_p)},
+            })
+
+        ev_doc = {
+            "evidence_schema_version": 1,
+            "evidence_type": "dsp_observer_release_test_evidence",
+            "build_context": {
+                "build_profile": build_profile,
+                "locked_dependencies": True,
+                "source_commit": commit,
+                "dirty": False,
+                "cargo_lock_sha256": lock,
+                "target": "x86_64-pc-windows-msvc",
+                "rustc": "rustc 1.100.1",
+                "cargo": "cargo 1.100.1",
+                "controlled_production_cli": {
+                    "executable_sha256": exe,
+                    "test_binary_distinct_from_production_cli": True,
+                },
+            },
+            "tests": records,
+        }
+        ev_path = self.tmp / "dsp-evidence.json"
+        _write_json(ev_path, ev_doc)
+        ev_sha = sha256_file(ev_path)
+        if corrupt_log_after and records:
+            Path(records[0]["log"]["path"]).write_text("tampered", encoding="utf-8")
+        return cand_side, ev_doc, ev_path, ev_sha
+
+    def test_valid_dsp_release_evidence_passes_and_keeps_cli_pair_not_evaluated(self):
+        from scripts.av_lab.compare import _acceptance_evidence
+
+        side, _, ev_path, ev_sha = self._build_dsp_evidence()
+        checks = []
+        policy = {"acceptance_profile": "integration", "initial_state_policy": "legacy_tick1",
+                  "scope": {"kind": "combined", "weapon_id": "executioner_axe"}}
+        _acceptance_evidence({
+            "fixture_id": "10-test-raid-w6-1v5",
+            "evidence_reports": {
+                "dsp_observer": {
+                    "evidence_type": "dsp_observer_release_test_evidence",
+                    "path": str(ev_path),
+                    "evidence_sha256": ev_sha,
+                }
+            },
+        }, self.tmp, side, side, policy, checks)
+        by_id = {c["id"]: c for c in checks}
+        self.assertEqual(by_id["dsp_observer"]["status"], "PASS")
+        self.assertEqual(by_id["dsp_observer"]["evidence_method"], "release_test_evidence")
+        self.assertEqual(by_id["dsp_observer"]["dsp_observer_release_tests_status"], "PASS")
+        self.assertEqual(by_id["dsp_observer"]["dsp_observer_cli_pair_status"], "NOT_EVALUATED")
+        self.assertEqual(by_id["dsp_observer_cli_pair"]["status"], "NOT_EVALUATED")
+        self.assertFalse(by_id["dsp_observer_cli_pair"]["required"])
+
+    def test_dsp_release_evidence_rejects_bad_profile_commit_zero_filter_failed_stale_and_unrelated(self):
+        from scripts.av_lab.compare import _acceptance_evidence
+
+        policy = {"acceptance_profile": "integration", "initial_state_policy": "legacy_tick1",
+                  "scope": {"kind": "combined", "weapon_id": "executioner_axe"}}
+
+        def eval_case(side, ev_path, ev_sha):
+            checks = []
+            _acceptance_evidence({
+                "fixture_id": "10-test-raid-w6-1v5",
+                "evidence_reports": {
+                    "dsp_observer": {
+                        "evidence_type": "dsp_observer_release_test_evidence",
+                        "path": str(ev_path),
+                        "evidence_sha256": ev_sha,
+                    }
+                },
+            }, self.tmp, side, side, policy, checks)
+            return {c["id"]: c for c in checks}["dsp_observer"]
+
+        # Debug build profile -> INCOMPARABLE
+        side, _, p, s = self._build_dsp_evidence(build_profile="debug")
+        self.assertEqual(eval_case(side, p, s)["status"], "INCOMPARABLE")
+
+        # Mismatched source commit -> INCOMPARABLE
+        side, _, p, s = self._build_dsp_evidence()
+        side_other = {**side, "provenance": {**side["provenance"], "source_commit": "f" * 40}}
+        self.assertEqual(eval_case(side_other, p, s)["status"], "INCOMPARABLE")
+
+        # Missing one required DSP test / unrelated only -> INCOMPARABLE
+        side, _, p, s = self._build_dsp_evidence(omit_test_idx=2)
+        self.assertEqual(eval_case(side, p, s)["status"], "INCOMPARABLE")
+        side, _, p, s = self._build_dsp_evidence(unrelated_only=True)
+        self.assertEqual(eval_case(side, p, s)["status"], "INCOMPARABLE")
+
+        # Zero-test filter (0 passed) -> FAIL
+        side, _, p, s = self._build_dsp_evidence(zero_passed_idx=0)
+        self.assertEqual(eval_case(side, p, s)["status"], "FAIL")
+
+        # Failed test -> FAIL
+        side, _, p, s = self._build_dsp_evidence(failed_test_idx=1)
+        self.assertEqual(eval_case(side, p, s)["status"], "FAIL")
+
+        # Stale / tampered log digest -> artifact_integrity FAIL
+        side, _, p, s = self._build_dsp_evidence(corrupt_log_after=True)
+        row = eval_case(side, p, s)
+        self.assertEqual((row["group"], row["status"]), ("artifact_integrity", "FAIL"))
+
+        # Test binary pretending to be sim-cli.exe -> INCOMPARABLE
+        side, _, p, s = self._build_dsp_evidence(same_binary_as_cli=True)
+        self.assertEqual(eval_case(side, p, s)["status"], "INCOMPARABLE")
+
+        # Rust source dirty mismatch -> INCOMPARABLE; non-Rust-only dirty with rust_source_dirty=False -> PASS
+        side, ev_doc, p, _ = self._build_dsp_evidence()
+        ev_doc["build_context"]["rust_source_dirty"] = True
+        _write_json(p, ev_doc)
+        self.assertEqual(eval_case(side, p, sha256_file(p))["status"], "INCOMPARABLE")
+        ev_doc["build_context"]["rust_source_dirty"] = False
+        ev_doc["build_context"]["working_tree_dirty_non_rust_only"] = True
+        _write_json(p, ev_doc)
+        self.assertEqual(eval_case(side, p, sha256_file(p))["status"], "PASS")
+
+
+class AggregateProductionEvidenceTests(unittest.TestCase):
+    """RED->GREEN TDD tests for BLK-03: typed aggregate Tournament & Boss Raid export evidence."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def _make_tiny_mp4(self, mp4_path: Path, frames: int = 3) -> None:
+        wav_p = mp4_path.with_suffix(".tmp.wav")
+        _make_pcm16_wav(wav_p, frames * 800, channels=2, amp=2000)
+        rgba = bytes((40, 50, 60, 255)) * (1920 * 1080)
+        _encode_synthetic_mp4(mp4_path, [rgba] * frames, 1920, 1080, wav_p)
+        wav_p.unlink()
+
+    def _build_aggregate_export(
+        self,
+        export_kind: str = "raid",
+        *,
+        exe_sha: str | None = None,
+        reorder_concat: bool = False,
+        corrupt_segment: bool = False,
+        remove_segment: bool = False,
+        remove_final: bool = False,
+        wrong_count: bool = False,
+        wrong_evidence_type: str = "aggregate_production_export_evidence",
+        bad_manifest_sha: bool = False,
+    ) -> tuple[dict, Path, str]:
+        exe = exe_sha or ("a" * 64)
+        exp_root = self.tmp / f"{export_kind}-export"
+        exp_root.mkdir(parents=True, exist_ok=True)
+        cfg_path = self.tmp / f"{export_kind}-cfg.json"
+        _write_json(cfg_path, {"title": f"Synthetic {export_kind}"})
+
+        if export_kind == "raid":
+            seg_specs = [
+                ("00_raid_intro.mp4", "raid_intro", None),
+                ("01_w1_spotlight.mp4", "spotlight", None),
+                ("02_w1_wave.mp4", "wave", {"wave_label": "W1", "final_state_hash": "1" * 64}),
+                ("03_raid_finale.mp4", "raid_finale", None),
+            ]
+            final_name = "raid_final.mp4"
+        else:
+            seg_specs = [
+                ("00_intro_bracket.mp4", "intro_bracket", None),
+                ("01_qf1_spotlight.mp4", "spotlight", None),
+                ("02_qf1_match.mp4", "match", {"match_label": "QF1", "winner": "demon_katana", "final_state_hash": "2" * 64}),
+                ("03_qf1_transition.mp4", "transition", None),
+                ("04_champion_podium.mp4", "champion_podium", None),
+            ]
+            final_name = "tournament_final.mp4"
+
+        seg_manifest_rows = []
+        seg_evidence_rows = []
+        base_mp4 = self.tmp / "template-seg.mp4"
+        if not base_mp4.is_file():
+            self._make_tiny_mp4(base_mp4, frames=3)
+        base_bytes = base_mp4.read_bytes()
+
+        for fname, kind, extra in seg_specs:
+            sp = exp_root / fname
+            sp.write_bytes(base_bytes)
+            row = {"filename": fname, "kind": kind, "video_duration_secs": 0.05}
+            if extra is not None:
+                row["wave" if export_kind == "raid" else "match"] = extra
+            seg_manifest_rows.append(row)
+            seg_evidence_rows.append({"filename": fname, "kind": kind, "bytes": sp.stat().st_size, "sha256": sha256_file(sp)})
+
+        final_p = exp_root / final_name
+        total_frames = 3 * len(seg_specs)
+        final_template = self.tmp / f"template-final-{total_frames}.mp4"
+        if not final_template.is_file():
+            self._make_tiny_mp4(final_template, frames=total_frames)
+        final_p.write_bytes(final_template.read_bytes())
+        total_dur = round(total_frames / 60.0, 6)
+
+        concat_names = [s[0] for s in seg_specs]
+        if reorder_concat:
+            concat_names[0], concat_names[1] = concat_names[1], concat_names[0]
+        concat_p = exp_root / "concat_list.txt"
+        concat_p.write_text("\n".join(f"file '{n}'" for n in concat_names) + "\n", encoding="utf-8")
+        chapters_p = exp_root / "chapters.txt"
+        chapters_p.write_text("00:00 Intro\n", encoding="utf-8")
+
+        if export_kind == "raid":
+            res_doc = {"config_hash": "cfg-hash-1", "boss_weapon_id": "executioner_axe",
+                       "waves": [{"wave_label": "W1", "final_state_hash": "1" * 64}]}
+            man_doc = {
+                "config_hash": "cfg-hash-1", "boss_weapon_id": "executioner_axe",
+                "waves": res_doc["waves"],
+                "long_form": {
+                    "concat_list": "concat_list.txt", "chapters": "chapters.txt",
+                    "final_video": final_name, "final_video_duration_secs": total_dur,
+                    "segments": seg_manifest_rows,
+                },
+            }
+            cov = {"scope": "bounded_smoke_control", "waves_played": 99 if wrong_count else 1,
+                   "segment_count": len(seg_specs), "full_length_completed": False,
+                   "per_tick_capture_compared": False, "independent_repeatability_verified": False,
+                   "limitations": ["bounded smoke"]}
+        else:
+            res_doc = {"config_hash": "cfg-hash-2", "champion_id": "demon_katana",
+                       "matches": [{"match_label": "QF1", "winner": "demon_katana", "final_state_hash": "2" * 64}]}
+            man_doc = {
+                "config_hash": "cfg-hash-2",
+                "long_form": {
+                    "concat_list": "concat_list.txt", "chapters": "chapters.txt",
+                    "final_video": final_name, "final_video_duration_secs": total_dur,
+                    "segments": seg_manifest_rows,
+                },
+            }
+            cov = {"scope": "bounded_smoke_control", "matches_played": 99 if wrong_count else 1,
+                   "segment_count": len(seg_specs), "full_length_completed": False,
+                   "per_tick_capture_compared": False, "independent_repeatability_verified": False,
+                   "limitations": ["bounded smoke"]}
+
+        res_p = exp_root / "results.json"
+        man_p = exp_root / "manifest.json"
+        _write_json(res_p, res_doc)
+        _write_json(man_p, man_doc)
+
+        prov_p = self.tmp / f"{export_kind}-prov.json"
+        _write_json(prov_p, {
+            "executable_sha256": exe, "source_commit": "1" * 40, "dirty": False,
+            "lock_sha256": "b" * 64, "build_profile": "release", "target": "x86_64-pc-windows-msvc",
+        })
+        inv_p = self.tmp / f"{export_kind}-inv.json"
+        _write_json(inv_p, {
+            "invocation_id": f"agg-{export_kind}-1",
+            "started_at": "2026-12-25T13:20:00Z", "finished_at": "2026-12-25T13:20:10Z",
+            "executable_sha256": exe,
+            "argv": ["sim-cli.exe", export_kind, "--config", str(cfg_path), "--out-dir", str(exp_root)],
+        })
+
+        ev_doc = {
+            "evidence_schema_version": 1,
+            "evidence_type": wrong_evidence_type,
+            "export_kind": export_kind,
+            "production_exit_code": 0,
+            "provenance": str(prov_p),
+            "invocation": str(inv_p),
+            "config": {"path": str(cfg_path), "sha256": sha256_file(cfg_path)},
+            "export_root": str(exp_root),
+            "results_json": {"path": "results.json", "bytes": res_p.stat().st_size, "sha256": sha256_file(res_p)},
+            "manifest_json": {"path": "manifest.json", "bytes": man_p.stat().st_size,
+                              "sha256": ("0" * 64) if bad_manifest_sha else sha256_file(man_p)},
+            "concat_list_txt": {"path": "concat_list.txt", "bytes": concat_p.stat().st_size, "sha256": sha256_file(concat_p)},
+            "chapters_txt": {"path": "chapters.txt", "bytes": chapters_p.stat().st_size, "sha256": sha256_file(chapters_p)},
+            "final_media": {"path": final_name, "bytes": final_p.stat().st_size, "sha256": sha256_file(final_p)},
+            "segments": seg_evidence_rows,
+            "coverage": cov,
+        }
+        ev_p = self.tmp / f"{export_kind}-evidence.json"
+        _write_json(ev_p, ev_doc)
+        ev_sha = sha256_file(ev_p)
+
+        if corrupt_segment:
+            (exp_root / seg_specs[0][0]).write_bytes(b"corrupted-not-mp4")
+        if remove_segment:
+            (exp_root / seg_specs[0][0]).unlink()
+        if remove_final:
+            final_p.unlink()
+
+        cand_side = {
+            "capture_manifest_sha256": "3" * 64,
+            "manifest": {"effective_seed": 76003, "output": {"width": 1080, "height": 1920, "fps": 60},
+                         "effective_export_settings": {"audio_routing": "direct_aac"},
+                         "result": {"final_state_hash": "4" * 64}},
+            "config": {"rules": {"ultimate_mode": "signature"}, "contestants": []},
+            "provenance": {"executable_sha256": "a" * 64, "source_commit": "1" * 40, "dirty": False,
+                           "lock_sha256": "b" * 64, "build_profile": "release", "target": "x86_64-pc-windows-msvc"},
+            "analysis": {},
+        }
+        return cand_side, ev_p, ev_sha
+
+    def test_valid_tournament_and_raid_aggregate_evidence_pass(self):
+        from scripts.av_lab.compare import _acceptance_evidence
+
+        policy = {"acceptance_profile": "integration", "initial_state_policy": "legacy_tick1",
+                  "scope": {"kind": "combined", "weapon_id": "executioner_axe"}}
+        for kind in ("tournament", "raid"):
+            side, ev_p, ev_sha = self._build_aggregate_export(kind)
+            checks = []
+            _acceptance_evidence({
+                "fixture_id": "10-test-raid-w6-1v5",
+                "evidence_reports": {
+                    kind: {
+                        "evidence_type": "aggregate_production_export_evidence",
+                        "path": str(ev_p), "evidence_sha256": ev_sha,
+                    }
+                },
+            }, self.tmp, side, side, policy, checks)
+            row = {c["id"]: c for c in checks}[kind]
+            self.assertEqual(row["status"], "PASS", f"{kind} failed: {row}")
+            self.assertEqual(row["evidence_method"], "aggregate_production_export_evidence")
+            self.assertFalse(row["per_tick_capture_compared"])
+            self.assertFalse(row["independent_repeatability_verified"])
+
+    def test_aggregate_evidence_rejects_all_negative_cases(self):
+        from scripts.av_lab.compare import _acceptance_evidence
+
+        policy = {"acceptance_profile": "integration", "initial_state_policy": "legacy_tick1",
+                  "scope": {"kind": "combined", "weapon_id": "executioner_axe"}}
+
+        def eval_agg(kind, side, ev_p, ev_sha, declared_type="aggregate_production_export_evidence"):
+            checks = []
+            _acceptance_evidence({
+                "fixture_id": "10-test-raid-w6-1v5",
+                "evidence_reports": {kind: {"evidence_type": declared_type, "path": str(ev_p), "evidence_sha256": ev_sha}},
+            }, self.tmp, side, side, policy, checks)
+            return {c["id"]: c for c in checks}[kind]
+
+        # Wrong evidence type / swapped kind -> INCOMPARABLE
+        side, p, s = self._build_aggregate_export("raid", wrong_evidence_type="bogus_type")
+        self.assertEqual(eval_agg("raid", side, p, s)["status"], "INCOMPARABLE")
+        side, p, s = self._build_aggregate_export("raid")
+        self.assertEqual(eval_agg("tournament", side, p, s)["status"], "INCOMPARABLE")
+
+        # Unrelated executable -> INCOMPARABLE
+        side, p, s = self._build_aggregate_export("raid", exe_sha="f" * 64)
+        self.assertEqual(eval_agg("raid", side, p, s)["status"], "INCOMPARABLE")
+
+        # Invalid manifest digest -> artifact_integrity FAIL
+        side, p, s = self._build_aggregate_export("raid", bad_manifest_sha=True)
+        self.assertEqual((eval_agg("raid", side, p, s)["group"], eval_agg("raid", side, p, s)["status"]),
+                         ("artifact_integrity", "FAIL"))
+
+        # Missing segment / corrupted segment / missing final media -> artifact_integrity FAIL
+        for kw in ({"remove_segment": True}, {"corrupt_segment": True}, {"remove_final": True}):
+            side, p, s = self._build_aggregate_export("raid", **kw)
+            row = eval_agg("raid", side, p, s)
+            self.assertEqual((row["group"], row["status"]), ("artifact_integrity", "FAIL"), f"kw={kw} row={row}")
+
+        # Reordered concat list / wrong wave count -> FAIL
+        for kw in ({"reorder_concat": True}, {"wrong_count": True}):
+            side, p, s = self._build_aggregate_export("raid", **kw)
+            row = eval_agg("raid", side, p, s)
+            self.assertEqual(row["status"], "FAIL", f"kw={kw} row={row}")
+
+        # Failed decode on a segment whose declared SHA-256 matches the corrupt payload -> FAIL (decode catches it!)
+        side, p, _ = self._build_aggregate_export("raid")
+        ev_doc = json.loads(p.read_bytes())
+        bad_seg = Path(ev_doc["export_root"]) / ev_doc["segments"][0]["filename"]
+        bad_seg.write_bytes(b"corrupted-mp4-bytes-with-matching-sha")
+        ev_doc["segments"][0]["bytes"] = bad_seg.stat().st_size
+        ev_doc["segments"][0]["sha256"] = sha256_file(bad_seg)
+        _write_json(p, ev_doc)
+        row_dec = eval_agg("raid", side, p, sha256_file(p))
+        self.assertEqual(row_dec["status"], "FAIL")
+        self.assertIn("decode", (row_dec.get("reason") or "").lower())
+
+        # Unrelated PASS comparator report passed as aggregate evidence -> INCOMPARABLE
+        unrelated_dir = self.tmp / "unrelated-pass-pkg"
+        unrelated_dir.mkdir()
+        pkg = Package(unrelated_dir, 2 * 1024 * 1024)
+        pkg.json("engineering-gates.json", {"checks": [{"id": "source_graph", "group": "artifact_integrity", "status": "PASS", "required": True}]})
+        pkg.seal({
+            "kind": "fixture", "fixture_id": "unrelated", "comparison_mode": "cross_version",
+            "package_status": "COMPLETE", "exit_code": 0,
+            "statuses": {g: ("PASS" if g == "artifact_integrity" else "NOT_EVALUATED") for g in (
+                "artifact_integrity", "input_comparability", "engineering_invariants",
+                "candidate_repeatability", "authorized_change_scope", "objective_artistic_targets", "human_artistic_review",
+            )},
+        })
+        unrel_man = unrelated_dir / "comparison-manifest.json"
+        row_unrel = eval_agg("raid", side, unrel_man, sha256_file(unrel_man))
+        self.assertEqual(row_unrel["status"], "INCOMPARABLE")
+
+        # Misplaced aggregate evidence_type on a non-aggregate gate (final_ko) -> INCOMPARABLE
+        checks_mis = []
+        side_ok, p_ok, s_ok = self._build_aggregate_export("raid")
+        _acceptance_evidence({
+            "fixture_id": "10-test-raid-w6-1v5",
+            "evidence_reports": {"final_ko": {"evidence_type": "aggregate_production_export_evidence", "path": str(p_ok), "evidence_sha256": s_ok}},
+        }, self.tmp, side_ok, side_ok, policy, checks_mis)
+        self.assertEqual({c["id"]: c for c in checks_mis}["final_ko"]["status"], "INCOMPARABLE")
+
+
+class M70f4ReviewHardeningTests(unittest.TestCase):
+    """RED->GREEN TDD tests covering Senior Code Review findings C1-C4, I1-I5, M1-M3."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_c1_c3_i2_m2_dsp_evidence_hardening(self):
+        from scripts.av_lab.comparison_gates import validate_dsp_release_test_evidence
+
+        helper = DspReleaseTestEvidenceTests()
+        helper.tmp = self.tmp
+
+        # C1: verify_on_disk=False must NOT bypass missing test binary check
+        side, ev_doc, ev_p, _ = helper._build_dsp_evidence()
+        missing_bin = self.tmp / "nonexistent-bin.exe"
+        ev_doc["tests"][0]["test_executable"] = {
+            "path": str(missing_bin), "bytes": 123, "sha256": "e" * 64, "verify_on_disk": False,
+        }
+        _write_json(ev_p, ev_doc)
+        res = validate_dsp_release_test_evidence({"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual((res[0]["group"], res[0]["status"]), ("artifact_integrity", "FAIL"))
+
+        # C3: sparse cand_prov missing rustc/lock_sha256/dirty or debug build_profile -> INCOMPARABLE
+        side, ev_doc, ev_p, ev_sha = helper._build_dsp_evidence()
+        for bad_prov in (
+            {k: v for k, v in side["provenance"].items() if k != "rustc"},
+            {k: v for k, v in side["provenance"].items() if k != "lock_sha256"},
+            {k: v for k, v in side["provenance"].items() if k != "dirty"},
+            {**side["provenance"], "build_profile": "debug"},
+        ):
+            res = validate_dsp_release_test_evidence(
+                {"path": str(ev_p), "evidence_sha256": ev_sha}, self.tmp, {**side, "provenance": bad_prov},
+            )
+            self.assertEqual(res[0]["status"], "INCOMPARABLE", f"failed to reject bad_prov={bad_prov}")
+
+        # I2.1: multi-summary log (ok then FAILED) -> FAIL
+        side, ev_doc, ev_p, _ = helper._build_dsp_evidence()
+        lp = Path(ev_doc["tests"][0]["log"]["path"])
+        lp.write_text(lp.read_text(encoding="utf-8") + "\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;\n", encoding="utf-8")
+        ev_doc["tests"][0]["log"]["bytes"] = lp.stat().st_size
+        ev_doc["tests"][0]["log"]["sha256"] = sha256_file(lp)
+        _write_json(ev_p, ev_doc)
+        res = validate_dsp_release_test_evidence({"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(res[0]["status"], "FAIL")
+
+        # I2.2: unanchored substring "test <id> ... ok" inside comment -> FAIL
+        side, ev_doc, ev_p, _ = helper._build_dsp_evidence()
+        tid = ev_doc["tests"][0]["test_id"]
+        lp = Path(ev_doc["tests"][0]["log"]["path"])
+        lp.write_text(lp.read_text(encoding="utf-8").replace(f"test {tid} ... ok", f"note: test {tid} ... ok fake"), encoding="utf-8")
+        ev_doc["tests"][0]["log"]["bytes"] = lp.stat().st_size
+        ev_doc["tests"][0]["log"]["sha256"] = sha256_file(lp)
+        _write_json(ev_p, ev_doc)
+        res = validate_dsp_release_test_evidence({"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(res[0]["status"], "FAIL")
+
+        # I2.3: bool as int (exit_code=False or executed_passed_count=True) -> FAIL/INCOMPARABLE
+        side, ev_doc, ev_p, _ = helper._build_dsp_evidence()
+        ev_doc["tests"][0]["exit_code"] = False
+        _write_json(ev_p, ev_doc)
+        res = validate_dsp_release_test_evidence({"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertNotEqual(res[0]["status"], "PASS")
+
+        # I2.4: --no-run in argv or unrelated binary name not in Running line -> INCOMPARABLE
+        side, ev_doc, ev_p, _ = helper._build_dsp_evidence()
+        ev_doc["tests"][0]["argv"].append("--no-run")
+        _write_json(ev_p, ev_doc)
+        res = validate_dsp_release_test_evidence({"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(res[0]["status"], "INCOMPARABLE")
+
+        side, ev_doc, ev_p, _ = helper._build_dsp_evidence()
+        fake_bin = self.tmp / "totally-unrelated.exe"
+        fake_bin.write_bytes(b"unrelated-binary")
+        ev_doc["tests"][0]["test_executable"] = {"path": str(fake_bin), "bytes": fake_bin.stat().st_size, "sha256": sha256_file(fake_bin)}
+        _write_json(ev_p, ev_doc)
+        res = validate_dsp_release_test_evidence({"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(res[0]["status"], "INCOMPARABLE")
+
+        # M2: dirty=True + rust_source_dirty=False without working_tree_dirty_non_rust_only=True -> INCOMPARABLE
+        side, ev_doc, ev_p, _ = helper._build_dsp_evidence()
+        ev_doc["build_context"]["dirty"] = True
+        ev_doc["build_context"]["rust_source_dirty"] = False
+        _write_json(ev_p, ev_doc)
+        res = validate_dsp_release_test_evidence({"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(res[0]["status"], "INCOMPARABLE")
+        ev_doc["build_context"]["working_tree_dirty_non_rust_only"] = True
+        _write_json(ev_p, ev_doc)
+        res_ok = validate_dsp_release_test_evidence({"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(res_ok[0]["status"], "PASS")
+        self.assertIs(res_ok[0]["rust_source_dirty"], False)
+        self.assertIs(res_ok[0]["working_tree_dirty_non_rust_only"], True)
+
+    def test_c2_c3_c4_i3_i4_aggregate_evidence_hardening(self):
+        from scripts.av_lab.comparison_gates import validate_aggregate_export_evidence
+        from unittest import mock
+        from scripts.av_lab.comparison_inputs import Unavailable
+
+        helper = AggregateProductionEvidenceTests()
+        helper.tmp = self.tmp
+
+        # C2: malformed non-dict elements in man_segs / checksums.json / wave must NOT crash with AttributeError
+        side, ev_p, _ = helper._build_aggregate_export("raid")
+        ev_doc = json.loads(ev_p.read_bytes())
+        exp_root = Path(ev_doc["export_root"])
+        man_p = exp_root / "manifest.json"
+        man_doc = json.loads(man_p.read_bytes())
+        man_doc["long_form"]["segments"] = [123]
+        _write_json(man_p, man_doc)
+        ev_doc["manifest_json"]["bytes"] = man_p.stat().st_size
+        ev_doc["manifest_json"]["sha256"] = sha256_file(man_p)
+        _write_json(ev_p, ev_doc)
+        row = validate_aggregate_export_evidence("raid", {"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(row["status"], "FAIL")
+
+        side, ev_p, _ = helper._build_aggregate_export("raid")
+        ev_doc = json.loads(ev_p.read_bytes())
+        exp_root = Path(ev_doc["export_root"])
+        chk_p = exp_root / "checksums.json"
+        _write_json(chk_p, {"results.json": 123})
+        row = validate_aggregate_export_evidence("raid", {"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        chk_p.unlink()
+        self.assertEqual((row["group"], row["status"]), ("artifact_integrity", "FAIL"))
+
+        # C3: candidate build_profile != release -> INCOMPARABLE
+        side, ev_p, ev_sha = helper._build_aggregate_export("raid")
+        row = validate_aggregate_export_evidence(
+            "raid", {"path": str(ev_p), "evidence_sha256": ev_sha}, self.tmp,
+            {**side, "provenance": {**side["provenance"], "build_profile": "debug"}},
+        )
+        self.assertEqual(row["status"], "INCOMPARABLE")
+
+        # C4.1: final_media duration mismatch vs segment sum (0.50s vs 0.20s -> > 0.25s drift) -> FAIL
+        side, ev_p, _ = helper._build_aggregate_export("raid")
+        ev_doc = json.loads(ev_p.read_bytes())
+        exp_root = Path(ev_doc["export_root"])
+        short_final = exp_root / "raid_final.mp4"
+        helper._make_tiny_mp4(short_final, frames=30)
+        man_p = exp_root / "manifest.json"
+        man_doc = json.loads(man_p.read_bytes())
+        man_doc["long_form"]["final_video_duration_secs"] = 0.50
+        _write_json(man_p, man_doc)
+        ev_doc["manifest_json"] = {"path": "manifest.json", "bytes": man_p.stat().st_size, "sha256": sha256_file(man_p)}
+        ev_doc["final_media"] = {"path": "raid_final.mp4", "bytes": short_final.stat().st_size, "sha256": sha256_file(short_final)}
+        _write_json(ev_p, ev_doc)
+        row = validate_aggregate_export_evidence("raid", {"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(row["status"], "FAIL")
+
+        # C4.2: missing/string final_video_duration_secs -> FAIL without TypeError
+        side, ev_p, _ = helper._build_aggregate_export("raid")
+        ev_doc = json.loads(ev_p.read_bytes())
+        man_p = Path(ev_doc["export_root"]) / "manifest.json"
+        man_doc = json.loads(man_p.read_bytes())
+        man_doc["long_form"]["final_video_duration_secs"] = "not-a-number"
+        _write_json(man_p, man_doc)
+        ev_doc["manifest_json"] = {"path": "manifest.json", "bytes": man_p.stat().st_size, "sha256": sha256_file(man_p)}
+        _write_json(ev_p, ev_doc)
+        row = validate_aggregate_export_evidence("raid", {"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(row["status"], "FAIL")
+
+        # C4.3: inspect_aggregate_mp4 rejects audio/video duration mismatch (truncated audio)
+        from scripts.av_lab.comparison_media import MediaContractError, inspect_aggregate_mp4
+        bad_av = self.tmp / "truncated-audio.mp4"
+        wav_short = self.tmp / "short.wav"
+        _make_pcm16_wav(wav_short, 800 * 3, channels=2, amp=2000)  # 0.05s audio
+        rgba = bytes((40, 50, 60, 255)) * (1920 * 1080)
+        _encode_synthetic_mp4(bad_av, [rgba] * 30, 1920, 1080, wav_short)  # 0.50s video vs 0.05s audio
+        with self.assertRaises(MediaContractError):
+            inspect_aggregate_mp4(bad_av, expected_width=1920, expected_height=1080, expected_duration_secs=0.50, duration_tolerance_secs=0.25)
+
+        # I3: Unavailable during media decode maps to NOT_EVALUATED (exit 3), not FAIL (exit 1)
+        side, ev_p, ev_sha = helper._build_aggregate_export("raid")
+        with mock.patch("scripts.av_lab.comparison_media.inspect_aggregate_mp4", side_effect=Unavailable("timeout")):
+            row = validate_aggregate_export_evidence("raid", {"path": str(ev_p), "evidence_sha256": ev_sha}, self.tmp, side)
+        self.assertEqual(row["status"], "NOT_EVALUATED")
+
+        # I4: full_length_completed=True with --max-ticks in argv -> FAIL; invalid UTF-8 chapters.txt -> artifact_integrity FAIL
+        side, ev_p, _ = helper._build_aggregate_export("raid")
+        ev_doc = json.loads(ev_p.read_bytes())
+        inv_p = Path(ev_doc["invocation"])
+        inv_doc = json.loads(inv_p.read_bytes())
+        inv_doc["argv"].extend(["--max-ticks", "120"])
+        _write_json(inv_p, inv_doc)
+        ev_doc["coverage"]["full_length_completed"] = True
+        _write_json(ev_p, ev_doc)
+        row = validate_aggregate_export_evidence("raid", {"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual(row["status"], "FAIL")
+
+        side, ev_p, _ = helper._build_aggregate_export("raid")
+        ev_doc = json.loads(ev_p.read_bytes())
+        chap_p = Path(ev_doc["export_root"]) / "chapters.txt"
+        chap_p.write_bytes(b"\xff\xfe\xff\xff")
+        ev_doc["chapters_txt"] = {"path": "chapters.txt", "bytes": chap_p.stat().st_size, "sha256": sha256_file(chap_p)}
+        _write_json(ev_p, ev_doc)
+        row = validate_aggregate_export_evidence("raid", {"path": str(ev_p), "evidence_sha256": sha256_file(ev_p)}, self.tmp, side)
+        self.assertEqual((row["group"], row["status"]), ("artifact_integrity", "FAIL"))
+
+    def test_i1_i5_m1_m3_near_max_ticks_ko_protected_paths_and_source_safety(self):
+        from scripts.av_lab.compare import _protected, _source
+        from scripts.av_lab.comparison_gates import compare_engineering
+
+        # I1: Near-max_ticks Final KO (ko_src=95 + post_ko_ticks=5 >= max_ticks=100, observed=4) -> PASS
+        side_near = FinalKoResultHashTests._make_side(
+            pre_ko_ticks=96, post_ko_ticks=4, configured_post_ko_ticks=5, final_ko=True,
+        )
+        side_near["manifest"]["effective_export_settings"]["max_ticks"] = 100
+        checks_near = {c["id"]: c for c in compare_engineering(side_near, side_near, {"initial_state_policy": "legacy_tick1"})}
+        self.assertEqual(checks_near["baseline_timeline"]["status"], "PASS", checks_near["baseline_timeline"])
+        self.assertTrue(checks_near["baseline_timeline"]["result_hash_anchor"]["near_max_ticks_tail_shortfall"])
+
+        # Same shortfall when NOT near max_ticks (max_ticks=500) must STILL FAIL
+        side_bad = {**side_near, "manifest": {**side_near["manifest"], "effective_export_settings": {**side_near["manifest"]["effective_export_settings"], "max_ticks": 500}}}
+        checks_bad = {c["id"]: c for c in compare_engineering(side_bad, side_bad, {"initial_state_policy": "legacy_tick1"})}
+        self.assertEqual(checks_bad["baseline_timeline"]["status"], "FAIL")
+
+        # I5: _protected includes DSP test_executable and aggregate config
+        agg_helper = AggregateProductionEvidenceTests()
+        agg_helper.tmp = self.tmp
+        _, agg_ev_p, _ = agg_helper._build_aggregate_export("raid")
+        agg_doc = json.loads(agg_ev_p.read_bytes())
+        dsp_helper = DspReleaseTestEvidenceTests()
+        dsp_helper.tmp = self.tmp
+        _, dsp_doc, dsp_ev_p, _ = dsp_helper._build_dsp_evidence()
+        prot = _protected([(
+            {"evidence_reports": {
+                "raid": {"evidence_type": "aggregate_production_export_evidence", "path": str(agg_ev_p)},
+                "dsp_observer": {"evidence_type": "dsp_observer_release_test_evidence", "path": str(dsp_ev_p)},
+            }},
+            self.tmp, None,
+        )])
+        self.assertIn(Path(agg_doc["config"]["path"]).resolve(), prot)
+        self.assertIn(Path(dsp_doc["tests"][0]["test_executable"]["path"]).resolve(), prot)
+
+        # M1: _source handles malformed last simulation row without KeyError
+        cap_dir = self.tmp / "src-safe" / "capture"
+        cap_dir.mkdir(parents=True)
+        _write_json(cap_dir / "manifest.json", {"capture_schema_version": 1})
+        vid = self.tmp / "src-safe" / "video.mp4"
+        vid.write_bytes(b"v")
+        src = _source({
+            "root": self.tmp / "src-safe", "capture": cap_dir, "video": vid,
+            "manifest": {"capture_schema_version": 1, "output": {"width": 1080, "height": 1920, "fps": 60},
+                         "result": {"final_state_hash": "a" * 64}},
+            "config": {"contestants": []}, "presentation": [], "simulation": [{"bad": 1}],
+            "provenance": {},
+        })
+        self.assertIsNone(src["terminal_simulation_state_hash"])
+        self.assertIsNone(src["terminal_simulation_tick"])

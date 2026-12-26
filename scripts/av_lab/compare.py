@@ -11,7 +11,8 @@ if __package__ in (None, ""):
 
 from scripts.av_lab.comparison_gates import (
     FORBIDDEN_POLICY_KEYS, _affected_ids, compare_engineering, gate, independent_invocations,
-    protected_pcm, scope_checks, validate_policy,
+    protected_pcm, scope_checks, validate_aggregate_export_evidence,
+    validate_dsp_release_test_evidence, validate_policy,
 )
 from scripts.av_lab.comparison_inputs import (
     InvalidInput, Unavailable, digest_value, load_side, local_path, normalize_provenance,
@@ -310,6 +311,14 @@ def _source(side):
             "final": sum(row.get("kind") == "shatter" and row.get("ko_split") is True for row in side["presentation"]),
         },
         "capture_final_state_hash": manifest["result"]["final_state_hash"],
+        "terminal_simulation_state_hash": (
+            side["simulation"][-1].get("state_hash_sha256")
+            if side.get("simulation") and isinstance(side["simulation"][-1], dict) else None
+        ),
+        "terminal_simulation_tick": (
+            side["simulation"][-1].get("simulation_tick")
+            if side.get("simulation") and isinstance(side["simulation"][-1], dict) else None
+        ),
         "pcm_payload_sha256": pcm.sha256_pcm if pcm is not None else None,
         "provenance": side["provenance"],
         "capture_inventory_complete": side.get("capture_inventory_complete", False),
@@ -550,6 +559,10 @@ def _acceptance_evidence(case, base, a, b, policy, checks):
     elif policy.get("observer_changed") is True:
         required["capture_observer"] = ("repeatability", "capture-observer")
     cand_sig = _candidate_fixture_signature(b)
+    raw_timeout = (policy.get("limits") or {}).get("timeout_seconds")
+    if raw_timeout is None:
+        raw_timeout = policy.get("timeout_seconds")
+    timeout = PROCESS_TIMEOUT if raw_timeout is None else raw_timeout
     for name, (kind, mode) in required.items():
         group = "candidate_repeatability" if kind == "repeatability" else "authorized_change_scope"
         reference = links.get(name)
@@ -557,7 +570,17 @@ def _acceptance_evidence(case, base, a, b, policy, checks):
             checks.append(gate(name, group, "NOT_EVALUATED", reason=f"{name} evidence package required"))
             continue
         if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
-            raise InvalidInput(f"evidence_reports.{name} requires path and manifest_sha256")
+            raise InvalidInput(f"evidence_reports.{name} requires path and manifest_sha256/evidence_sha256")
+        ev_type = reference.get("evidence_type")
+        if ev_type is not None and ev_type != "comparator_package":
+            if ev_type == "dsp_observer_release_test_evidence" and name == "dsp_observer":
+                checks.extend(validate_dsp_release_test_evidence(reference, base, b))
+            elif ev_type == "aggregate_production_export_evidence" and name in ("tournament", "raid"):
+                checks.append(validate_aggregate_export_evidence(name, reference, base, b, timeout=timeout))
+            else:
+                checks.append(gate(name, group, "INCOMPARABLE",
+                                   reason=f"unsupported or misplaced evidence_type {ev_type!r} for {name}"))
+            continue
         expected_digest = digest_value(reference.get("manifest_sha256"), f"evidence_reports.{name}.manifest_sha256")
         report_root = local_path(reference["path"], base)
         doc, status = verify_package(report_root, expected_digest)
@@ -983,6 +1006,25 @@ def _protected(cases):
             for row in case["evidence_reports"].values():
                 if isinstance(row, dict):
                     protect(row.get("path"), base)
+                    protect(row.get("export_root"), base)
+                    if row.get("evidence_type") in ("aggregate_production_export_evidence", "dsp_observer_release_test_evidence") and isinstance(row.get("path"), str):
+                        try:
+                            ev_file = local_path(row["path"], base)
+                            ev_doc = strict_json(ev_file)
+                            if isinstance(ev_doc, dict):
+                                protect(ev_doc.get("export_root"), ev_file.parent)
+                                protect(ev_doc.get("provenance"), ev_file.parent)
+                                protect(ev_doc.get("invocation"), ev_file.parent)
+                                if isinstance(ev_doc.get("config"), dict):
+                                    protect(ev_doc["config"].get("path"), ev_file.parent)
+                                for trow in ev_doc.get("tests", []) if isinstance(ev_doc.get("tests"), list) else []:
+                                    if isinstance(trow, dict):
+                                        if isinstance(trow.get("log"), dict):
+                                            protect(trow["log"].get("path"), ev_file.parent)
+                                        if isinstance(trow.get("test_executable"), dict):
+                                            protect(trow["test_executable"].get("path"), ev_file.parent)
+                        except EXPECTED_ERRORS:
+                            pass
     return paths
 
 
