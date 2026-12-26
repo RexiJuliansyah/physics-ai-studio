@@ -2849,7 +2849,14 @@ fn draw_signature_effects(
                 draw_sig_starfall_ricochet(mesh, cam, eff, primary, secondary, t_mult);
             }
             SignatureKind::GuillotineRampage => {
-                draw_sig_guillotine_rampage(mesh, cam, eff, primary, secondary, t_mult);
+                draw_sig_guillotine_rampage(
+                    mesh,
+                    cam,
+                    eff,
+                    [primary, secondary],
+                    t_mult,
+                    &snapshot.bodies,
+                );
             }
         }
     }
@@ -3381,128 +3388,812 @@ fn draw_sig_starfall_ricochet(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+const AXE_DASH_END_PROGRESS: f32 = 0.35;
+const AXE_SHOCK_PROGRESS: f32 = AXE_DASH_END_PROGRESS + 0.65 * (15.0 / 20.0);
+const AXE_CLEAVE_WIDTH: f32 = 0.59;
+const AXE_RECOVERY_WIDTH: f32 = 0.46;
+
 fn draw_sig_guillotine_rampage(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     eff: &SignatureEffectSnapshot,
-    primary: LinearColor,
-    secondary: LinearColor,
-    t_mult: f32,
+    colors: [LinearColor; 2],
+    thickness: f32,
+    bodies: &[BodySnapshot],
 ) {
-    let r = eff.radius_m.clamp(1.0, 6.2);
+    let [primary, secondary] = colors;
+    if !eff.radius_m.is_finite()
+        || eff.radius_m <= 0.0
+        || !eff.progress.is_finite()
+        || !eff.angle_rad.is_finite()
+        || !eff.origin.iter().all(|axis| axis.is_finite())
+        || !thickness.is_finite()
+        || thickness <= 0.001
+    {
+        return;
+    }
+    let radius = eff.radius_m.clamp(1.0, 6.2);
+    let width = AXE_CLEAVE_WIDTH * thickness;
+    let material = axe_material_tint(primary);
+    let edge = axe_rgb_mix(secondary, IMPACT_FLASH_IVORY, 0.58);
     match eff.phase {
         SignaturePhase::Telegraph => {
-            // Bold crimson-gold target-lock ring on lowest-HP victim + charge ring on Boss.
-            let lock_r = 0.95 + 0.35 * (1.0 - eff.progress);
-            mesh.push_world_ring(
-                cam,
-                eff.target_pos,
-                (lock_r - 0.11 * t_mult.min(1.1)).max(0.15),
-                lock_r,
-                16,
-                with_alpha(primary, 0.72),
-            );
-            mesh.push_world_ring(
-                cam,
-                eff.origin,
-                (r * 0.70).max(0.25),
-                r * 0.80,
-                24,
-                with_alpha(secondary, 0.35 + 0.35 * eff.progress),
-            );
+            draw_axe_telegraph(mesh, cam, eff, bodies, radius, [material, edge], thickness);
         }
-        SignaturePhase::Active if eff.progress < 0.35 => {
-            // Heavy dash trail from origin to current position.
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                eff.target_pos,
-                0.28 * t_mult,
-                with_alpha(ARENA_INK_OUTLINE, 0.55),
-            );
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                eff.target_pos,
-                0.18 * t_mult,
-                with_alpha(primary, 0.72),
-            );
+        SignaturePhase::Active if eff.progress < AXE_DASH_END_PROGRESS => {
+            let rear_clearance = match bodies.iter().find(|body| body.id == eff.runner_id) {
+                Some(body) if body.body_radius.is_finite() && body.body_radius > 0.0 => {
+                    body.body_radius + 0.08
+                }
+                Some(_) => return,
+                None => 0.55,
+            };
+            draw_axe_dash(mesh, cam, eff, material, thickness, rear_clearance);
         }
         SignaturePhase::Active => {
-            // Giant 360-degree crimson-gold guillotine cleave arc framed in bold ink.
-            let band = 0.36 * t_mult;
-            let start = eff.angle_rad - 2.35;
-            let end = eff.angle_rad;
-            mesh.push_world_arc_ring(
+            let sweep = [eff.angle_rad - 2.10, eff.angle_rad];
+            let build =
+                ((eff.progress - AXE_DASH_END_PROGRESS) / (2.0 * 0.65 / 20.0)).clamp(0.0, 1.0);
+            let width = width * (0.72 + 0.28 * build);
+            push_axe_cleave_band(
+                mesh,
                 cam,
                 eff.origin,
-                (r - band - 0.075).max(0.3),
-                r + 0.075,
-                start,
-                end,
-                26,
-                with_alpha(ARENA_INK_OUTLINE, 0.88),
+                radius,
+                sweep,
+                width,
+                0,
+                [0.0, 1.0],
+                with_alpha(ARENA_INK_OUTLINE, 0.94),
+                bodies,
             );
-            mesh.push_world_arc_ring(
+            push_axe_cleave_band(
+                mesh,
                 cam,
                 eff.origin,
-                (r - band).max(0.3),
-                r,
-                start,
-                end,
-                26,
-                with_alpha(primary, 0.86),
+                radius,
+                sweep,
+                width,
+                0,
+                [0.12, 0.70],
+                with_alpha(material, 0.88),
+                bodies,
             );
-            mesh.push_world_arc_ring(
+            push_axe_cleave_band(
+                mesh,
                 cam,
                 eff.origin,
-                (r - band * 0.36).max(0.3),
-                r,
-                start + 0.25,
-                end,
-                22,
-                with_alpha(secondary, 0.90),
+                radius,
+                sweep,
+                width,
+                10,
+                [0.0, 0.21],
+                with_alpha(edge, 0.94),
+                bodies,
             );
-            if eff.empowered && eff.step_index >= 1 {
-                // Phase 2 Enrage extra crimson-gold radial shockwave.
-                mesh.push_world_ring(
-                    cam,
-                    eff.origin,
-                    (r + 0.35).max(0.4),
-                    r + 0.65,
-                    32,
-                    with_alpha(ARENA_INK_OUTLINE, 0.75),
-                );
-                mesh.push_world_ring(
-                    cam,
-                    eff.origin,
-                    (r + 0.42).max(0.4),
-                    r + 0.58,
-                    32,
-                    with_alpha(secondary, 0.88),
+
+            draw_axe_pressure_front(mesh, cam, eff, [material, edge], thickness, bodies);
+        }
+        SignaturePhase::Detonate => {
+            draw_axe_recovery(
+                mesh,
+                cam,
+                eff,
+                primary,
+                AXE_RECOVERY_WIDTH * thickness,
+                bodies,
+            );
+        }
+    }
+}
+
+fn draw_axe_recovery(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    primary: LinearColor,
+    width: f32,
+    bodies: &[BodySnapshot],
+) {
+    let Some(body) = bodies
+        .iter()
+        .find(|body| body.id == eff.runner_id && !body.eliminated)
+    else {
+        return;
+    };
+    if !body.weapon_angle.is_finite() {
+        return;
+    }
+    // Progress is normalized by the configured recovery length in the core.
+    let recovery_steps = body.ultimate_duration_ticks.max(52) - 41;
+    #[allow(clippy::cast_precision_loss)]
+    let fade = (1.0 - eff.progress * recovery_steps as f32 / 6.0).clamp(0.0, 1.0);
+    if fade > 0.0 {
+        let angle = body.weapon_angle - 0.18;
+        let cleave_radius = if eff.empowered {
+            eff.radius_m - 1.8 * eff.progress
+        } else {
+            eff.radius_m
+        };
+        push_axe_cleave_band(
+            mesh,
+            cam,
+            body.position,
+            cleave_radius.clamp(1.0, 6.2),
+            [angle - 0.84 * fade, angle],
+            width * 0.45 * fade,
+            0,
+            [0.0, 1.0],
+            with_alpha(axe_iron_tint(primary), 0.32 * fade * fade),
+            bodies,
+        );
+    }
+}
+
+fn draw_axe_pressure_front(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    colors: [LinearColor; 2],
+    thickness: f32,
+    bodies: &[BodySnapshot],
+) {
+    // The shock's authored reach is independent of the cleave radius in the snapshot.
+    if eff.empowered && eff.step_index == 1 && (eff.progress - AXE_SHOCK_PROGRESS).abs() <= 1e-6 {
+        let [material, edge] = colors;
+        for sector in 0_u8..4 {
+            let center_angle = eff.angle_rad + f32::from(sector) * TAU / 4.0;
+            let start = center_angle - 0.24;
+            let end = center_angle + 0.24;
+            let width = 0.32 * thickness;
+            for (angles, band_width, insets, color) in [
+                (
+                    [start, end],
+                    width,
+                    [0.0, 1.0],
+                    with_alpha(ARENA_INK_OUTLINE, 0.86),
+                ),
+                (
+                    [start, end],
+                    width,
+                    [0.11, 0.71],
+                    with_alpha(material, 0.77),
+                ),
+                (
+                    [start + 0.10, end - 0.04],
+                    width * 0.92,
+                    [0.0, 0.24],
+                    with_alpha(edge, 0.89),
+                ),
+            ] {
+                push_axe_cleave_band(
+                    mesh, cam, eff.origin, 4.64, angles, band_width, 0, insets, color, bodies,
                 );
             }
         }
-        SignaturePhase::Detonate => {
-            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
-            let band = 0.24 * t_mult;
-            mesh.push_world_ring(
-                cam,
-                eff.origin,
-                (r - band - 0.06).max(0.25),
-                r + 0.06,
-                32,
-                with_alpha(ARENA_INK_OUTLINE, 0.70 * fade),
+    }
+}
+
+fn axe_iron_tint(accent: LinearColor) -> LinearColor {
+    axe_rgb_mix(ARENA_IRON_BASE, accent, 0.48)
+}
+
+fn axe_material_tint(accent: LinearColor) -> LinearColor {
+    axe_rgb_mix(ARENA_IRON_BASE, accent, 0.77)
+}
+
+fn axe_rgb_mix(mut base: LinearColor, accent: LinearColor, amount: f32) -> LinearColor {
+    for (channel, accent) in base[..3].iter_mut().zip(accent) {
+        *channel = *channel * (1.0 - amount) + accent * amount;
+    }
+    base
+}
+
+fn draw_axe_telegraph(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    bodies: &[BodySnapshot],
+    radius: f32,
+    colors: [LinearColor; 2],
+    thickness: f32,
+) {
+    let progress = eff.progress.clamp(0.0, 1.0);
+    let (sin, cos) = eff.angle_rad.sin_cos();
+    let caster_radius = bodies
+        .iter()
+        .find(|body| body.id == eff.runner_id)
+        .map_or(0.55, |body| body.body_radius);
+    let inner = (radius * 0.42).max(caster_radius + 0.18);
+    let outer = radius * 0.82;
+    if outer - inner < 0.08 {
+        return;
+    }
+    let [material, edge] = colors;
+    let half_width = (0.94 - 0.30 * progress) * thickness * 0.5;
+    let center = f32::midpoint(inner, outer);
+    // Leave open the side nearest the locked runner; the facet still follows the aim axis.
+    let lateral = half_width * 1.05;
+    let point = |forward: f32, side: f32| {
+        [
+            eff.origin[0] + cos * forward - sin * (side + lateral),
+            eff.origin[1] + sin * forward + cos * (side + lateral),
+        ]
+    };
+    let facet_center = point(center, 0.0);
+    let face = [
+        point(inner, -half_width * 0.30),
+        point(outer - 0.16, -half_width),
+        point(outer, half_width * 0.82),
+        point(center + 0.04, half_width),
+        point(inner, half_width * 0.39),
+    ];
+    let inset = face.map(|[x, y]| {
+        [
+            facet_center[0] + (x - facet_center[0]) * 0.66,
+            facet_center[1] + (y - facet_center[1]) * 0.62,
+        ]
+    });
+    for (shape, color) in [
+        (face, with_alpha(ARENA_INK_OUTLINE, 0.69 + 0.19 * progress)),
+        (inset, with_alpha(material, 0.76)),
+    ] {
+        let vertex = |mesh: &mut MeshBuilder, point| {
+            let alpha = color[3] * axe_body_visibility(point, bodies, 0.06);
+            mesh.push_ndc_vertex(cam.world_to_ndc(point), with_alpha(color, alpha))
+        };
+        let center = vertex(mesh, facet_center);
+        let corners = shape.map(|point| vertex(mesh, point));
+        for (a, b) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
+            mesh.push_triangle(center, a, b);
+        }
+    }
+    let edge_center = [
+        f32::midpoint(face[1][0], face[2][0]),
+        f32::midpoint(face[1][1], face[2][1]),
+    ];
+    let visibility = axe_body_visibility(edge_center, bodies, 0.14);
+    mesh.push_world_segment(
+        cam,
+        face[1],
+        face[2],
+        0.095 * thickness,
+        with_alpha(edge, (0.75 + 0.17 * progress) * visibility),
+    );
+}
+
+fn draw_axe_dash(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    accent: LinearColor,
+    thickness: f32,
+    rear_clearance: f32,
+) {
+    let [x, y] = eff.target_pos;
+    let dx = x - eff.origin[0];
+    let dy = y - eff.origin[1];
+    let distance = dx.hypot(dy);
+    let length = distance.min(1.35);
+    if !rear_clearance.is_finite()
+        || rear_clearance <= 0.0
+        || !distance.is_finite()
+        || distance <= 0.0
+        || length - rear_clearance < 0.04
+    {
+        return;
+    }
+    // The snapshot supplies the path endpoints, but cannot identify the previous dash sample.
+    let [ux, uy] = [dx / distance, dy / distance];
+    let half_width = 0.155 * thickness;
+    let tip = [x - ux * length, y - uy * length];
+    let [x, y] = [x - ux * rear_clearance, y - uy * rear_clearance];
+    let left = [x - uy * half_width, y + ux * half_width];
+    let right = [x + uy * half_width, y - ux * half_width];
+    let tail = mesh.push_ndc_vertex(cam.world_to_ndc(tip), with_alpha(ARENA_INK_OUTLINE, 0.0));
+    let left = mesh.push_ndc_vertex(cam.world_to_ndc(left), with_alpha(ARENA_INK_OUTLINE, 0.86));
+    let right = mesh.push_ndc_vertex(cam.world_to_ndc(right), with_alpha(ARENA_INK_OUTLINE, 0.84));
+    mesh.push_triangle(tail, right, left);
+
+    let accent_length = (length - rear_clearance) * 0.48;
+    let tail = mesh.push_ndc_vertex(
+        cam.world_to_ndc([x - ux * accent_length, y - uy * accent_length]),
+        with_alpha(accent, 0.10),
+    );
+    let left = mesh.push_ndc_vertex(
+        cam.world_to_ndc([x - uy * half_width * 0.44, y + ux * half_width * 0.44]),
+        with_alpha(accent, 0.82),
+    );
+    let right = mesh.push_ndc_vertex(
+        cam.world_to_ndc([x + uy * half_width * 0.44, y - ux * half_width * 0.44]),
+        with_alpha(accent, 0.82),
+    );
+    mesh.push_triangle(tail, right, left);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_axe_cleave_band(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    radius: f32,
+    angles: [f32; 2],
+    width: f32,
+    first_sample: u8,
+    insets: [f32; 2],
+    color: LinearColor,
+    bodies: &[BodySnapshot],
+) {
+    let span = angles[1] - angles[0];
+    if width < 0.001 || span < 0.001 {
+        return;
+    }
+    let mut previous: Option<[u32; 2]> = None;
+    for i in first_sample..=16 {
+        let u = f32::from(i) / 16.0;
+        let angle = angles[0] + span * u;
+        let width = width * axe_width_profile(u);
+        let (sin, cos) = angle.sin_cos();
+        let [outer, inner] = insets.map(|inset| {
+            let r = radius - width * inset;
+            let point = [center[0] + cos * r, center[1] + sin * r];
+            let alpha = color[3] * axe_body_visibility(point, bodies, 0.12);
+            mesh.push_ndc_vertex(cam.world_to_ndc(point), with_alpha(color, alpha))
+        });
+        if let Some([last_outer, last_inner]) = previous {
+            mesh.push_triangle(last_inner, last_outer, outer);
+            mesh.push_triangle(last_inner, outer, inner);
+        }
+        previous = Some([outer, inner]);
+    }
+}
+
+fn axe_body_visibility(point: [f32; 2], bodies: &[BodySnapshot], padding: f32) -> f32 {
+    // Fade locally over occupied discs while keeping the shared scene order intact.
+    bodies
+        .iter()
+        .filter(|body| !body.eliminated)
+        .fold(1.0_f32, |visible, body| {
+            let crown = if body.role == FighterRole::RaidBoss {
+                0.22
+            } else {
+                0.0
+            };
+            let reach = body.body_radius + crown + padding;
+            let distance = (body.position[0] - point[0]).hypot(body.position[1] - point[1]);
+            visible.min(((distance - reach) / 0.24).clamp(0.10, 1.0))
+        })
+}
+
+fn axe_width_profile(u: f32) -> f32 {
+    let (a, b) = if u < 0.18 {
+        ([0.0, 0.10], [0.18, 0.48])
+    } else if u < 0.58 {
+        ([0.18, 0.48], [0.58, 1.0])
+    } else if u < 0.85 {
+        ([0.58, 1.0], [0.85, 0.78])
+    } else {
+        ([0.85, 0.78], [1.0, 0.12])
+    };
+    a[1] + (b[1] - a[1]) * ((u - a[0]) / (b[0] - a[0]))
+}
+
+#[cfg(test)]
+mod axe_geometry_tests {
+    use super::*;
+    use crate::mesh::VERTEX_STRIDE_BYTES;
+
+    fn camera() -> Camera2D {
+        Camera2D::screen_only(crate::RenderConfig::new(crate::AspectRatio::Widescreen16x9))
+    }
+
+    fn effect(phase: SignaturePhase, progress: f32) -> SignatureEffectSnapshot {
+        SignatureEffectSnapshot {
+            runner_id: "axe".into(),
+            kind: SignatureKind::GuillotineRampage,
+            phase,
+            progress,
+            origin: [0.0, 0.0],
+            target_pos: [0.0, 0.0],
+            angle_rad: 0.0,
+            radius_m: 3.0,
+            step_index: 0,
+            empowered: false,
+        }
+    }
+
+    fn render(eff: &SignatureEffectSnapshot, thickness: f32) -> MeshBuilder {
+        render_with_bodies(eff, thickness, &[])
+    }
+
+    fn render_with_bodies(
+        eff: &SignatureEffectSnapshot,
+        thickness: f32,
+        bodies: &[BodySnapshot],
+    ) -> MeshBuilder {
+        let mut mesh = MeshBuilder::default();
+        draw_sig_guillotine_rampage(
+            &mut mesh,
+            camera(),
+            eff,
+            [BADGE_ELIM_RED, GOLD_ACCENT],
+            thickness,
+            bodies,
+        );
+        mesh
+    }
+
+    fn vertices(mesh: &MeshBuilder) -> Vec<[f32; 2]> {
+        mesh.vertex_bytes()
+            .as_chunks::<VERTEX_STRIDE_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| {
+                let cam = camera();
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()) * cam.width_px / 80.0,
+                    f32::from_le_bytes(bytes[4..8].try_into().unwrap()) * cam.height_px / 80.0,
+                ]
+            })
+            .collect()
+    }
+
+    fn vertex_colors(mesh: &MeshBuilder) -> impl Iterator<Item = LinearColor> + '_ {
+        mesh.vertex_bytes()
+            .as_chunks::<VERTEX_STRIDE_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| {
+                std::array::from_fn(|i| {
+                    f32::from_le_bytes(bytes[8 + i * 4..12 + i * 4].try_into().unwrap())
+                })
+            })
+    }
+
+    #[test]
+    fn axe_telegraph_keeps_a_material_face_near_a_target() {
+        let eff = effect(SignaturePhase::Telegraph, 0.8);
+        let open = render(&eff, 1.0);
+        assert!(vertex_colors(&open).any(|color| color[3] >= 0.75));
+        let mut target = caster();
+        target.id = "target".into();
+        target.position = [2.0, 0.4];
+        let crowded = render_with_bodies(&eff, 1.0, &[target]);
+        assert_eq!(open.index_count(), crowded.index_count());
+        assert_ne!(open.vertex_bytes(), crowded.vertex_bytes());
+        assert!(vertex_colors(&crowded).any(|color| color[3] > 0.05));
+    }
+
+    #[test]
+    fn axe_cleave_is_open_tapered_bounded_and_deterministic() {
+        let eff = effect(SignaturePhase::Active, 0.55);
+        let mesh = render(&eff, 1.0);
+        let repeated = render(&eff, 1.0);
+        assert_eq!(mesh.vertex_bytes(), repeated.vertex_bytes());
+        assert_eq!(mesh.index_bytes(), repeated.index_bytes());
+        let points = vertices(&mesh);
+        assert_ne!(points.as_slice(), &[] as &[[f32; 2]]);
+        assert!(mesh.index_count() <= 3 * 2 * 20 * 3);
+        assert!(points.iter().flatten().all(|value| value.is_finite()));
+        let mut winding = None;
+        for bytes in mesh.index_bytes().as_chunks::<12>().0 {
+            let [[ax, ay], [bx, by], [cx, cy]] = std::array::from_fn(|i| {
+                points[u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize]
+            });
+            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            assert!(area.abs() > 1e-6);
+            assert_eq!(
+                *winding.get_or_insert(area.is_sign_positive()),
+                area.is_sign_positive()
             );
-            mesh.push_world_ring(
-                cam,
-                eff.origin,
-                (r - band).max(0.25),
-                r,
-                32,
-                with_alpha(if eff.empowered { secondary } else { primary }, 0.80 * fade),
+            assert!((bx - ax).hypot(by - ay) < 0.9);
+            assert!((cx - ax).hypot(cy - ay) < 0.9);
+        }
+        let mut widest = 0.0_f32;
+        let mut tip = 0.0_f32;
+        for [x, y] in points {
+            let angle = y.atan2(x);
+            let width = 3.0 - x.hypot(y);
+            if angle.abs() < 0.005 || (angle + 2.10).abs() < 0.005 {
+                tip = tip.max(width);
+            }
+            widest = widest.max(width);
+        }
+        assert!(tip > 0.0 && widest > 0.54 && tip < widest * 0.3);
+        assert!(vertex_colors(&mesh).any(|color| color[2] > 0.35 && color[3] > 0.85));
+    }
+
+    #[test]
+    fn axe_cleave_rejects_degenerate_effects() {
+        let mut eff = effect(SignaturePhase::Active, 0.55);
+        assert_eq!(render(&eff, 1e-7).vertex_bytes(), &[] as &[u8]);
+        eff.radius_m = 0.0;
+        assert_eq!(render(&eff, 1.0).vertex_bytes(), &[] as &[u8]);
+        eff.radius_m = f32::NAN;
+        assert_eq!(render(&eff, 1.0).vertex_bytes(), &[] as &[u8]);
+    }
+
+    #[test]
+    fn axe_dash_uses_only_bounded_snapshot_displacement() {
+        let mut eff = effect(SignaturePhase::Active, 0.28);
+        assert_eq!(render(&eff, 1.0).vertex_bytes(), &[] as &[u8]);
+        eff.target_pos = [0.03, 0.0];
+        assert_eq!(render(&eff, 1.0).vertex_bytes(), &[] as &[u8]);
+        eff.target_pos = [4.0, 0.0];
+        let mesh = render(&eff, 1.0);
+        let points = vertices(&mesh);
+        assert_ne!(points.as_slice(), &[] as &[[f32; 2]]);
+        assert!(points.iter().all(|[x, _]| (2.649..=3.451).contains(x)));
+        assert!(vertex_colors(&mesh).any(|color| color[3] > 0.8));
+        let mut unrelated = eff.clone();
+        unrelated.runner_id = "other-runner".into();
+        assert_eq!(mesh.vertex_bytes(), render(&unrelated, 1.0).vertex_bytes());
+        assert_eq!(mesh.index_bytes(), render(&eff, 1.0).index_bytes());
+    }
+
+    fn assert_finite_mesh_and_valid_indices(mesh: &MeshBuilder) -> Vec<[f32; 2]> {
+        let points = vertices(mesh);
+        assert!(
+            points.iter().flatten().all(|value| value.is_finite()),
+            "mesh emitted non-finite vertex coordinates"
+        );
+        assert!(
+            vertex_colors(mesh).flatten().all(f32::is_finite),
+            "mesh emitted non-finite vertex colors"
+        );
+        let vertex_count = points.len();
+        assert_eq!(mesh.index_bytes().len() % 4, 0);
+        for bytes in mesh.index_bytes().as_chunks::<4>().0 {
+            let idx = u32::from_le_bytes(*bytes) as usize;
+            assert!(
+                idx < vertex_count,
+                "index {idx} out of bounds for {vertex_count} vertices"
             );
+        }
+        points
+    }
+
+    #[test]
+    fn axe_dash_rejects_malformed_body_radius_and_keeps_valid_clearance() {
+        let mut eff = effect(SignaturePhase::Active, 0.28);
+        eff.target_pos = [4.0, 0.0];
+
+        // Malformed matching Boss radius must never emit non-finite geometry or fall back to a
+        // small radius that could cross a Boss fighter's face.
+        for bad_radius in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.5] {
+            let mut boss = caster();
+            boss.role = FighterRole::RaidBoss;
+            boss.body_radius = bad_radius;
+            let mesh = render_with_bodies(&eff, 1.45, std::slice::from_ref(&boss));
+            assert!(
+                mesh.vertex_bytes().is_empty(),
+                "expected empty dash mesh for malformed body_radius={bad_radius:?}"
+            );
+            assert_eq!(
+                mesh.index_count(),
+                0,
+                "expected zero dash indices for malformed body_radius={bad_radius:?}"
+            );
+        }
+
+        // Direct guard inside `draw_axe_dash` also rejects non-finite or non-positive clearance.
+        for bad_clearance in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.2] {
+            let mut mesh = MeshBuilder::default();
+            draw_axe_dash(
+                &mut mesh,
+                camera(),
+                &eff,
+                axe_material_tint(BADGE_ELIM_RED),
+                1.0,
+                bad_clearance,
+            );
+            assert!(
+                mesh.vertex_bytes().is_empty(),
+                "expected empty mesh for malformed rear_clearance={bad_clearance:?}"
+            );
+            assert_eq!(mesh.index_count(), 0);
+        }
+
+        // Valid Normal body uses `body_radius + 0.08` (0.63 m) rear clearance.
+        let mut normal_body = caster();
+        normal_body.role = FighterRole::Normal;
+        normal_body.body_radius = 0.55;
+        normal_body.position = [4.0, 0.0];
+        let normal_mesh = render_with_bodies(&eff, 1.0, std::slice::from_ref(&normal_body));
+        let normal_pts = assert_finite_mesh_and_valid_indices(&normal_mesh);
+        assert_ne!(normal_pts.as_slice(), &[] as &[[f32; 2]]);
+        let normal_max_x = normal_pts
+            .iter()
+            .map(|[x, _]| *x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (3.369..=3.371).contains(&normal_max_x),
+            "normal dash head x={normal_max_x} should respect 0.55 + 0.08 rear clearance"
+        );
+        assert!(normal_pts.iter().all(|[x, _]| (2.649..=3.371).contains(x)));
+
+        // Valid larger Boss body uses `body_radius + 0.08` (0.98 m), strictly behind Normal.
+        let mut boss_body = caster();
+        boss_body.role = FighterRole::RaidBoss;
+        boss_body.body_radius = 0.90;
+        boss_body.position = [4.0, 0.0];
+        let boss_mesh = render_with_bodies(&eff, 1.45, std::slice::from_ref(&boss_body));
+        let boss_pts = assert_finite_mesh_and_valid_indices(&boss_mesh);
+        assert_ne!(boss_pts.as_slice(), &[] as &[[f32; 2]]);
+        let boss_max_x = boss_pts
+            .iter()
+            .map(|[x, _]| *x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (3.019..=3.021).contains(&boss_max_x),
+            "boss dash head x={boss_max_x} should respect 0.90 + 0.08 rear clearance"
+        );
+        assert!(boss_pts.iter().all(|[x, _]| (2.649..=3.021).contains(x)));
+        assert!(boss_max_x < normal_max_x - 0.30);
+
+        // Absent-body diagnostic fallback preserves the exact 0.55 m clearance.
+        let absent_mesh = render(&eff, 1.0);
+        let absent_pts = assert_finite_mesh_and_valid_indices(&absent_mesh);
+        assert_ne!(absent_pts.as_slice(), &[] as &[[f32; 2]]);
+        let absent_max_x = absent_pts
+            .iter()
+            .map(|[x, _]| *x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (3.449..=3.451).contains(&absent_max_x),
+            "absent-body fallback head x={absent_max_x} should preserve 0.55 m clearance"
+        );
+    }
+
+    #[test]
+    fn axe_role_scaling_applies_once_with_finite_geometry() {
+        let axe_weapon = sim_core::starter_weapon_catalog()
+            .into_iter()
+            .find(|weapon| weapon.id == "executioner_axe")
+            .unwrap();
+        let eff = effect(SignaturePhase::Active, 0.55);
+
+        for (raid_mode, role, body_radius, expected_scale) in [
+            (false, FighterRole::Normal, 0.55_f32, 1.0_f32),
+            (true, FighterRole::Raider, 0.45_f32, 0.75_f32),
+            (true, FighterRole::RaidBoss, 0.90_f32, 1.45_f32),
+        ] {
+            let cfg = ContestantConfig {
+                id: "axe".into(),
+                spawn_node_id: "spawn_west".into(),
+                weapon: axe_weapon.clone(),
+                ultimate_override: None,
+                team_id: None,
+                role,
+                overrides: None,
+            };
+            let mut body = caster();
+            body.role = role;
+            body.body_radius = body_radius;
+            let snapshot = RenderSnapshot {
+                tick: 30,
+                elapsed_secs: 0.5,
+                hit_stop_ticks: 0,
+                bodies: vec![body],
+                prefabs: Vec::new(),
+                projectiles: Vec::new(),
+                events: Vec::new(),
+                script_warnings: Vec::new(),
+                stats: sim_core::MatchStats::default(),
+                ultimate_mode: sim_core::UltimateMode::Signature,
+                signature_effects: vec![eff.clone()],
+            };
+            let mut contestant_map = BTreeMap::new();
+            contestant_map.insert(cfg.id.as_str(), &cfg);
+            let mut orb_palettes = BTreeMap::new();
+            orb_palettes.insert(
+                cfg.id.as_str(),
+                orb_palette_for_weapon(&cfg.weapon.id, &cfg.weapon.color_hex),
+            );
+
+            let mut mesh = MeshBuilder::default();
+            draw_signature_effects(
+                &mut mesh,
+                camera(),
+                &contestant_map,
+                &orb_palettes,
+                &snapshot,
+                raid_mode,
+                None,
+            );
+            let points = assert_finite_mesh_and_valid_indices(&mesh);
+            assert_ne!(points.as_slice(), &[] as &[[f32; 2]]);
+
+            // Peak cleave width must equal `AXE_CLEAVE_WIDTH * expected_scale` (applied once).
+            let widest = points
+                .iter()
+                .map(|[x, y]| eff.radius_m - x.hypot(*y))
+                .fold(0.0_f32, f32::max);
+            let expected_peak = AXE_CLEAVE_WIDTH * expected_scale;
+            assert!(
+                (widest - expected_peak).abs() < 0.02,
+                "role={role:?} raid_mode={raid_mode}: widest={widest}, expected={expected_peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn axe_shock_is_one_authored_state() {
+        let shock = 0.35 + 0.65 * (15.0 / 20.0);
+        let mut eff = effect(SignaturePhase::Active, shock);
+        eff.step_index = 1;
+        for progress in [shock, shock + 0.65 / 20.0, 0.35 + 0.65 * 14.0 / 20.0] {
+            eff.progress = progress;
+            eff.empowered = false;
+            let boss = render(&eff, 1.45);
+            eff.empowered = true;
+            let empowered = render(&eff, 1.45);
+            if (progress - 0.8375).abs() < 1e-6 {
+                assert!(empowered.index_count() > boss.index_count());
+                assert_eq!(empowered.vertex_bytes(), render(&eff, 1.45).vertex_bytes());
+                assert!(
+                    vertices(&empowered)
+                        .iter()
+                        .zip(vertex_colors(&empowered))
+                        .any(|([x, y], color)| x.hypot(*y) > 4.5 && color[3] > 0.75)
+                );
+            } else {
+                assert_eq!(empowered.vertex_bytes(), boss.vertex_bytes());
+            }
+        }
+        eff.phase = SignaturePhase::Detonate;
+        eff.progress = 0.0;
+        let mut body = caster();
+        let recovery = render_with_bodies(&eff, 1.45, std::slice::from_ref(&body));
+        eff.empowered = false;
+        eff.radius_m = 3.0;
+        assert_eq!(
+            recovery.vertex_bytes(),
+            render_with_bodies(&eff, 1.45, std::slice::from_ref(&body)).vertex_bytes()
+        );
+        assert_ne!(recovery.vertex_bytes(), &[] as &[u8]);
+        body.weapon_angle = 1.2;
+        assert_ne!(
+            recovery.vertex_bytes(),
+            render_with_bodies(&eff, 1.45, std::slice::from_ref(&body)).vertex_bytes()
+        );
+        for duration in [52, 104] {
+            body.ultimate_duration_ticks = duration;
+            #[allow(clippy::cast_precision_loss)]
+            let recovery_steps = (duration - 41) as f32;
+            eff.progress = 7.0 / recovery_steps;
+            assert_eq!(
+                render_with_bodies(&eff, 1.45, std::slice::from_ref(&body)).vertex_bytes(),
+                &[] as &[u8]
+            );
+        }
+    }
+
+    fn caster() -> BodySnapshot {
+        BodySnapshot {
+            id: "axe".into(),
+            position: [0.0; 2],
+            velocity: [0.0; 2],
+            rotation_rad: 0.0,
+            weapon_angle: 0.0,
+            angular_velocity: 0.0,
+            weapon_scale: 1.0,
+            current_damage: 10.0,
+            stacks: 0,
+            damage_dealt: 0.0,
+            parry_count: 0,
+            hp: 100.0,
+            max_hp: 100.0,
+            eliminated: false,
+            ultimate_enabled: true,
+            ultimate_gauge: 0.0,
+            ultimate_active_ticks: 11,
+            ultimate_duration_ticks: 52,
+            ultimate_activations: 1,
+            team_id: None,
+            role: FighterRole::RaidBoss,
+            body_radius: 0.55,
+            enraged: false,
         }
     }
 }
