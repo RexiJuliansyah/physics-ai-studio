@@ -2038,7 +2038,8 @@ fn prepare_timeline_and_audio_inner(
 
     let (sfx_guard, audio_route, diagnostic_track) = if options.enable_audio {
         let mut track = AudioTrack::for_match(output_frames, seed, &config.contestants)
-            .with_physics(config.physics);
+            .with_physics(config.physics)
+            .with_ultimate_mode(config.rules.ultimate_mode);
         let half_w = config.arena.width_meters * 0.5;
         let mut mixer_batch_ordinal = 0_u64;
         for (sim_idx, events) in &event_timeline {
@@ -4458,6 +4459,104 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn signature_axe_activation_export_path_routes_signature_and_preserves_classic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sim_core::{FighterOverride, UltimateMode};
+
+        #[derive(Default)]
+        struct VoiceLog {
+            voices: Vec<crate::audio_diag::EmittedVoiceDetail>,
+        }
+
+        impl crate::audio_diag::AudioMixObserver for VoiceLog {
+            fn on_voice(
+                &mut self,
+                detail: &crate::audio_diag::EmittedVoiceDetail,
+                _: &[f32],
+                _: &[crate::audio_diag::SynthesizedComponent],
+            ) {
+                self.voices.push(detail.clone());
+            }
+        }
+
+        let run_mode = |mode: UltimateMode| -> Result<
+            (parity_reference::Data, VoiceLog),
+            Box<dyn std::error::Error>,
+        > {
+            let mut config = sim_core::build_duel_match(48_209, "executioner_axe", "aegis_shield")?;
+            config.rules.ultimates_enabled = true;
+            config.rules.ultimate_mode = mode;
+            config.contestants[0].overrides = Some(FighterOverride {
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            });
+            config.contestants[1].overrides = Some(FighterOverride {
+                initial_ult_gauge: Some(100.0),
+                ..FighterOverride::default()
+            });
+            let mut opts =
+                ExportOptions::new(AspectRatio::Vertical9x16, PathBuf::from("unused.mp4"));
+            opts.max_ticks = Some(40);
+            opts.intro_announcer = MatchIntroAnnouncer::Disabled;
+            let mut cap_obs = parity_reference::Data::default();
+            let mut diag_obs = VoiceLog::default();
+            let _ = prepare_audio_diagnostic(&config, 48_209, &opts, &mut cap_obs, &mut diag_obs)?;
+            Ok((cap_obs, diag_obs))
+        };
+
+        let kind_by_runner =
+            |cap: &parity_reference::Data,
+             log: &VoiceLog|
+             -> std::collections::BTreeMap<String, crate::procedural_sfx::SfxKind> {
+                let first_events = &cap.snapshots[0].1;
+                log.voices
+                    .iter()
+                    .filter(|v| {
+                        v.bus == crate::audio_diag::AudioBusKind::Ultimate && v.output_frame == 0
+                    })
+                    .filter_map(|v| {
+                        let ord = v.original_event_ordinal?;
+                        match first_events.get(ord)? {
+                            SimEvent::UltimateActivated { runner_id, .. } => {
+                                Some((runner_id.clone(), v.kind))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            };
+
+        let (sig_cap, sig_obs) = run_mode(UltimateMode::Signature)?;
+        let (cls_cap, cls_obs) = run_mode(UltimateMode::Classic)?;
+
+        let sig_kinds = kind_by_runner(&sig_cap, &sig_obs);
+        let cls_kinds = kind_by_runner(&cls_cap, &cls_obs);
+        assert_eq!(sig_kinds.len(), 2, "expected 2 frame-0 activations");
+        assert_eq!(cls_kinds.len(), 2, "expected 2 frame-0 activations");
+        assert_eq!(
+            sig_kinds.get("executioner_axe").copied(),
+            Some(crate::procedural_sfx::SfxKind::GuillotineRampage),
+            "export.rs Signature Axe activation must route to GuillotineRampage"
+        );
+        assert_eq!(
+            sig_kinds.get("aegis_shield").copied(),
+            Some(crate::procedural_sfx::SfxKind::UltimateTrigger),
+            "export.rs Signature Aegis Shield activation must retain UltimateTrigger"
+        );
+        assert_eq!(
+            cls_kinds.get("executioner_axe").copied(),
+            Some(crate::procedural_sfx::SfxKind::UltimateTrigger),
+            "export.rs Classic Axe activation must retain UltimateTrigger"
+        );
+        assert_eq!(
+            cls_kinds.get("aegis_shield").copied(),
+            Some(crate::procedural_sfx::SfxKind::UltimateTrigger),
+            "export.rs Classic Aegis Shield activation must retain UltimateTrigger"
+        );
         Ok(())
     }
 }

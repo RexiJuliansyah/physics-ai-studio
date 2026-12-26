@@ -104,10 +104,14 @@ pub enum SfxKind {
     HazardGrind,
     /// Short low-mid impact thump (`48 ms`, `100–215 Hz`) + crisp transient layered on melee hits & KO blows.
     ImpactPunch,
+    /// Executioner Axe Signature Ultimate activation (`120 ms` heavy iron rampage cue).
+    GuillotineRampage,
 }
 
 impl SfxKind {
-    /// Every recipe, in preview order.
+    /// Every core legacy recipe, in preview order (preserves the 14-recipe catalog contract).
+    ///
+    /// See also [`Self::SIGNATURE_RECIPES`] for weapon-specific Signature activation recipes.
     pub const ALL: [Self; 14] = [
         Self::Parry,
         Self::SlashLight,
@@ -125,6 +129,9 @@ impl SfxKind {
         Self::ImpactPunch,
     ];
 
+    /// Weapon-specific Signature Ultimate procedural recipes (exposed via explicit slug).
+    pub const SIGNATURE_RECIPES: [Self; 1] = [Self::GuillotineRampage];
+
     /// Rendered voice length in milliseconds (includes the decay tail).
     #[must_use]
     pub const fn duration_ms(self) -> u32 {
@@ -140,6 +147,7 @@ impl SfxKind {
             Self::HazardGrind => 150,
             Self::ShieldBlock => 190,
             Self::UltimateTrigger => 340,
+            Self::GuillotineRampage => 120,
             Self::KoFinish => 950,
             Self::MiniKo => 320,
         }
@@ -183,6 +191,7 @@ impl SfxKind {
             Self::MagicCast => "MagicCast",
             Self::ShieldBlock => "ShieldBlock",
             Self::UltimateTrigger => "UltimateTrigger",
+            Self::GuillotineRampage => "GuillotineRampage",
             Self::KoFinish => "KoFinish",
             Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
@@ -204,6 +213,7 @@ impl SfxKind {
             Self::MagicCast => "magic-cast",
             Self::ShieldBlock => "shield-block",
             Self::UltimateTrigger => "ultimate-trigger",
+            Self::GuillotineRampage => "guillotine-rampage",
             Self::KoFinish => "ko-finish",
             Self::MiniKo => "mini-ko",
             Self::WallTap => "wall-tap",
@@ -226,6 +236,7 @@ impl SfxKind {
             "magic-cast" | "magiccast" => Some(Self::MagicCast),
             "shield-block" | "shieldblock" => Some(Self::ShieldBlock),
             "ultimate-trigger" | "ultimatetrigger" => Some(Self::UltimateTrigger),
+            "guillotine-rampage" | "guillotinerampage" => Some(Self::GuillotineRampage),
             "ko-finish" | "kofinish" => Some(Self::KoFinish),
             "mini-ko" | "miniko" => Some(Self::MiniKo),
             "wall-tap" | "walltap" => Some(Self::WallTap),
@@ -553,6 +564,7 @@ fn synthesize_inner(
         SfxKind::MagicCast => magic_cast(n, pitch, tap),
         SfxKind::ShieldBlock => shield_block(n, pitch, &mut rng, tap),
         SfxKind::UltimateTrigger => ultimate_trigger(n, pitch, &mut rng, tap),
+        SfxKind::GuillotineRampage => guillotine_rampage(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
         SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
@@ -888,6 +900,120 @@ fn ultimate_trigger(
             };
             record_components(&mut tap, &[sub, riser]);
             sub + riser
+        })
+        .collect()
+}
+
+fn guillotine_rampage(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
+    // Executioner Axe Signature activation (120 ms / 5,760 samples): heavy forged iron
+    // preparation cue with immediate 1.15–2.2 kHz metallic edge, damped 350–950 Hz
+    // inharmonic iron modes, short 520 -> 280 Hz low-mid mass sweep, and controlled
+    // 800–2,200 Hz preparatory blade air.
+    const IRON_MODES: [(f32, f32, f32); 4] = [
+        (372.0, 0.85, 0.095),
+        (563.0, 0.90, 0.084),
+        (761.0, 0.68, 0.068),
+        (937.0, 0.48, 0.052),
+    ];
+    const EDGE_MODES: [(f32, f32, f32); 3] = [
+        (1_280.0, 0.52, 0.019),
+        (1_690.0, 0.44, 0.016),
+        (2_080.0, 0.30, 0.013),
+    ];
+    const EDGE_DUR: f32 = 0.025;
+    const AIR_DUR: f32 = 0.072;
+
+    let mut mode_freqs = [0.0_f32; 4];
+    let mut mode_phases = [0.0_f32; 4];
+    for ((freq_slot, phase_slot), (base_hz, _, _)) in
+        mode_freqs.iter_mut().zip(&mut mode_phases).zip(IRON_MODES)
+    {
+        // ±0.6 % per-mode detune and bounded deterministic phase keep repeats alive.
+        *freq_slot = base_hz * pitch * rng.next_bipolar().mul_add(0.006, 1.0);
+        *phase_slot = rng.next_unit() * 0.6;
+    }
+
+    let edge_lo = (1_150.0 * pitch).clamp(600.0, 4_200.0);
+    let edge_hi = (2_200.0 * pitch).clamp(edge_lo + 200.0, 8_000.0);
+    let mut edge_bp1 = Biquad::band(edge_lo, edge_hi);
+    let mut edge_bp2 = Biquad::band(edge_lo, edge_hi);
+    let mut weight_osc = Osc::default();
+    let air_start_hz = (1_950.0 * pitch).clamp(600.0, 4_800.0);
+    let mut air_bp = Biquad::bandpass(air_start_hz, 1.6);
+    let mut air_highcut = Biquad::lowpass((2_500.0 * pitch).clamp(1_100.0, 6_500.0), 0.707);
+
+    let edge_boost = 0.15_f32.mul_add(intensity, 1.0);
+    let weight_boost = 0.22_f32.mul_add(intensity, 1.0);
+    let weight_drive = 0.30_f32.mul_add(intensity, 1.5);
+
+    push_component_samples(
+        &mut tap,
+        &["iron_edge", "iron_modes", "low_mid_weight", "blade_air"],
+        n,
+    );
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+
+            // Layer 1 — Iron Edge: lead 1.15–2.2 kHz metallic bite + brief scrape transient.
+            let iron_edge = if t < EDGE_DUR {
+                let filtered = edge_bp2.process(edge_bp1.process(rng.next_bipolar()));
+                let scrape: f32 = EDGE_MODES
+                    .iter()
+                    .map(|&(f, a, d)| (TAU * f * pitch * t).sin() * a * decay(t, d))
+                    .sum();
+                let att = attack(t, 0.0025);
+                let noise_part = filtered * decay(t, 0.023) * 7.2;
+                let transient_part = scrape * 0.85;
+                (noise_part + transient_part) * att * edge_boost
+            } else {
+                0.0
+            };
+
+            // Layer 2 — Iron Modes: damped inharmonic iron resonance (350–950 Hz).
+            let modes_raw: f32 = mode_freqs
+                .iter()
+                .zip(mode_phases)
+                .zip(IRON_MODES)
+                .map(|((&f, ph), (_, amp, dur))| (TAU * f * t + ph).sin() * amp * decay(t, dur))
+                .sum();
+            let iron_modes = saturate(modes_raw * 0.42, 1.35) * attack(t, 0.004) * 0.72;
+
+            // Layer 3 — Low-Mid Weight: short 520 -> 280 Hz sweep (~55 ms) above sub-bass.
+            let weight_phase = weight_osc.phase;
+            let weight_fund = weight_osc.tick(glide(t, 520.0 * pitch, 280.0 * pitch, 0.055));
+            let weight_wave = weight_fund + 0.22 * (2.0 * weight_phase).sin();
+            let low_mid_weight = saturate(weight_wave, weight_drive)
+                * attack(t, 0.005)
+                * decay(t, 0.058)
+                * 0.52
+                * weight_boost;
+
+            // Layer 4 — Blade Air: 800–2,200 Hz downward-swept air texture (~72 ms).
+            let blade_air = if t < AIR_DUR {
+                if i % 16 == 0 {
+                    let progress = (t / AIR_DUR).clamp(0.0, 1.0);
+                    let fc = (1_950.0 * (920.0_f32 / 1_950.0).powf(progress) * pitch)
+                        .clamp(450.0, 4_800.0);
+                    air_bp.retune_bandpass(fc, 1.6);
+                }
+                let air_shaped = air_highcut.process(air_bp.process(rng.next_bipolar()));
+                air_shaped * attack(t, 0.012) * decay(t, AIR_DUR) * 1.65
+            } else {
+                0.0
+            };
+
+            record_components(
+                &mut tap,
+                &[iron_edge, iron_modes, low_mid_weight, blade_air],
+            );
+            iron_edge + iron_modes + low_mid_weight + blade_air
         })
         .collect()
 }
@@ -1302,7 +1428,7 @@ mod tests {
 
     #[test]
     fn every_recipe_is_deterministic_finite_and_audible() {
-        for kind in SfxKind::ALL {
+        for kind in SfxKind::ALL.into_iter().chain(SfxKind::SIGNATURE_RECIPES) {
             let a = synthesize(kind, SfxParams::default(), 42);
             let b = synthesize(kind, SfxParams::default(), 42);
             assert_eq!(

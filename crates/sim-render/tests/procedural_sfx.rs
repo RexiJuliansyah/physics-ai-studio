@@ -759,3 +759,680 @@ fn pre_master_buses_reconstruct_linearly_while_nonlinear_master_and_hpf_state_di
         "mid-match fresh MasterBus must differ from full-match slice due to 60 Hz HPF IIR state (diff={hpf_diff})"
     );
 }
+
+#[derive(Default)]
+struct ActivationTestCollector {
+    events: Vec<sim_render::audio_diag::AudioEventDetail>,
+    voices: Vec<(
+        sim_render::audio_diag::EmittedVoiceDetail,
+        Vec<f32>,
+        Vec<sim_render::audio_diag::SynthesizedComponent>,
+    )>,
+}
+
+impl sim_render::audio_diag::AudioMixObserver for ActivationTestCollector {
+    fn on_event(&mut self, detail: &sim_render::audio_diag::AudioEventDetail) {
+        self.events.push(detail.clone());
+    }
+    fn want_components(&self, detail: &sim_render::audio_diag::EmittedVoiceDetail) -> bool {
+        matches!(
+            detail.kind,
+            SfxKind::UltimateTrigger | SfxKind::GuillotineRampage
+        )
+    }
+    fn on_voice(
+        &mut self,
+        detail: &sim_render::audio_diag::EmittedVoiceDetail,
+        mono: &[f32],
+        components: &[sim_render::audio_diag::SynthesizedComponent],
+    ) {
+        self.voices
+            .push((detail.clone(), mono.to_vec(), components.to_vec()));
+    }
+}
+
+fn ult_event(tick: u64, runner_id: &str, name: &str, x: f32) -> SimEvent {
+    SimEvent::UltimateActivated {
+        tick,
+        runner_id: runner_id.to_owned(),
+        ultimate_name: name.to_owned(),
+        duration_ticks: 52,
+        position: [x, 0.0],
+    }
+}
+
+fn mix_batch(
+    track: &mut AudioTrack,
+    obs: &mut ActivationTestCollector,
+    frame: u64,
+    batch_ord: u64,
+    events: &[SimEvent],
+    tier: sim_render::hitstop::HitstopTier,
+) {
+    let ordinals: Vec<usize> = (0..events.len()).collect();
+    track.mix_frame_events_detailed(
+        &sim_render::audio_diag::AudioBatchContext {
+            source_index: frame,
+            mixer_batch_ordinal: batch_ord,
+            batch_kind: sim_render::capture::AudioBatchKind::All,
+            output_frame: frame,
+            arena_half_width: 6.0,
+            tier,
+        },
+        events,
+        &ordinals,
+        obs,
+    );
+}
+
+#[test]
+fn signature_axe_activation_selects_guillotine_rampage_across_roles_and_preserves_classic_and_peers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::{FighterRole, UltimateMode, starter_weapon_catalog};
+    use sim_render::hitstop::HitstopTier;
+
+    // 1. Normal, Boss, and Raider Executioner Axe all select GuillotineRampage in Signature mode.
+    let base_duel = build_duel_match(48_209, "executioner_axe", "aegis_shield")?;
+    let mut boss_axe = base_duel.contestants[0].clone();
+    boss_axe.id = String::from("boss_executioner_axe");
+    boss_axe.role = FighterRole::RaidBoss;
+    let mut raider_axe = base_duel.contestants[0].clone();
+    raider_axe.id = String::from("raider_1_executioner_axe");
+    raider_axe.role = FighterRole::Raider;
+    let contestants = vec![
+        base_duel.contestants[0].clone(),
+        boss_axe,
+        raider_axe,
+        base_duel.contestants[1].clone(),
+    ];
+
+    for runner in [
+        "executioner_axe",
+        "boss_executioner_axe",
+        "raider_1_executioner_axe",
+    ] {
+        let mut sig = AudioTrack::for_match(40, 48_209, &contestants)
+            .with_ultimate_mode(UltimateMode::Signature);
+        let mut sig_obs = ActivationTestCollector::default();
+        mix_batch(
+            &mut sig,
+            &mut sig_obs,
+            0,
+            0,
+            &[ult_event(1, runner, "Guillotine Rampage", -1.5)],
+            HitstopTier::None,
+        );
+        assert_eq!(sig_obs.voices.len(), 1);
+        assert_eq!(
+            sig_obs.voices[0].0.kind,
+            SfxKind::GuillotineRampage,
+            "Signature Axe runner `{runner}` must select GuillotineRampage"
+        );
+
+        // 2. Classic mode preserves UltimateTrigger for every Axe role.
+        let mut classic = AudioTrack::for_match(40, 48_209, &contestants)
+            .with_ultimate_mode(UltimateMode::Classic);
+        let mut classic_obs = ActivationTestCollector::default();
+        mix_batch(
+            &mut classic,
+            &mut classic_obs,
+            0,
+            0,
+            &[ult_event(1, runner, "Guillotine Swing", -1.5)],
+            HitstopTier::None,
+        );
+        assert_eq!(classic_obs.voices.len(), 1);
+        assert_eq!(
+            classic_obs.voices[0].0.kind,
+            SfxKind::UltimateTrigger,
+            "Classic Axe runner `{runner}` must retain UltimateTrigger"
+        );
+    }
+
+    // 3. All 7 other Signature starter weapons retain UltimateTrigger.
+    for weapon in starter_weapon_catalog() {
+        if weapon.id == "executioner_axe" {
+            continue;
+        }
+        let duel = build_duel_match(48_209, &weapon.id, "executioner_axe")?;
+        let mut track = AudioTrack::for_match(40, 48_209, &duel.contestants)
+            .with_ultimate_mode(UltimateMode::Signature);
+        let mut obs = ActivationTestCollector::default();
+        mix_batch(
+            &mut track,
+            &mut obs,
+            0,
+            0,
+            &[ult_event(1, &weapon.id, "Signature", 1.0)],
+            HitstopTier::None,
+        );
+        assert_eq!(obs.voices.len(), 1);
+        assert_eq!(
+            obs.voices[0].0.kind,
+            SfxKind::UltimateTrigger,
+            "non-Axe Signature weapon `{}` must retain UltimateTrigger",
+            weapon.id
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn signature_axe_activation_preserves_enraged_impact_ko_and_mini_ko_mappings()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::UltimateMode;
+    use sim_render::audio_diag::{AudioBusKind, VoiceOrigin};
+    use sim_render::hitstop::HitstopTier;
+
+    let duel = build_duel_match(48_209, "executioner_axe", "aegis_shield")?;
+    let events_enrage = [SimEvent::Enraged {
+        tick: 1,
+        runner_id: String::from("executioner_axe"),
+        hp_ratio: 0.45,
+        position: [-1.0, 0.0],
+    }];
+    let events_impact = [impact("executioner_axe", 15.0)];
+    let events_elim = [SimEvent::Eliminated {
+        tick: 21,
+        runner_id: String::from("aegis_shield"),
+        killer_id: Some(String::from("executioner_axe")),
+        position: [2.0, 0.0],
+    }];
+
+    let run = |mode: UltimateMode| {
+        let mut track =
+            AudioTrack::for_match(60, 48_209, &duel.contestants).with_ultimate_mode(mode);
+        let mut obs = ActivationTestCollector::default();
+        mix_batch(
+            &mut track,
+            &mut obs,
+            0,
+            0,
+            &events_enrage,
+            HitstopTier::None,
+        );
+        mix_batch(
+            &mut track,
+            &mut obs,
+            10,
+            1,
+            &events_impact,
+            HitstopTier::Heavy,
+        );
+        mix_batch(
+            &mut track,
+            &mut obs,
+            20,
+            2,
+            &events_elim,
+            HitstopTier::MiniKo,
+        );
+        mix_batch(&mut track, &mut obs, 35, 3, &events_elim, HitstopTier::None);
+        (track, obs)
+    };
+
+    let (sig_track, sig_obs) = run(UltimateMode::Signature);
+    let (cls_track, cls_obs) = run(UltimateMode::Classic);
+
+    // Enraged, generic Impact, Mini-KO + FallbackKoPunch, and Final KO must be bit-identical.
+    assert_eq!(sig_track.samples(), cls_track.samples());
+    assert_eq!(sig_obs.voices.len(), cls_obs.voices.len());
+    assert_eq!(sig_obs.voices[0].0.kind, SfxKind::UltimateTrigger);
+    assert_eq!(sig_obs.voices[0].0.bus, AudioBusKind::Sfx);
+    assert_eq!(sig_obs.voices[1].0.kind, SfxKind::HitHeavy);
+    assert_eq!(sig_obs.voices[2].0.kind, SfxKind::ImpactPunch);
+    assert_eq!(sig_obs.voices[3].0.kind, SfxKind::MiniKo);
+    assert_eq!(sig_obs.voices[4].0.origin, VoiceOrigin::FallbackKoPunch);
+    assert_eq!(sig_obs.voices[4].0.kind, SfxKind::ImpactPunch);
+    assert_eq!(sig_obs.voices[5].0.kind, SfxKind::KoFinish);
+    Ok(())
+}
+
+#[test]
+fn signature_axe_activation_resolves_duplicate_misleading_and_unresolved_identities()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::UltimateMode;
+    use sim_render::hitstop::HitstopTier;
+
+    let axe_duel = build_duel_match(48_209, "executioner_axe", "demon_katana")?;
+    let mut dup1 = axe_duel.contestants[0].clone();
+    dup1.id = String::from("raider_1_axe");
+    let mut dup2 = axe_duel.contestants[0].clone();
+    dup2.id = String::from("raider_2_axe");
+    // Misleading runner ID: named "executioner_axe" but actually equipped with demon_katana!
+    let mut spoof_name = axe_duel.contestants[1].clone();
+    spoof_name.id = String::from("executioner_axe");
+    // Misleading runner ID: named "raider_2_demon_katana" but actually equipped with executioner_axe!
+    let mut disguised_axe = axe_duel.contestants[0].clone();
+    disguised_axe.id = String::from("raider_2_demon_katana");
+    // Custom weapon ID sharing BattleAxe archetype must NOT select Executioner Axe recipe.
+    let mut custom_axe = axe_duel.contestants[0].clone();
+    custom_axe.id = String::from("custom_battle_axe_runner");
+    custom_axe.weapon.id = String::from("custom_battle_axe");
+    // Weapon ID "executioner_axe" paired with a non-BattleAxe archetype must NOT select Axe recipe.
+    let mut wrong_arch_axe = axe_duel.contestants[0].clone();
+    wrong_arch_axe.id = String::from("wrong_archetype_axe");
+    wrong_arch_axe.weapon.archetype = sim_core::WeaponArchetype::HeavyCrush;
+    // Duplicate contestant ID where a later non-Axe entry overrides an earlier Axe entry.
+    let mut overridden_first = axe_duel.contestants[0].clone();
+    overridden_first.id = String::from("overridden_runner");
+    let mut overridden_second = axe_duel.contestants[1].clone();
+    overridden_second.id = String::from("overridden_runner");
+
+    let roster = vec![
+        dup1,
+        dup2,
+        spoof_name,
+        disguised_axe,
+        custom_axe,
+        wrong_arch_axe,
+        overridden_first,
+        overridden_second,
+    ];
+    let mut track =
+        AudioTrack::for_match(40, 48_209, &roster).with_ultimate_mode(UltimateMode::Signature);
+    let mut obs = ActivationTestCollector::default();
+    let batch = [
+        ult_event(1, "raider_1_axe", "Guillotine Rampage", -2.0),
+        ult_event(1, "raider_2_axe", "Guillotine Rampage", -1.0),
+        ult_event(1, "executioner_axe", "Guillotine Rampage", 0.0),
+        ult_event(1, "raider_2_demon_katana", "Iaido Flash Cut", 1.0),
+        ult_event(1, "custom_battle_axe_runner", "Guillotine Rampage", 2.0),
+        ult_event(1, "wrong_archetype_axe", "Guillotine Rampage", 2.5),
+        ult_event(1, "overridden_runner", "Guillotine Rampage", 2.8),
+        ult_event(1, "missing_unknown_runner", "Guillotine Rampage", 3.0),
+    ];
+    mix_batch(&mut track, &mut obs, 0, 0, &batch, HitstopTier::None);
+    let kinds: Vec<SfxKind> = obs.voices.iter().map(|(d, _, _)| d.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            SfxKind::GuillotineRampage, // raider_1_axe (authoritative executioner_axe)
+            SfxKind::GuillotineRampage, // raider_2_axe (duplicate authoritative executioner_axe)
+            SfxKind::UltimateTrigger,   // "executioner_axe" runner actually wielding demon_katana
+            SfxKind::GuillotineRampage, // "raider_2_demon_katana" actually wielding executioner_axe
+            SfxKind::UltimateTrigger,   // custom weapon.id with BattleAxe archetype
+            SfxKind::UltimateTrigger,   // executioner_axe weapon.id with wrong archetype
+            SfxKind::UltimateTrigger,   // overridden duplicate ID now wielding demon_katana
+            SfxKind::UltimateTrigger,   // unknown runner absent from roster
+        ]
+    );
+
+    // No-roster AudioTrack::with_seed must NEVER falsely select Axe even in Signature mode.
+    let mut no_roster =
+        AudioTrack::with_seed(40, 48_209).with_ultimate_mode(UltimateMode::Signature);
+    let mut no_roster_obs = ActivationTestCollector::default();
+    mix_batch(
+        &mut no_roster,
+        &mut no_roster_obs,
+        0,
+        0,
+        &[ult_event(1, "executioner_axe", "Guillotine Rampage", 0.0)],
+        HitstopTier::None,
+    );
+    assert_eq!(no_roster_obs.voices[0].0.kind, SfxKind::UltimateTrigger);
+    Ok(())
+}
+
+fn build_w6_parity_match() -> Result<sim_core::MatchConfig, Box<dyn std::error::Error>> {
+    use sim_core::{
+        ArenaPreset, BossRaidConfig, FighterOverride, RaidCarryOverMode, RaidWaveConfig,
+        SeedHuntParams, UltimateMode, build_raid_wave_match,
+    };
+    use std::collections::BTreeMap;
+
+    let raid_cfg = BossRaidConfig {
+        title: String::from("W6 Mapping Parity"),
+        raid_seed: 2026,
+        boss_weapon_id: String::from("executioner_axe"),
+        boss_base_overrides: FighterOverride::default(),
+        raider_base_overrides: FighterOverride::default(),
+        carry_over: RaidCarryOverMode::ResetPerWave,
+        ultimates: true,
+        ultimate_mode: UltimateMode::Signature,
+        physics: PhysicsProfile::Bouncy,
+        arena: ArenaPreset::ChamferedSquare,
+        waves: vec![RaidWaveConfig {
+            label: String::from("W6"),
+            raider_weapon_ids: vec![
+                String::from("colosseum_gladius"),
+                String::from("demon_katana"),
+                String::from("aegis_shield"),
+                String::from("titan_bow"),
+                String::from("arcane_wand"),
+            ],
+            arena_scale: Some(1.12),
+            ..RaidWaveConfig::default()
+        }],
+        seed_hunt: SeedHuntParams::default(),
+        seed_overrides: BTreeMap::new(),
+    };
+    Ok(build_raid_wave_match(&raid_cfg, 0, 76_003, None, None)?)
+}
+
+fn assert_w6_voice_invariants(
+    sig_obs: &ActivationTestCollector,
+    cls_obs: &ActivationTestCollector,
+) {
+    use sim_render::audio_diag::AudioBusKind;
+
+    assert_eq!(sig_obs.voices.len(), cls_obs.voices.len());
+    for (idx, ((sd, smono, _), (cd, cmono, _))) in
+        sig_obs.voices.iter().zip(&cls_obs.voices).enumerate()
+    {
+        assert_eq!(sd.voice_ordinal, cd.voice_ordinal);
+        assert_eq!(sd.origin, cd.origin);
+        assert_eq!(sd.source_index, cd.source_index);
+        assert_eq!(sd.original_event_ordinal, cd.original_event_ordinal);
+        assert_eq!(sd.mixer_batch_ordinal, cd.mixer_batch_ordinal);
+        assert_eq!(sd.ordinal_in_batch, cd.ordinal_in_batch);
+        assert_eq!(sd.batch_kind, cd.batch_kind);
+        assert_eq!(sd.output_frame, cd.output_frame);
+        assert_eq!(sd.start_sample, cd.start_sample);
+        assert_eq!(sd.hitstop_tier, cd.hitstop_tier);
+        assert_eq!(sd.bus, cd.bus);
+        assert_eq!(sd.event_seed, cd.event_seed);
+        assert_eq!(sd.voice_seed, cd.voice_seed);
+        assert_eq!(sd.params, cd.params);
+        assert_eq!(sd.variation, cd.variation);
+        assert_eq!(sd.gain, cd.gain);
+        assert_eq!(sd.pan, cd.pan);
+        assert_eq!(sd.stereo_gains, cd.stereo_gains);
+        assert_eq!(sd.parry_combo_stacks, cd.parry_combo_stacks);
+
+        if idx == 1 || idx == 7 {
+            assert_eq!(sd.kind, SfxKind::GuillotineRampage);
+            assert_eq!(cd.kind, SfxKind::UltimateTrigger);
+            assert_eq!(sd.bus, AudioBusKind::Ultimate);
+        } else {
+            assert_eq!(sd.kind, cd.kind, "voice {idx} kind must stay unchanged");
+            assert_eq!(
+                smono, cmono,
+                "voice {idx} ({:?}) waveform must stay bit-identical",
+                sd.kind
+            );
+        }
+    }
+}
+
+#[test]
+fn signature_axe_activation_preserves_w6_order_cooldown_bus_ducking_and_seed_semantics()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::UltimateMode;
+    use sim_render::audio_diag::EventAudioOutcome;
+    use sim_render::hitstop::HitstopTier;
+    use sim_render::procedural_sfx::EVENT_COOLDOWN_SAMPLES;
+
+    let match_cfg = build_w6_parity_match()?;
+    let boss_id = match_cfg.contestants[0].id.clone();
+    let r_ids: Vec<String> = match_cfg.contestants[1..]
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+
+    let opening = vec![
+        SimEvent::Enraged {
+            tick: 1,
+            runner_id: boss_id.clone(),
+            hp_ratio: 0.45,
+            position: [-1.2, 0.0],
+        },
+        ult_event(1, &boss_id, "Guillotine Rampage", -1.2),
+        ult_event(1, &r_ids[0], "Gladiator Crescent", 1.0),
+        ult_event(1, &r_ids[1], "Iaido Flash Cut", 0.5),
+        ult_event(1, &r_ids[2], "Aegis Bastion Nova", -0.5),
+        ult_event(1, &r_ids[3], "Cyclone Volley", 0.2),
+        ult_event(1, &r_ids[4], "Starfall Ricochet", -0.2),
+        // Same-frame duplicate activation for boss -> must be cooldown suppressed!
+        ult_event(1, &boss_id, "Guillotine Rampage", -1.2),
+    ];
+    let frame1_dup = [ult_event(2, &boss_id, "Guillotine Rampage", -1.2)];
+    let frame2_allowed = [
+        ult_event(3, &boss_id, "Guillotine Rampage", -1.2),
+        impact(&r_ids[1], 10.0),
+    ];
+
+    let run = |mode: UltimateMode| {
+        let mut track =
+            AudioTrack::for_match(80, 76_003, &match_cfg.contestants).with_ultimate_mode(mode);
+        let mut obs = ActivationTestCollector::default();
+        mix_batch(&mut track, &mut obs, 0, 0, &opening, HitstopTier::None);
+        mix_batch(&mut track, &mut obs, 1, 1, &frame1_dup, HitstopTier::None);
+        mix_batch(
+            &mut track,
+            &mut obs,
+            2,
+            2,
+            &frame2_allowed,
+            HitstopTier::None,
+        );
+        (track, obs)
+    };
+
+    let (sig_track, sig_obs) = run(UltimateMode::Signature);
+    let (cls_track, cls_obs) = run(UltimateMode::Classic);
+
+    // Observer-OFF Signature AudioTrack must match observer-ON bit-identically.
+    let mut unobserved_sig = AudioTrack::for_match(80, 76_003, &match_cfg.contestants)
+        .with_ultimate_mode(UltimateMode::Signature);
+    unobserved_sig.mix_frame_events_with_tier(0, &opening, 6.0, HitstopTier::None);
+    unobserved_sig.mix_frame_events_with_tier(1, &frame1_dup, 6.0, HitstopTier::None);
+    unobserved_sig.mix_frame_events_with_tier(2, &frame2_allowed, 6.0, HitstopTier::None);
+    assert_eq!(unobserved_sig.samples(), sig_track.samples());
+    assert_eq!(unobserved_sig.ult_bus(), sig_track.ult_bus());
+    assert_eq!(
+        unobserved_sig.mastered_samples(),
+        sig_track.mastered_samples()
+    );
+
+    // Exact event count, outcomes, and cooldown rejections (cooldown key stays UltimateTrigger).
+    assert_eq!(sig_obs.events, cls_obs.events);
+    assert!(matches!(
+        &sig_obs.events[7].outcome,
+        EventAudioOutcome::CooldownSuppressed(rej)
+            if rej.kind == SfxKind::UltimateTrigger
+                && rej.source_key == boss_id
+                && rej.cooldown_samples == EVENT_COOLDOWN_SAMPLES
+                && rej.delta_samples == 0
+    ));
+    assert!(matches!(
+        &sig_obs.events[8].outcome,
+        EventAudioOutcome::CooldownSuppressed(rej)
+            if rej.kind == SfxKind::UltimateTrigger
+                && rej.source_key == boss_id
+                && rej.delta_samples == SAMPLES_PER_TICK
+    ));
+
+    assert_eq!(sig_track.duck_starts(), cls_track.duck_starts());
+    assert_eq!(
+        sig_track.duck_envelope_slice(0, 20_000),
+        cls_track.duck_envelope_slice(0, 20_000)
+    );
+    assert_eq!(sig_track.sfx_bus_raw(), cls_track.sfx_bus_raw());
+    assert_w6_voice_invariants(&sig_obs, &cls_obs);
+    Ok(())
+}
+
+fn band_energy_ratio(samples: &[f32], lo_hz: f32, hi_hz: f32) -> f64 {
+    use std::f64::consts::TAU;
+    let sr = 48_000.0_f64;
+    let Ok(sample_count) = u32::try_from(samples.len()) else {
+        return 0.0;
+    };
+    let total_energy: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    if total_energy <= 1e-12 || sample_count == 0 {
+        return 0.0;
+    }
+    let total_len = f64::from(sample_count);
+    // Exact Parseval band energy across interior bins k_lo..=k_hi: 2 * |X[k]|^2 / N.
+    let mut band_power = 0.0_f64;
+    for k in 1..(sample_count / 2) {
+        let freq = f64::from(k) * sr / total_len;
+        if freq < f64::from(lo_hz) || freq > f64::from(hi_hz) {
+            continue;
+        }
+        let omega = TAU * f64::from(k) / total_len;
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        for (i, &s) in samples.iter().enumerate() {
+            let idx = f64::from(u32::try_from(i).unwrap_or(0));
+            let angle = omega * idx;
+            re += f64::from(s) * angle.cos();
+            im -= f64::from(s) * angle.sin();
+        }
+        band_power += (re * re + im * im) * 2.0 / total_len;
+    }
+    (band_power / total_energy).clamp(0.0, 1.0)
+}
+
+#[test]
+fn guillotine_rampage_recipe_is_deterministic_finite_bounded_and_midband_iron() {
+    use sim_render::procedural_sfx::{SfxParams, synthesize};
+
+    assert_eq!(SfxKind::GuillotineRampage.duration_ms(), 120);
+    assert_eq!(SfxKind::GuillotineRampage.len_samples(), 5_760);
+    assert_eq!(SfxKind::GuillotineRampage.slug(), "guillotine-rampage");
+    assert_eq!(SfxKind::GuillotineRampage.label(), "GuillotineRampage");
+    assert_eq!(
+        SfxKind::from_slug("guillotine-rampage"),
+        Some(SfxKind::GuillotineRampage)
+    );
+    assert_eq!(
+        SfxKind::from_slug("guillotine_rampage"),
+        Some(SfxKind::GuillotineRampage)
+    );
+    assert_eq!(
+        SfxKind::from_slug("GuillotineRampage"),
+        Some(SfxKind::GuillotineRampage)
+    );
+    assert_eq!(SfxKind::ALL.len(), 14);
+    assert!(!SfxKind::ALL.contains(&SfxKind::GuillotineRampage));
+
+    let a = synthesize(SfxKind::GuillotineRampage, SfxParams::default(), 48_209);
+    let b = synthesize(SfxKind::GuillotineRampage, SfxParams::default(), 48_209);
+    assert_eq!(a, b, "same seed must be bit-identical");
+    assert_eq!(a.len(), 5_760);
+    assert!(a.iter().all(|s| s.is_finite()));
+    let trim = SfxKind::GuillotineRampage.output_gain();
+    let a_peak = peak(&a);
+    assert!(
+        (0.8 * trim..=1.2 * trim).contains(&a_peak),
+        "peak {a_peak} outside micro-variation range (trim={trim})"
+    );
+    assert_eq!(
+        a.last().copied(),
+        Some(0.0),
+        "final sample must fade cleanly to 0.0"
+    );
+
+    let other_seed = synthesize(SfxKind::GuillotineRampage, SfxParams::default(), 76_003);
+    assert_ne!(
+        a, other_seed,
+        "different seeds must produce distinct deterministic variation"
+    );
+
+    // Supported pitch & intensity boundaries + non-finite sanitization.
+    let boundary_params = [
+        SfxParams {
+            pitch: 0.5,
+            intensity: 0.0,
+        },
+        SfxParams {
+            pitch: 2.0,
+            intensity: 1.0,
+        },
+        SfxParams {
+            pitch: 1.0,
+            intensity: 0.5,
+        },
+        SfxParams {
+            pitch: f32::NAN,
+            intensity: f32::INFINITY,
+        },
+        SfxParams {
+            pitch: -3.0,
+            intensity: -2.0,
+        },
+    ];
+    for params in boundary_params {
+        let out = synthesize(SfxKind::GuillotineRampage, params, 48_209);
+        assert_eq!(out.len(), 5_760);
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(peak(&out) >= 0.8 * trim);
+    }
+
+    // Material spectral contrast: less sub-bass (20..250 Hz) and stronger mid-band (350..2500 Hz)
+    // than legacy UltimateTrigger.
+    let ult = synthesize(SfxKind::UltimateTrigger, SfxParams::default(), 48_209);
+    let axe_low = band_energy_ratio(&a, 20.0, 250.0);
+    let ult_low = band_energy_ratio(&ult, 20.0, 250.0);
+    let axe_mid = band_energy_ratio(&a, 350.0, 2_500.0);
+    assert!(
+        axe_low < ult_low * 0.35,
+        "GuillotineRampage sub-250 Hz ratio ({axe_low:.3}) must be much lower than UltimateTrigger ({ult_low:.3})"
+    );
+    assert!(
+        axe_mid > 0.45,
+        "GuillotineRampage mid-band 350..2500 Hz ratio ({axe_mid:.3}) must carry the iron identity"
+    );
+}
+
+#[test]
+fn guillotine_rampage_components_match_synthesize_and_reconstruct_within_1e6() {
+    use sim_render::procedural_sfx::{SfxParams, synthesize, synthesize_with_components};
+
+    let expected_names = ["iron_edge", "iron_modes", "low_mid_weight", "blade_air"];
+    let params_cases = [
+        SfxParams::default(),
+        SfxParams {
+            pitch: 0.5,
+            intensity: 0.0,
+        },
+        SfxParams {
+            pitch: 1.0,
+            intensity: 1.0,
+        },
+        SfxParams {
+            pitch: 2.0,
+            intensity: 0.5,
+        },
+    ];
+    let seeds = [1_u64, 42, 48_209, 76_003, 99_999];
+
+    for &params in &params_cases {
+        for &seed in &seeds {
+            let plain = synthesize(SfxKind::GuillotineRampage, params, seed);
+            let detailed = synthesize_with_components(SfxKind::GuillotineRampage, params, seed);
+            assert_eq!(
+                plain, detailed.composite,
+                "observed vs unobserved composite must be bit-identical (params={params:?}, seed={seed})"
+            );
+            let names: Vec<&str> = detailed.components.iter().map(|c| c.name).collect();
+            assert_eq!(names, expected_names);
+
+            let mut sum = vec![0.0_f32; plain.len()];
+            for comp in &detailed.components {
+                assert_eq!(comp.samples.len(), 5_760);
+                assert!(comp.samples.iter().all(|s| s.is_finite()));
+                assert!(
+                    peak(&comp.samples) > 1e-3,
+                    "component `{}` must contribute real signal (params={params:?}, seed={seed})",
+                    comp.name
+                );
+                assert_eq!(comp.samples.last().copied(), Some(0.0));
+                for (acc, &s) in sum.iter_mut().zip(&comp.samples) {
+                    *acc += s;
+                }
+            }
+            let max_err = plain
+                .iter()
+                .zip(&sum)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err <= 1e-6,
+                "GuillotineRampage component reconstruction error {max_err} exceeds 1e-6"
+            );
+        }
+    }
+}

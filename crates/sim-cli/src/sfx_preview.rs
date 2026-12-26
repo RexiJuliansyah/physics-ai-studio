@@ -470,7 +470,11 @@ fn run_recipe_mode(args: &SfxPreviewArgs, recipe_arg: &str) -> Result<()> {
         CATALOG_COMPONENT_PRIORITY.to_vec()
     } else {
         let kind = SfxKind::from_slug(recipe_arg).with_context(|| {
-            let valid: Vec<&str> = SfxKind::ALL.iter().map(|k| k.slug()).collect();
+            let valid: Vec<&str> = SfxKind::ALL
+                .iter()
+                .chain(SfxKind::SIGNATURE_RECIPES.iter())
+                .map(|k| k.slug())
+                .collect();
             format!(
                 "unknown recipe `{recipe_arg}` (expected `all` or one of: {})",
                 valid.join(", ")

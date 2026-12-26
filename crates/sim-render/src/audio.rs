@@ -10,11 +10,11 @@
 // conversions are exact.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use sim_core::{
-    ContestantConfig, PhysicsProfile, ProjectileKind, SimEvent, WeaponArchetype,
+    ContestantConfig, PhysicsProfile, ProjectileKind, SimEvent, UltimateMode, WeaponArchetype,
     starter_weapon_catalog,
 };
 
@@ -223,7 +223,9 @@ pub struct AudioTrack {
     /// Ultimate bus (never ducked).
     ult_bus: Vec<f32>,
     weapons: BTreeMap<String, WeaponArchetype>,
+    axe_signature_runners: BTreeSet<String>,
     physics: PhysicsProfile,
+    ultimate_mode: UltimateMode,
     combo: ParryCombo,
     cooldown: EventCooldown,
     ducker: Ducker,
@@ -258,7 +260,9 @@ impl AudioTrack {
             sfx_bus: vec![0.0; len],
             ult_bus: vec![0.0; len],
             weapons,
+            axe_signature_runners: BTreeSet::new(),
             physics: PhysicsProfile::default(),
+            ultimate_mode: UltimateMode::Classic,
             combo: ParryCombo::default(),
             cooldown: EventCooldown::default(),
             ducker: Ducker::default(),
@@ -280,6 +284,13 @@ impl AudioTrack {
             track
                 .weapons
                 .insert(contestant.id.clone(), contestant.weapon.archetype);
+            if contestant.weapon.id == "executioner_axe"
+                && contestant.weapon.archetype == WeaponArchetype::BattleAxe
+            {
+                track.axe_signature_runners.insert(contestant.id.clone());
+            } else {
+                track.axe_signature_runners.remove(&contestant.id);
+            }
         }
         track
     }
@@ -289,6 +300,14 @@ impl AudioTrack {
     #[must_use]
     pub const fn with_physics(mut self, physics: PhysicsProfile) -> Self {
         self.physics = physics;
+        self
+    }
+
+    /// Configures the [`UltimateMode`] used to select Signature-only activation recipes while
+    /// preserving legacy [`SfxKind::UltimateTrigger`] behavior in [`UltimateMode::Classic`].
+    #[must_use]
+    pub const fn with_ultimate_mode(mut self, ultimate_mode: UltimateMode) -> Self {
+        self.ultimate_mode = ultimate_mode;
         self
     }
 
@@ -784,9 +803,16 @@ impl AudioTrack {
                 {
                     return EventAudioOutcome::CooldownSuppressed(rej);
                 }
+                let kind = if self.ultimate_mode == UltimateMode::Signature
+                    && self.axe_signature_runners.contains(runner_id)
+                {
+                    SfxKind::GuillotineRampage
+                } else {
+                    SfxKind::UltimateTrigger
+                };
                 out.push(Voice {
                     bus: Bus::Ultimate,
-                    ..sfx(SfxKind::UltimateTrigger, 0.9, pan_of(*position, 0.6))
+                    ..sfx(kind, 0.9, pan_of(*position, 0.6))
                 });
                 EventAudioOutcome::Emitted {
                     voice_count: out.len(),

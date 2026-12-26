@@ -12,7 +12,7 @@ The existing legacy default 19-cue demo reel (`sim-cli sfx-preview [--out <WAV>]
 sim-cli sfx-preview [--out <OUT_WAV>] [--seed <U64>]
 ```
 
-### 2. Standalone Procedural Recipe & 14-Recipe Catalog Mode
+### 2. Standalone Procedural Recipe & 14-Recipe Legacy Catalog Mode
 
 ```powershell
 sim-cli sfx-preview `
@@ -27,7 +27,11 @@ sim-cli sfx-preview `
   [--emit-mastered-audition]
 ```
 
-Valid `<SLUG>` values (also accepts `snake_case` or `UpperCamelCase`): `parry`, `slash-light`, `hit-heavy`, `pierce-thrust`, `bow-release`, `magic-cast`, `shield-block`, `ultimate-trigger`, `ko-finish`, `mini-ko`, `wall-tap`, `wall-clack`, `hazard-grind`, `impact-punch`, or `all`.
+Valid `<SLUG>` values (also accepts `snake_case` or `UpperCamelCase`):
+- **Legacy 14-recipe core catalog (`SfxKind::ALL`, enumerated by `--recipe all`):** `parry`, `slash-light`, `hit-heavy`, `pierce-thrust`, `bow-release`, `magic-cast`, `shield-block`, `ultimate-trigger`, `ko-finish`, `mini-ko`, `wall-tap`, `wall-clack`, `hazard-grind`, `impact-punch`.
+- **Signature-only recipes (`SfxKind::SIGNATURE_RECIPES`, direct single-recipe access):** `guillotine-rampage` (`SfxKind::GuillotineRampage`, Executioner Axe Signature activation, `120 ms` / `5,760` samples, 4 in-pass components: `iron_edge`, `iron_modes`, `low_mid_weight`, `blade_air`).
+
+**Legacy catalog compatibility:** `SfxKind::ALL` intentionally retains the original 14 legacy recipes, `--recipe all` intentionally enumerates only those 14 legacy recipes in `CATALOG_COMPONENT_PRIORITY` order (`33` total components under the `32`-file cap, with `HazardGrind.grit` recorded as omitted), and the default legacy 19-cue reel (`sim-cli sfx-preview [--out ...] [--seed ...]`) remains unchanged and bit-identical. Inspect Signature-only recipes and all of their components directly via `--recipe <SLUG> --emit-components` (for example, `--recipe guillotine-rampage --emit-components`).
 
 ### 3. Production Occurrence Audio Mode (with Optional M7.0B AV Sync)
 
@@ -64,9 +68,13 @@ sim-cli sfx-preview --out out/sfx-preview-demo/m7.0c/00-legacy-reel.wav --seed 4
 sim-cli sfx-preview --recipe all --seed 48209 --emit-components `
   --out-dir out/sfx-preview-demo/m7.0c/01-recipe-catalog-all14
 
-# 3. Reproduce the single omitted catalog component solo + diagnostic mastered audition
+# 3. Reproduce the single omitted catalog component (HazardGrind.grit) solo + diagnostic mastered audition
 sim-cli sfx-preview --recipe hazard-grind --seed 48209 --emit-components --emit-mastered-audition `
   --out-dir out/sfx-preview-demo/m7.0c/02-recipe-hazard-grind-solo
+
+# 3b. Audition Signature-only recipe directly with all 4 genuine components + diagnostic mastered audition
+sim-cli sfx-preview --recipe guillotine-rampage --seed 48209 --gain 0.9 --emit-components --emit-mastered-audition `
+  --out-dir out/sfx-preview-demo/m7.1/guillotine-rampage-solo
 
 # 4. Empowered Executioner Axe occurrence (Enraged on Bus::Sfx ducked -6 dB + stems + components)
 sim-cli sfx-preview `
@@ -121,7 +129,7 @@ Every WAV emitted by `sim-cli sfx-preview` records its exact observation boundar
   3. *Pre-master reconstruction:* Applying full-match `Ducker` and single Case A tail fade gives `sfx_bus_raw * duck_envelope + ult_bus == pre_master_mix` and independent `selected_pre_master + complement_pre_master == pre_master_mix` within `<= 1e-6` (explicit `max_abs`, `max_rel`, and `rms` errors are recorded in every occurrence manifest). Neither selected nor complement is ever derived by subtraction.
   4. *Full production master equivalence:* Running full-match `MasterBus` (`60 Hz` Butterworth HPF IIR + `tanh(1.3 * x) * 0.89125096` soft clipper) over the complete match pre-master mix and slicing to `[first_frame * 800, (last_frame + 1) * 800)` reproduces `production_context_sfx.wav` byte-for-byte against capture `audio/mastered_sfx_pcm.wav`. Because `MasterBus` is nonlinear, independently mastering stems will never sum to `production_context_sfx.wav`.
 - **Manifest `reconstructs_production_mix` flag:** In `audio-preview-manifest.json`, `reconstructs_production_mix: true` marks genuine observational artifacts that participate faithfully in the linear/master reconstruction chain above (as opposed to diagnostic rerenders such as `sequence_selected_audition.wav` or `recipe_audition_mastered.wav`, which set `reconstructs_production_mix: false`); it does not imply that a single component or voice file alone equals the complete production mix.
-- **Zero duplicate DSP & full-match history:** `synthesize_with_components` executes the exact same synthesis loop, RNG sequence, micro-variation, anti-click fade, and peak-normalization scale as `synthesize` (`observer ON == observer OFF` bit-identically across all 14 `SfxKind` recipes / 33 components, including all three `MagicCast` FM carriers). Headless replay (`prepare_audio_diagnostic`) executes the complete match before slicing so `EventCooldown`, `ParryCombo`, `Ducker` retroactive ducking, `MasterBus` IIR state, and single Case A tail fade remain intact.
+- **Zero duplicate DSP & full-match history:** `synthesize_with_components` executes the exact same synthesis loop, RNG sequence, micro-variation, anti-click fade, and peak-normalization scale as `synthesize` (`observer ON == observer OFF` bit-identically across all 14 legacy `SfxKind::ALL` recipes / 33 components — including all three `MagicCast` FM carriers — and all `SfxKind::SIGNATURE_RECIPES` recipes such as `GuillotineRampage` / 4 components). Headless replay (`prepare_audio_diagnostic`) executes the complete match before slicing so `EventCooldown`, `ParryCombo`, `Ducker` retroactive ducking, `MasterBus` IIR state, and single Case A tail fade remain intact.
 - **Build-profile equivalence:** Byte-exact PCM16 parity verification against a reference capture requires running an equivalent build profile (for example, a `--release` build against the `--release` M7.0A.4 corpus). Under `--debug`, `±1 LSB` PCM16 sample differences were observed on 4 of 10 M7.0A.4 scenarios (also observable on uninstrumented `sim-cli render --capture-dir`); use matching build profiles whenever byte-exact PCM16 equality is required.
 
 ## Occurrence Selection, Modes, and Attribution Scope

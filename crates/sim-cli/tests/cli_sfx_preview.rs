@@ -271,6 +271,69 @@ fn recipe_mode_exports_single_recipe_components_and_all_14_catalog_with_document
     Ok(())
 }
 
+#[test]
+fn recipe_mode_exports_guillotine_rampage_signature_recipe_and_components() -> TestResult {
+    let work = unique_temp_dir("guillotine_rampage")?;
+    let axe_dir = work.join("single_guillotine_rampage");
+    let axe_out = cli()
+        .args([
+            "sfx-preview",
+            "--recipe",
+            "guillotine-rampage",
+            "--seed",
+            "48209",
+            "--emit-components",
+            "--emit-mastered-audition",
+            "--out-dir",
+        ])
+        .arg(&axe_dir)
+        .output()?;
+    assert!(
+        axe_out.status.success(),
+        "guillotine-rampage recipe failed: {}",
+        String::from_utf8_lossy(&axe_out.stderr)
+    );
+    let axe_manifest = read_manifest(&axe_dir)?;
+    assert_eq!(axe_manifest["status"], "COMPLETE");
+    assert_eq!(axe_manifest["mode"], "recipe");
+    assert_eq!(
+        axe_manifest["artifacts"]["recipe_voice"]["sfx_kind"],
+        "GuillotineRampage"
+    );
+    assert_eq!(
+        axe_manifest["artifacts"]["recipe_voice"]["sample_frames"],
+        5_760
+    );
+    assert!(
+        axe_manifest["artifacts"]["recipe_voice"]["component_reconstruction_max_abs_err_f32"]
+            .as_f64()
+            .is_some_and(|e| e <= 1e-6)
+    );
+    for comp in ["iron_edge", "iron_modes", "low_mid_weight", "blade_air"] {
+        assert!(
+            axe_dir
+                .join(format!("components/guillotine-rampage_{comp}.wav"))
+                .is_file(),
+            "missing component WAV for `{comp}`"
+        );
+    }
+    assert!(axe_dir.join("recipe_audition_mastered.wav").is_file());
+
+    // Unknown recipe error hint must advertise guillotine-rampage alongside core slugs.
+    let bad_dir = work.join("bad_recipe");
+    let bad_out = cli()
+        .args(["sfx-preview", "--recipe", "nonexistent-recipe", "--out-dir"])
+        .arg(&bad_dir)
+        .output()?;
+    assert!(!bad_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("guillotine-rampage"),
+        "unknown recipe error must list guillotine-rampage"
+    );
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}
+
 fn verify_exact_pcm_slice_bytes(cap_dir: &Path, out_dir: &Path, manifest: &Value) -> TestResult {
     let start_smp = usize::try_from(
         manifest["window"]["start_sample_frame"]
