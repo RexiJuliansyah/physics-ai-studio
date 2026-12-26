@@ -2804,11 +2804,13 @@ fn build_automix_filter_complex(
 
     if options.loudnorm {
         // Normalize to mobile standard (-14 LUFS, -1.0 dBTP), resample back to 48 kHz after
-        // loudnorm's internal 192 kHz processing, roll off ultrasonic energy above AAC's 192k
-        // brickwall before limiting, clamp peaks at -1.9 dB (`level=false`), and lock exact
-        // PCM duration to `duration_secs` for drift-free `concat -c copy`.
+        // loudnorm's internal 192 kHz processing, reconstruct contiguous sample timestamps before
+        // timestamp-based trimming (avoiding loudnorm EOF flush PTS discontinuities when frame
+        // count is not divisible by 6), roll off ultrasonic energy above AAC's 192k brickwall
+        // before limiting, clamp peaks at -1.9 dB (`level=false`), and lock exact PCM duration to
+        // `duration_secs` for drift-free `concat -c copy`.
         stages.push(format!(
-            "{master_in}loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS{tail_fade_suffix}[aout]"
+            "{master_in}loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,asetpts=N/SR/TB,lowpass=f=16500,alimiter=limit=0.80:level=false:attack=5:release=50,apad,atrim=0:{duration_secs:.6},asetpts=PTS-STARTPTS{tail_fade_suffix}[aout]"
         ));
     } else {
         stages.push(format!(
@@ -4558,5 +4560,816 @@ mod tests {
             "export.rs Classic Aegis Shield activation must retain UltimateTrigger"
         );
         Ok(())
+    }
+
+    mod automix_pts_regression {
+        use super::*;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const SR: u32 = 48_000;
+        const SAMPLES_PER_FRAME: u32 = 800;
+        const TEST_W: u32 = 64;
+        const TEST_H: u32 = 64;
+
+        struct TempDirGuard(PathBuf);
+
+        impl TempDirGuard {
+            fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "sim_render_{prefix}_{}_{}",
+                    std::process::id(),
+                    id
+                ));
+                if dir.exists() {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                fs::create_dir_all(&dir)?;
+                Ok(Self(dir))
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "diagnostic audio waveform values are clamped to [-0.95, 0.95] before f32 PCM encoding"
+        )]
+        fn to_pcm_f32(sample: f64) -> f32 {
+            sample.clamp(-0.95, 0.95) as f32
+        }
+
+        /// Writes a deterministic 48 kHz stereo PCM16 WAV with a steady active bed (engaging
+        /// dynamic loudnorm EBU R128 gating), an early marker burst at `[1.00s, 1.08s)`, a
+        /// quiet pre-tail reference trough at `[end - 180ms, end - 100ms)`, and a high-energy
+        /// near-EOF marker burst at `[end - 75ms, end - 25ms)` plus active final tail bed.
+        fn write_diagnostic_sfx_wav(
+            path: &Path,
+            total_frames: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let total_samples = total_frames * SAMPLES_PER_FRAME;
+            let early_start = SR; // 1.000 s
+            let early_end = SR + 3_840; // 1.080 s
+            let trough_start = total_samples.saturating_sub(8_640); // -180 ms
+            let trough_end = total_samples.saturating_sub(4_800); // -100 ms
+            let tail_marker_start = total_samples.saturating_sub(3_600); // -75 ms
+            let tail_marker_end = total_samples.saturating_sub(1_200); // -25 ms
+
+            let mut pcm = Vec::with_capacity(usize::try_from(total_samples)? * 2);
+            for n in 0..total_samples {
+                let t = f64::from(n) / f64::from(SR);
+                let mut sample = if (trough_start..trough_end).contains(&n) {
+                    0.015 * (std::f64::consts::TAU * 220.0 * t).sin()
+                } else {
+                    0.10 * (std::f64::consts::TAU * 190.0 * t).sin()
+                        + 0.06 * (std::f64::consts::TAU * 520.0 * t).sin()
+                        + 0.03 * (std::f64::consts::TAU * 1_140.0 * t).sin()
+                };
+                if (early_start..early_end).contains(&n) {
+                    sample += 0.42 * (std::f64::consts::TAU * 1_240.0 * t).sin();
+                }
+                if (tail_marker_start..tail_marker_end).contains(&n) {
+                    sample += 0.45 * (std::f64::consts::TAU * 1_480.0 * t).sin();
+                }
+                let val = to_pcm_f32(sample);
+                pcm.push(val);
+                pcm.push(val);
+            }
+            crate::audio_diag::write_pcm_s16_wav(path, 2, &pcm)?;
+            Ok(())
+        }
+
+        fn write_diagnostic_bgm_wav(
+            path: &Path,
+            total_frames: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let total_samples = (total_frames + 60) * SAMPLES_PER_FRAME;
+            let mut pcm = Vec::with_capacity(usize::try_from(total_samples)? * 2);
+            for n in 0..total_samples {
+                let t = f64::from(n) / f64::from(SR);
+                let l = to_pcm_f32(
+                    0.09 * (std::f64::consts::TAU * 110.0 * t).sin()
+                        + 0.05 * (std::f64::consts::TAU * 330.0 * t).sin(),
+                );
+                let r = to_pcm_f32(
+                    0.09 * (std::f64::consts::TAU * 110.0 * t).sin()
+                        + 0.05 * (std::f64::consts::TAU * 275.0 * t).sin(),
+                );
+                pcm.push(l);
+                pcm.push(r);
+            }
+            crate::audio_diag::write_pcm_s16_wav(path, 2, &pcm)?;
+            Ok(())
+        }
+
+        fn write_diagnostic_announcer_wav(
+            path: &Path,
+            total_frames: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let total_samples = total_frames * SAMPLES_PER_FRAME;
+            let mut pcm = Vec::with_capacity(usize::try_from(total_samples)? * 2);
+            for n in 0..total_samples {
+                let t = f64::from(n) / f64::from(SR);
+                let s = if (9_600..33_600).contains(&n) {
+                    to_pcm_f32(0.32 * (std::f64::consts::TAU * 680.0 * t).sin())
+                } else {
+                    0.0
+                };
+                pcm.push(s);
+                pcm.push(s);
+            }
+            crate::audio_diag::write_pcm_s16_wav(path, 2, &pcm)?;
+            Ok(())
+        }
+
+        fn rms_stereo_window(
+            interleaved_f32: &[f32],
+            start_frame: u32,
+            end_frame: u32,
+        ) -> Result<f64, Box<dyn std::error::Error>> {
+            let start = usize::try_from(start_frame)?.saturating_mul(2);
+            let end = usize::try_from(end_frame)?
+                .saturating_mul(2)
+                .min(interleaved_f32.len());
+            if end <= start {
+                return Ok(0.0);
+            }
+            let slice = &interleaved_f32[start..end];
+            let count = u32::try_from(slice.len())?;
+            let sum_sq: f64 = slice.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            Ok((sum_sq / f64::from(count)).sqrt())
+        }
+
+        fn build_filtergraph_cmd(
+            input_paths: &[&Path],
+            filter: &str,
+            out_args: &[&str],
+        ) -> Command {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-xerror"]);
+            for p in input_paths {
+                cmd.arg("-i").arg(p);
+            }
+            cmd.args(["-filter_complex", filter, "-map", "[aout]"])
+                .args(out_args);
+            cmd
+        }
+
+        fn assert_contiguous_filtergraph_framehash(
+            stdout_fh: &str,
+            total_frames: u32,
+            expected_samples: i64,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let mut running_samples: i64 = 0;
+            for line in stdout_fh.lines() {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                assert!(cols.len() >= 6, "unexpected framehash row: {line}");
+                let pts: i64 = cols[2].parse()?;
+                let dur: i64 = cols[3].parse()?;
+                let bytes: i64 = cols[4].parse()?;
+                assert_eq!(bytes % 8, 0, "stereo f32 byte count must be divisible by 8");
+                let samples = bytes / 8;
+                assert_eq!(
+                    samples, dur,
+                    "frames={total_frames}: filter frame duration mismatch (samples={samples}, dur={dur})"
+                );
+                assert_eq!(
+                    pts,
+                    running_samples,
+                    "frames={total_frames}: non-contiguous filter-output PTS (pts={pts}, expected={running_samples}, gap={})",
+                    pts - running_samples
+                );
+                running_samples += samples;
+            }
+            assert_eq!(
+                running_samples, expected_samples,
+                "frames={total_frames}: filter-output total samples {running_samples} != expected {expected_samples}"
+            );
+            Ok(())
+        }
+
+        /// Runs the exact `build_automix_filter_complex` string through FFmpeg and checks both
+        /// contiguous filter-output timestamps (`framehash`) and actual decoded `f32` PCM payload.
+        fn run_filtergraph_and_check(
+            total_frames: u32,
+            sfx_wav: &Path,
+            announcer_wav: Option<&Path>,
+            bgm_wav: Option<&Path>,
+            opts: &ExportOptions,
+        ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+            let duration_secs = f64::from(total_frames) / 60.0;
+            let mut input_paths: Vec<&Path> = vec![sfx_wav];
+            let sfx_idx = Some(0_usize);
+            let ann_idx = announcer_wav.map(|p| {
+                let idx = input_paths.len();
+                input_paths.push(p);
+                idx
+            });
+            let bgm_idx = bgm_wav.map(|p| {
+                let idx = input_paths.len();
+                input_paths.push(p);
+                idx
+            });
+
+            let filter =
+                build_automix_filter_complex(sfx_idx, ann_idx, bgm_idx, duration_secs, opts);
+            let expected_samples_u32 = total_frames * SAMPLES_PER_FRAME;
+            let expected_samples = i64::from(expected_samples_u32);
+
+            let out_fh = build_filtergraph_cmd(
+                &input_paths,
+                &filter,
+                &[
+                    "-c:a",
+                    "pcm_f32le",
+                    "-f",
+                    "framehash",
+                    "-hash",
+                    "sha256",
+                    "-",
+                ],
+            )
+            .output()?;
+            assert!(
+                out_fh.status.success(),
+                "ffmpeg filtergraph framehash failed for {total_frames}f: {}",
+                String::from_utf8_lossy(&out_fh.stderr)
+            );
+            assert_contiguous_filtergraph_framehash(
+                &String::from_utf8(out_fh.stdout)?,
+                total_frames,
+                expected_samples,
+            )?;
+
+            let out_pcm = build_filtergraph_cmd(
+                &input_paths,
+                &filter,
+                &["-c:a", "pcm_f32le", "-f", "f32le", "-"],
+            )
+            .output()?;
+            assert!(
+                out_pcm.status.success(),
+                "ffmpeg filtergraph f32le dump failed for {total_frames}f: {}",
+                String::from_utf8_lossy(&out_pcm.stderr)
+            );
+            assert_eq!(
+                out_pcm.stdout.len(),
+                usize::try_from(expected_samples_u32)? * 8,
+                "frames={total_frames}: raw PCM byte length mismatch"
+            );
+            let (chunks, remainder) = out_pcm.stdout.as_chunks::<4>();
+            assert!(
+                remainder.is_empty(),
+                "f32le PCM byte stream must align to 4 bytes"
+            );
+            Ok(chunks.iter().map(|&c| f32::from_le_bytes(c)).collect())
+        }
+
+        fn render_synthetic_mp4(
+            total_frames: u32,
+            sfx_wav: &Path,
+            announcer_wav: Option<&Path>,
+            opts: &ExportOptions,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let mut cmd = build_ffmpeg_command(
+                TEST_W,
+                TEST_H,
+                60,
+                u64::from(total_frames),
+                Some(sfx_wav),
+                announcer_wav,
+                opts,
+            );
+            let mut child = cmd.spawn()?;
+            let stderr_handle = spawn_stderr_drain(child.stderr.take());
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or("ffmpeg child stdin pipe unavailable")?;
+            let frame_bytes = vec![96_u8; usize::try_from(TEST_W * TEST_H * 4)?];
+            let mut write_err = None;
+            for _ in 0..total_frames {
+                if let Err(err) = stdin.write_all(&frame_bytes) {
+                    write_err = Some(err);
+                    break;
+                }
+            }
+            drop(stdin);
+            let status = child.wait()?;
+            let stderr_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            assert!(
+                status.success(),
+                "production ffmpeg render failed for {total_frames}f (write_err={write_err:?}): {stderr_text}"
+            );
+            if let Some(err) = write_err {
+                return Err(err.into());
+            }
+            Ok(())
+        }
+
+        fn parse_key_value_blocks(
+            stdout: &str,
+            section_tag: &str,
+        ) -> Vec<std::collections::BTreeMap<String, String>> {
+            let open = format!("[{section_tag}]");
+            let close = format!("[/{section_tag}]");
+            let mut blocks = Vec::new();
+            let mut current: Option<std::collections::BTreeMap<String, String>> = None;
+            for line in stdout.lines().map(str::trim) {
+                if line == open {
+                    current = Some(std::collections::BTreeMap::new());
+                } else if line == close {
+                    if let Some(map) = current.take() {
+                        blocks.push(map);
+                    }
+                } else if let Some(map) = current.as_mut()
+                    && let Some((k, v)) = line.split_once('=')
+                {
+                    map.insert(k.to_owned(), v.to_owned());
+                }
+            }
+            blocks
+        }
+
+        fn verify_mp4_full_decode(
+            mp4: &Path,
+            total_frames: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let dec = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-xerror",
+                    "-i",
+                ])
+                .arg(mp4)
+                .args(["-f", "null", "-"])
+                .output()?;
+            assert!(
+                dec.status.success(),
+                "full decode failed for {total_frames}f: {}",
+                String::from_utf8_lossy(&dec.stderr)
+            );
+            Ok(())
+        }
+
+        fn verify_mp4_audio_packets(
+            mp4: &Path,
+            total_frames: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "stream=codec_name,sample_rate,channels,channel_layout,time_base,start_pts,duration_ts:packet=pts,duration",
+                    "-of",
+                    "default=noprint_wrappers=0",
+                ])
+                .arg(mp4)
+                .output()?;
+            assert!(
+                probe.status.success(),
+                "ffprobe audio failed for {total_frames}f"
+            );
+            let stdout = String::from_utf8(probe.stdout)?;
+            let nominal = i64::from(total_frames * SAMPLES_PER_FRAME);
+
+            let streams = parse_key_value_blocks(&stdout, "STREAM");
+            assert_eq!(
+                streams.len(),
+                1,
+                "frames={total_frames}: expected 1 audio stream"
+            );
+            let s = &streams[0];
+            assert_eq!(s.get("codec_name").map(String::as_str), Some("aac"));
+            assert_eq!(s.get("sample_rate").map(String::as_str), Some("48000"));
+            assert_eq!(s.get("channels").map(String::as_str), Some("2"));
+            assert_eq!(s.get("channel_layout").map(String::as_str), Some("stereo"));
+            assert_eq!(s.get("time_base").map(String::as_str), Some("1/48000"));
+            assert_eq!(s.get("start_pts").map(String::as_str), Some("0"));
+            let duration_ts: i64 = s
+                .get("duration_ts")
+                .ok_or("missing audio duration_ts")?
+                .parse()?;
+            assert_eq!(
+                duration_ts, nominal,
+                "frames={total_frames}: audio stream duration_ts {duration_ts} != nominal {nominal}"
+            );
+
+            let packet_blocks = parse_key_value_blocks(&stdout, "PACKET");
+            assert!(
+                !packet_blocks.is_empty(),
+                "frames={total_frames}: no AAC packets found"
+            );
+            let a_pkts: Vec<(i64, i64)> = packet_blocks
+                .iter()
+                .map(|block| -> Result<(i64, i64), Box<dyn std::error::Error>> {
+                    let pts: i64 = block.get("pts").ok_or("missing packet pts")?.parse()?;
+                    let dur: i64 = block
+                        .get("duration")
+                        .ok_or("missing packet duration")?
+                        .parse()?;
+                    Ok((pts, dur))
+                })
+                .collect::<Result<_, _>>()?;
+            let first_pts = a_pkts[0].0;
+            assert!(
+                (-1_024..=0).contains(&first_pts),
+                "frames={total_frames}: AAC priming exceeds one frame (first_pts={first_pts})"
+            );
+            for (idx, &(pts, dur)) in a_pkts.iter().enumerate() {
+                assert!(
+                    dur > 0,
+                    "frames={total_frames}: non-positive AAC packet duration {dur} at pkt[{idx}]"
+                );
+                if idx + 1 < a_pkts.len() {
+                    assert_eq!(
+                        dur, 1_024,
+                        "frames={total_frames}: unexplained internal AAC packet duration {dur} != 1024 at pkt[{idx}] (pts={pts})"
+                    );
+                    let next_pts = a_pkts[idx + 1].0;
+                    assert_eq!(
+                        pts + dur,
+                        next_pts,
+                        "frames={total_frames}: AAC packet PTS discontinuity at pkt[{idx}] ({pts} + {dur} != {next_pts})"
+                    );
+                }
+            }
+            let &(last_pts, last_dur) = a_pkts.last().ok_or("no AAC packets")?;
+            let pkt_pad = (last_pts + last_dur) - nominal;
+            assert!(
+                (0..=1_023).contains(&pkt_pad),
+                "frames={total_frames}: AAC packet tail padding {pkt_pad} outside 0..=1023 (last_pts={last_pts}, last_dur={last_dur}, nominal={nominal})"
+            );
+            Ok(())
+        }
+
+        fn verify_mp4_video_packets(
+            mp4: &Path,
+            total_frames: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let v_probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,r_frame_rate,avg_frame_rate,time_base,start_pts,duration_ts:packet=pts,duration",
+                    "-of",
+                    "default=noprint_wrappers=0",
+                ])
+                .arg(mp4)
+                .output()?;
+            assert!(
+                v_probe.status.success(),
+                "ffprobe video failed for {total_frames}f"
+            );
+            let v_stdout = String::from_utf8(v_probe.stdout)?;
+            let streams = parse_key_value_blocks(&v_stdout, "STREAM");
+            assert_eq!(
+                streams.len(),
+                1,
+                "frames={total_frames}: expected 1 video stream"
+            );
+            let s = &streams[0];
+            assert_eq!(s.get("codec_name").map(String::as_str), Some("h264"));
+            assert_eq!(s.get("r_frame_rate").map(String::as_str), Some("60/1"));
+            assert_eq!(s.get("avg_frame_rate").map(String::as_str), Some("60/1"));
+            assert_eq!(s.get("time_base").map(String::as_str), Some("1/60000"));
+            assert_eq!(s.get("start_pts").map(String::as_str), Some("0"));
+            let duration_ts: i64 = s
+                .get("duration_ts")
+                .ok_or("missing video duration_ts")?
+                .parse()?;
+            assert_eq!(
+                duration_ts,
+                i64::from(total_frames) * 1_000,
+                "frames={total_frames}: video duration_ts mismatch"
+            );
+
+            let mut v_pkts: Vec<(i64, i64)> = parse_key_value_blocks(&v_stdout, "PACKET")
+                .iter()
+                .map(|p| -> Result<(i64, i64), Box<dyn std::error::Error>> {
+                    let pts: i64 = p.get("pts").ok_or("missing video pts")?.parse()?;
+                    let dur: i64 = p.get("duration").ok_or("missing video duration")?.parse()?;
+                    Ok((pts, dur))
+                })
+                .collect::<Result<_, _>>()?;
+            assert_eq!(
+                v_pkts.len(),
+                usize::try_from(total_frames)?,
+                "frames={total_frames}: video packet count mismatch"
+            );
+            v_pkts.sort_by_key(|&(pts, _)| pts);
+            for (idx, &(pts, dur)) in v_pkts.iter().enumerate() {
+                let expected_pts = i64::from(u32::try_from(idx)?) * 1_000;
+                assert_eq!(
+                    pts, expected_pts,
+                    "frames={total_frames}: exact video PTS drift at frame {idx}"
+                );
+                assert_eq!(
+                    dur, 1_000,
+                    "frames={total_frames}: exact video packet duration mismatch at frame {idx}"
+                );
+            }
+            Ok(())
+        }
+
+        fn verify_mp4_framehash_contract(
+            mp4: &Path,
+            total_frames: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let fh = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-xerror",
+                    "-noautorotate",
+                    "-i",
+                ])
+                .arg(mp4)
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0",
+                    "-c:a",
+                    "pcm_f32le",
+                    "-af",
+                    "asetnsamples=n=1024:p=0",
+                    "-fps_mode",
+                    "passthrough",
+                    "-c:v",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "-threads:v",
+                    "1",
+                    "-f",
+                    "framehash",
+                    "-hash",
+                    "sha256",
+                    "-",
+                ])
+                .output()?;
+            assert!(
+                fh.status.success(),
+                "framehash decode failed for {total_frames}f: {}",
+                String::from_utf8_lossy(&fh.stderr)
+            );
+            let mut decoded_video_frames: u32 = 0;
+            let mut decoded_audio_samples: i64 = 0;
+            for line in String::from_utf8(fh.stdout)?.lines() {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                assert!(cols.len() >= 6, "unexpected framehash row: {line}");
+                let stream_idx = cols[0];
+                let pts: i64 = cols[2].parse()?;
+                let dur: i64 = cols[3].parse()?;
+                let bytes: i64 = cols[4].parse()?;
+                if stream_idx == "0" {
+                    assert_eq!(pts, i64::from(decoded_video_frames));
+                    assert_eq!(dur, 1);
+                    assert_eq!(bytes, i64::from(TEST_W * TEST_H * 4));
+                    decoded_video_frames += 1;
+                } else if stream_idx == "1" {
+                    assert_eq!(bytes % 8, 0);
+                    let samples = bytes / 8;
+                    assert_eq!(samples, dur);
+                    assert_eq!(
+                        pts,
+                        decoded_audio_samples,
+                        "frames={total_frames}: decoded MP4 audio PTS drift (pts={pts}, expected={decoded_audio_samples}, gap={})",
+                        pts - decoded_audio_samples
+                    );
+                    decoded_audio_samples += samples;
+                }
+            }
+            assert_eq!(decoded_video_frames, total_frames);
+            let expected_samples = i64::from(total_frames * SAMPLES_PER_FRAME);
+            let pad = decoded_audio_samples - expected_samples;
+            assert!(
+                (0..=1_023).contains(&pad),
+                "frames={total_frames}: decoded MP4 audio samples {decoded_audio_samples} outside valid AAC padding range [{expected_samples}, {}] (delta={pad})",
+                expected_samples + 1_023
+            );
+            Ok(())
+        }
+
+        /// Runs the actual production `build_ffmpeg_command` (H.264 + AAC + MP4 muxing) and
+        /// validates the exact production stream contract.
+        fn render_and_verify_mp4_contract(
+            total_frames: u32,
+            sfx_wav: &Path,
+            announcer_wav: Option<&Path>,
+            opts: &ExportOptions,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            render_synthetic_mp4(total_frames, sfx_wav, announcer_wav, opts)?;
+            verify_mp4_full_decode(&opts.out_path, total_frames)?;
+            verify_mp4_audio_packets(&opts.out_path, total_frames)?;
+            verify_mp4_video_packets(&opts.out_path, total_frames)?;
+            verify_mp4_framehash_contract(&opts.out_path, total_frames)?;
+            Ok(())
+        }
+
+        #[test]
+        fn automix_loudnorm_filtergraph_preserves_contiguous_pts_and_payload_across_all_six_remainders()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let tmp = TempDirGuard::new("automix_pts_fg")?;
+            let bgm_wav = tmp.path().join("bgm.wav");
+            write_diagnostic_bgm_wav(&bgm_wav, 600)?;
+
+            let opts = ExportOptions::new(AspectRatio::Vertical9x16, tmp.path().join("unused.mp4"));
+
+            // Cover <3s (121f, 179f), exact 3.0s loudnorm lookahead boundary (180f -> 181f),
+            // and all 6 remainder classes (output_frames % 6 == 0..=5) at both short (~5s,
+            // matching W6 304f) and longer (~9s) durations.
+            for &total_frames in &[
+                121_u32, 179, 180, 181, 300, 301, 302, 303, 304, 305, 540, 541, 542, 543, 544, 545,
+            ] {
+                let sfx_wav = tmp.path().join(format!("sfx_{total_frames}.wav"));
+                let ann_wav = tmp.path().join(format!("ann_{total_frames}.wav"));
+                write_diagnostic_sfx_wav(&sfx_wav, total_frames)?;
+                write_diagnostic_announcer_wav(&ann_wav, total_frames)?;
+
+                let pcm = run_filtergraph_and_check(
+                    total_frames,
+                    &sfx_wav,
+                    Some(&ann_wav),
+                    Some(&bgm_wav),
+                    &opts,
+                )?;
+
+                // Verify identifiable signal regions are preserved in place (not truncated or
+                // replaced with artificial silence), accounting for small filter group delay.
+                let total_samples = total_frames * SAMPLES_PER_FRAME;
+                let early_rms = rms_stereo_window(&pcm, SR + 400, SR + 3_400)?;
+                let trough_rms =
+                    rms_stereo_window(&pcm, total_samples - 8_200, total_samples - 5_200)?;
+                let tail_marker_rms =
+                    rms_stereo_window(&pcm, total_samples - 3_200, total_samples - 1_400)?;
+                let final_tail_rms = rms_stereo_window(&pcm, total_samples - 600, total_samples)?;
+                assert!(
+                    early_rms > trough_rms * 2.0,
+                    "frames={total_frames}: early marker burst not preserved (early_rms={early_rms:.5}, trough_rms={trough_rms:.5})"
+                );
+                assert!(
+                    tail_marker_rms > trough_rms * 2.0,
+                    "frames={total_frames}: near-EOF trailing marker burst truncated or replaced with silence (tail_marker_rms={tail_marker_rms:.5}, trough_rms={trough_rms:.5})"
+                );
+                assert!(
+                    final_tail_rms > trough_rms * 1.5,
+                    "frames={total_frames}: final 600-sample tail missing or padded with silence (final_tail_rms={final_tail_rms:.5}, trough_rms={trough_rms:.5})"
+                );
+            }
+
+            // Confirm the exact production filter ordering in the loudnorm-enabled branch.
+            let sample_filter =
+                build_automix_filter_complex(Some(0), Some(1), Some(2), 5.066_667, &opts);
+            assert!(
+                sample_filter.contains(
+                    "loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,asetpts=N/SR/TB,lowpass=f=16500"
+                ),
+                "loudnorm branch must reconstruct contiguous timestamps immediately after aresample=48000: {sample_filter}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn automix_loudnorm_mp4_delivery_satisfies_production_stream_contract_across_all_six_remainders()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let tmp = TempDirGuard::new("automix_pts_mp4")?;
+            let bgm_wav = tmp.path().join("bgm.wav");
+            write_diagnostic_bgm_wav(&bgm_wav, 620)?;
+
+            // <3s (121f), 3s transition (181f), all 6 remainder classes (300..=305), and longer
+            // non-divisible remainder-1 (601f).
+            for &total_frames in &[121_u32, 181, 300, 301, 302, 303, 304, 305, 601] {
+                let sfx_wav = tmp.path().join(format!("sfx_{total_frames}.wav"));
+                let ann_wav = tmp.path().join(format!("ann_{total_frames}.wav"));
+                let out_mp4 = tmp.path().join(format!("out_{total_frames}.mp4"));
+                write_diagnostic_sfx_wav(&sfx_wav, total_frames)?;
+                write_diagnostic_announcer_wav(&ann_wav, total_frames)?;
+
+                let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, out_mp4);
+                opts.bgm_path = Some(bgm_wav.clone());
+                opts.loudnorm = true;
+
+                render_and_verify_mp4_contract(total_frames, &sfx_wav, Some(&ann_wav), &opts)?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn automix_loudnorm_with_short_tail_fade_preserves_contiguous_pts_and_samples()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let tmp = TempDirGuard::new("automix_pts_fade")?;
+            let bgm_wav = tmp.path().join("bgm.wav");
+            write_diagnostic_bgm_wav(&bgm_wav, 320)?;
+
+            for &total_frames in &[301_u32, 304] {
+                let sfx_wav = tmp.path().join(format!("sfx_fade_{total_frames}.wav"));
+                let ann_wav = tmp.path().join(format!("ann_fade_{total_frames}.wav"));
+                let out_mp4 = tmp.path().join(format!("out_fade_{total_frames}.mp4"));
+                write_diagnostic_sfx_wav(&sfx_wav, total_frames)?;
+                write_diagnostic_announcer_wav(&ann_wav, total_frames)?;
+
+                let mut opts = ExportOptions::new(AspectRatio::Vertical9x16, out_mp4);
+                opts.bgm_path = Some(bgm_wav.clone());
+                opts.loudnorm = true;
+                opts.post_ko_secs = Some(2.0); // triggers 0.15 s short tail fade
+
+                let pcm = run_filtergraph_and_check(
+                    total_frames,
+                    &sfx_wav,
+                    Some(&ann_wav),
+                    Some(&bgm_wav),
+                    &opts,
+                )?;
+                let total_samples = total_frames * SAMPLES_PER_FRAME;
+                let pre_fade_rms =
+                    rms_stereo_window(&pcm, total_samples - 12_000, total_samples - 9_600)?;
+                let end_fade_rms = rms_stereo_window(&pcm, total_samples - 480, total_samples)?;
+                assert!(
+                    end_fade_rms < pre_fade_rms * 0.25,
+                    "frames={total_frames}: expected smooth tail fade attenuation (pre={pre_fade_rms:.5}, end={end_fade_rms:.5})"
+                );
+
+                render_and_verify_mp4_contract(total_frames, &sfx_wav, Some(&ann_wav), &opts)?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn unaffected_audio_paths_remain_contiguous_without_loudnorm_timestamp_override()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let tmp = TempDirGuard::new("automix_unaffected")?;
+            let bgm_wav = tmp.path().join("bgm.wav");
+            let sfx_wav = tmp.path().join("sfx_304.wav");
+            let ann_wav = tmp.path().join("ann_304.wav");
+            write_diagnostic_bgm_wav(&bgm_wav, 320)?;
+            write_diagnostic_sfx_wav(&sfx_wav, 304)?;
+            write_diagnostic_announcer_wav(&ann_wav, 304)?;
+
+            // 1) loudnorm disabled (Case B): must NOT insert asetpts=N/SR/TB and must stay clean.
+            let mut opts_no_ln = ExportOptions::new(
+                AspectRatio::Vertical9x16,
+                tmp.path().join("no_loudnorm_304.mp4"),
+            );
+            opts_no_ln.bgm_path = Some(bgm_wav.clone());
+            opts_no_ln.loudnorm = false;
+            let no_ln_filter =
+                build_automix_filter_complex(Some(1), Some(2), Some(3), 304.0 / 60.0, &opts_no_ln);
+            assert!(!no_ln_filter.contains("loudnorm"));
+            assert!(!no_ln_filter.contains("asetpts=N/SR/TB"));
+            let _ = run_filtergraph_and_check(
+                304,
+                &sfx_wav,
+                Some(&ann_wav),
+                Some(&bgm_wav),
+                &opts_no_ln,
+            )?;
+            render_and_verify_mp4_contract(304, &sfx_wav, Some(&ann_wav), &opts_no_ln)?;
+
+            // 2) Direct AAC Case A (no BGM, no announcer): must not use filter_complex and must pass.
+            let opts_case_a =
+                ExportOptions::new(AspectRatio::Vertical9x16, tmp.path().join("case_a_304.mp4"));
+            let cmd_a =
+                build_ffmpeg_command(TEST_W, TEST_H, 60, 304, Some(&sfx_wav), None, &opts_case_a);
+            assert!(
+                !cmd_a
+                    .get_args()
+                    .any(|a| a.to_string_lossy() == "-filter_complex"),
+                "Case A direct AAC path must remain unaffected"
+            );
+            render_and_verify_mp4_contract(304, &sfx_wav, None, &opts_case_a)?;
+
+            Ok(())
+        }
     }
 }
