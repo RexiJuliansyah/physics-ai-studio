@@ -2838,7 +2838,14 @@ fn draw_signature_effects(
                 );
             }
             SignatureKind::TripleSkewer => {
-                draw_sig_triple_skewer(mesh, cam, eff, primary, secondary, t_mult);
+                draw_sig_triple_skewer(
+                    mesh,
+                    cam,
+                    eff,
+                    [primary, secondary],
+                    t_mult,
+                    &snapshot.bodies,
+                );
             }
             SignatureKind::GladiatorCrescent => {
                 draw_sig_gladiator_crescent(mesh, cam, eff, primary, secondary, t_mult);
@@ -3458,98 +3465,596 @@ fn push_cyclone_needle(
     push_starfall_quad(mesh, cam, edge, edge_color, bodies);
 }
 
+struct SpearStyle {
+    origin: [f32; 2],
+    dir: [f32; 2],
+    floor: f32,
+    reach: f32,
+    thickness: f32,
+    body: LinearColor,
+    tip: LinearColor,
+}
+
 fn draw_sig_triple_skewer(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     eff: &SignatureEffectSnapshot,
-    primary: LinearColor,
-    secondary: LinearColor,
-    t_mult: f32,
+    [primary, secondary]: [LinearColor; 2],
+    thickness: f32,
+    bodies: &[BodySnapshot],
 ) {
+    if !eff.progress.is_finite()
+        || !eff.angle_rad.is_finite()
+        || !eff.radius_m.is_finite()
+        || eff.radius_m <= 0.1
+        || !eff.origin.into_iter().all(f32::is_finite)
+        || !eff.target_pos.into_iter().all(f32::is_finite)
+        || !(0.75..=1.45).contains(&thickness)
+        || !primary.into_iter().chain(secondary).all(f32::is_finite)
+    {
+        return;
+    }
+    let caster = bodies.iter().find(|body| body.id == eff.runner_id);
+    if caster.is_some_and(|body| body.eliminated || !body.position.into_iter().all(f32::is_finite))
+    {
+        return;
+    }
+    let caster_r = caster.map_or(0.55, |body| {
+        if body.body_radius.is_finite() && body.body_radius > 0.0 {
+            body.body_radius
+        } else {
+            0.55
+        }
+    });
+    let boss_pad = if caster.is_some_and(|body| body.role == FighterRole::RaidBoss) {
+        0.24
+    } else {
+        0.0
+    };
+    let progress = eff.progress.clamp(0.0, 1.0);
+    let floor = caster_r + boss_pad + 0.16;
     let (s, c) = eff.angle_rad.sin_cos();
-    let perp = [-s, c];
+    let style = SpearStyle {
+        origin: caster.map_or(eff.origin, |body| body.position),
+        dir: [c, s],
+        floor,
+        reach: eff.radius_m.clamp(floor + 0.45, 5.4),
+        thickness,
+        body: iaido_tint(ARENA_IRON_BASE, primary, 0.62),
+        tip: iaido_tint(IMPACT_FLASH_IVORY, secondary, 0.20),
+    };
+
     match eff.phase {
-        SignaturePhase::Telegraph => {
-            // Crisp spear aim guide telegraph.
-            let tip = [
-                eff.origin[0] + c * eff.radius_m * 0.9,
-                eff.origin[1] + s * eff.radius_m * 0.9,
-            ];
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                tip,
-                0.08 * t_mult,
-                with_alpha(primary, 0.30 + 0.35 * eff.progress),
-            );
-        }
+        SignaturePhase::Telegraph => draw_spear_telegraph(mesh, cam, &style, progress, bodies),
         SignaturePhase::Active if eff.step_index == 0 => {
-            // Dash speed streak from origin to current position.
-            mesh.push_world_segment(
+            draw_spear_dash(mesh, cam, eff, &style, progress, bodies);
+        }
+        SignaturePhase::Active => {
+            draw_spear_thrust(mesh, cam, &style, progress, eff.step_index, bodies);
+        }
+        SignaturePhase::Detonate => draw_spear_detonate(mesh, cam, &style, progress, bodies),
+    }
+}
+
+fn draw_spear_telegraph(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    style: &SpearStyle,
+    progress: f32,
+    bodies: &[BodySnapshot],
+) {
+    let alpha = 0.40 + 0.48 * progress;
+    let end_d = (style.reach * (0.48 + 0.44 * progress)).max(style.floor + 0.35);
+    let half_w = (0.055 + 0.025 * progress) * style.thickness;
+    push_spear_lance(
+        mesh,
+        cam,
+        style.origin,
+        style.dir,
+        [style.floor, end_d + 0.07 * style.thickness],
+        [half_w + 0.035 * style.thickness, 0.0],
+        with_alpha(ARENA_INK_OUTLINE, 0.72 * alpha),
+        bodies,
+    );
+    push_spear_lance(
+        mesh,
+        cam,
+        style.origin,
+        style.dir,
+        [style.floor, end_d],
+        [half_w, 0.0],
+        with_alpha(style.body, 0.80 * alpha),
+        bodies,
+    );
+    push_spear_lance(
+        mesh,
+        cam,
+        style.origin,
+        style.dir,
+        [style.floor + (end_d - style.floor) * 0.35, end_d],
+        [half_w * 0.42, 0.0],
+        with_alpha(style.tip, 0.88 * alpha),
+        bodies,
+    );
+}
+
+fn draw_spear_dash(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    style: &SpearStyle,
+    progress: f32,
+    bodies: &[BodySnapshot],
+) {
+    let dx = eff.target_pos[0] - eff.origin[0];
+    let dy = eff.target_pos[1] - eff.origin[1];
+    let dist = dx.hypot(dy);
+    if !dist.is_finite() || dist < 0.12 {
+        return;
+    }
+    let dash_dir = [dx / dist, dy / dist];
+    let alpha = 0.78 * (1.0 - 0.30 * progress);
+    let half_w = 0.095 * style.thickness;
+    push_spear_lance(
+        mesh,
+        cam,
+        eff.origin,
+        dash_dir,
+        [0.0, dist],
+        [half_w + 0.04 * style.thickness, half_w * 0.25],
+        with_alpha(ARENA_INK_OUTLINE, 0.68 * alpha),
+        bodies,
+    );
+    push_spear_lance(
+        mesh,
+        cam,
+        eff.origin,
+        dash_dir,
+        [0.0, dist],
+        [half_w, half_w * 0.16],
+        with_alpha(style.body, 0.78 * alpha),
+        bodies,
+    );
+    push_spear_lance(
+        mesh,
+        cam,
+        eff.origin,
+        dash_dir,
+        [dist * 0.20, dist],
+        [half_w * 0.42, 0.0],
+        with_alpha(style.tip, 0.88 * alpha),
+        bodies,
+    );
+}
+
+fn draw_spear_thrust(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    style: &SpearStyle,
+    progress: f32,
+    step_index: u8,
+    bodies: &[BodySnapshot],
+) {
+    // Fast 4-6 frame fade per thrust leaves crisp quiet gaps between steps 1, 2, and 3.
+    let pulse = (1.0 - progress * 1.45).max(0.0);
+    if pulse <= 0.01 {
+        return;
+    }
+    let thrust_boost = if step_index >= 3 { 1.24 } else { 1.0 };
+    let end_d = (style.reach * (0.86 + 0.14 * (1.0 - pulse))).max(style.floor + 0.45);
+    let base_w = 0.135 * style.thickness * thrust_boost * (0.65 + 0.35 * pulse);
+    push_spear_lance(
+        mesh,
+        cam,
+        style.origin,
+        style.dir,
+        [style.floor, end_d + 0.08 * style.thickness],
+        [base_w + 0.045 * style.thickness, 0.0],
+        with_alpha(ARENA_INK_OUTLINE, 0.80 * pulse),
+        bodies,
+    );
+    push_spear_lance(
+        mesh,
+        cam,
+        style.origin,
+        style.dir,
+        [style.floor, end_d],
+        [base_w, 0.0],
+        with_alpha(style.body, 0.88 * pulse),
+        bodies,
+    );
+    push_spear_lance(
+        mesh,
+        cam,
+        style.origin,
+        style.dir,
+        [style.floor + (end_d - style.floor) * 0.18, end_d],
+        [base_w * 0.44, 0.0],
+        with_alpha(style.tip, 0.94 * pulse),
+        bodies,
+    );
+    if style.thickness >= 1.0 {
+        let perp = [-style.dir[1], style.dir[0]];
+        let fleck_start = style.floor + (end_d - style.floor) * (0.42 + 0.18 * progress);
+        let fleck_len = (0.34 + 0.08 * thrust_boost) * style.thickness;
+        for side in [-1.0_f32, 1.0_f32] {
+            let lat = side * (base_w + 0.14 * style.thickness);
+            let fleck_origin = [
+                style.origin[0] + perp[0] * lat,
+                style.origin[1] + perp[1] * lat,
+            ];
+            push_spear_lance(
+                mesh,
                 cam,
-                eff.origin,
-                eff.target_pos,
-                0.18 * t_mult,
-                with_alpha(primary, 0.55),
-            );
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                eff.target_pos,
-                0.08 * t_mult,
-                with_alpha(IMPACT_FLASH_IVORY, 0.75),
+                fleck_origin,
+                style.dir,
+                [fleck_start, (fleck_start + fleck_len).min(end_d)],
+                [0.028 * style.thickness * thrust_boost, 0.0],
+                with_alpha(style.tip, 0.72 * pulse),
+                bodies,
             );
         }
-        SignaturePhase::Active | SignaturePhase::Detonate => {
-            // Sharp elongated thrust cone (`step_index` 1..=3) that flashes and quickly fades.
-            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
-            let thrust_boost = if eff.step_index >= 3 { 1.18 } else { 1.0 };
-            let reach = eff.radius_m * thrust_boost * (0.72 + 0.28 * (1.0 - fade * 0.5));
-            let base_w = 0.22 * t_mult * thrust_boost;
-            let start = [eff.origin[0] + c * 0.55, eff.origin[1] + s * 0.55];
-            let tip = [eff.origin[0] + c * reach, eff.origin[1] + s * reach];
-            let ink_w = base_w + 0.055 * t_mult;
-            let ink_poly = [
-                [start[0] + perp[0] * ink_w, start[1] + perp[1] * ink_w],
-                [tip[0] + c * 0.09, tip[1] + s * 0.09],
-                [start[0] - perp[0] * ink_w, start[1] - perp[1] * ink_w],
-            ];
-            let fill_poly = [
-                [start[0] + perp[0] * base_w, start[1] + perp[1] * base_w],
-                tip,
-                [start[0] - perp[0] * base_w, start[1] - perp[1] * base_w],
-            ];
-            let core_w = base_w * 0.45;
-            let core_poly = [
-                [start[0] + perp[0] * core_w, start[1] + perp[1] * core_w],
-                tip,
-                [start[0] - perp[0] * core_w, start[1] - perp[1] * core_w],
-            ];
-            let mid = [
-                f32::midpoint(start[0], tip[0]),
-                f32::midpoint(start[1], tip[1]),
-            ];
-            mesh.push_world_convex_polygon(
-                cam,
-                mid,
-                &ink_poly,
-                with_alpha(ARENA_INK_OUTLINE, 0.72 * fade),
-            );
-            mesh.push_world_convex_polygon(cam, mid, &fill_poly, with_alpha(primary, 0.80 * fade));
-            mesh.push_world_convex_polygon(
-                cam,
-                mid,
-                &core_poly,
-                with_alpha(IMPACT_FLASH_IVORY, 0.88 * fade),
-            );
-            // Small quick dust ring near thrust tip.
-            mesh.push_world_circle(
-                cam,
-                tip,
-                (0.18 + 0.16 * eff.progress) * t_mult,
-                10,
-                with_alpha(secondary, 0.45 * fade),
-            );
+    }
+}
+
+fn draw_spear_detonate(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    style: &SpearStyle,
+    progress: f32,
+    bodies: &[BodySnapshot],
+) {
+    // Clean longitudinal retraction along the spear axis (no radial ring or dust dot).
+    let fade = (1.0 - progress).powi(2);
+    if fade <= 0.01 {
+        return;
+    }
+    let end_d = (style.floor + (style.reach - style.floor) * (1.0 - 0.58 * progress))
+        .max(style.floor + 0.18);
+    let half_w = 0.070 * style.thickness * fade.sqrt();
+    push_spear_lance(
+        mesh,
+        cam,
+        style.origin,
+        style.dir,
+        [style.floor, end_d],
+        [half_w + 0.028 * style.thickness, 0.0],
+        with_alpha(ARENA_INK_OUTLINE, 0.65 * fade),
+        bodies,
+    );
+    push_spear_lance(
+        mesh,
+        cam,
+        style.origin,
+        style.dir,
+        [style.floor, end_d],
+        [half_w, 0.0],
+        with_alpha(style.body, 0.72 * fade),
+        bodies,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_spear_lance(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    origin: [f32; 2],
+    dir: [f32; 2],
+    [start_d, end_d]: [f32; 2],
+    [start_w, end_w]: [f32; 2],
+    color: LinearColor,
+    bodies: &[BodySnapshot],
+) {
+    const SEGMENTS: u8 = 8;
+    if !(end_d > start_d && start_w.max(end_w) > 0.002) {
+        return;
+    }
+    let perp = [-dir[1], dir[0]];
+    let pair = |index: u8| {
+        let t = f32::from(index) / f32::from(SEGMENTS);
+        let d = start_d + (end_d - start_d) * t;
+        let w = (start_w + (end_w - start_w) * t).max(0.0);
+        let cx = origin[0] + dir[0] * d;
+        let cy = origin[1] + dir[1] * d;
+        [
+            [cx + perp[0] * w, cy + perp[1] * w],
+            [cx - perp[0] * w, cy - perp[1] * w],
+        ]
+    };
+    let mut last = pair(0);
+    for index in 1..=SEGMENTS {
+        let next = pair(index);
+        let quad = [last[0], last[1], next[1], next[0]];
+        if seismic_clear(&quad, bodies) {
+            let pts = quad.map(|p| cam.world_to_ndc(p));
+            let area = (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1])
+                - (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[0][0]);
+            if area.is_finite() && area.abs() > 1e-10 {
+                let [a, b, c, d] = pts.map(|p| mesh.push_ndc_vertex(p, color));
+                mesh.push_triangle(a, b, c);
+                mesh.push_triangle(a, c, d);
+            }
+        }
+        last = next;
+    }
+}
+
+#[cfg(test)]
+mod spear_geometry_tests {
+    use super::*;
+    use crate::mesh::VERTEX_STRIDE_BYTES;
+    use sim_core::{CompiledMatch, SimulationWorld, build_duel_match};
+
+    fn effect(
+        phase: SignaturePhase,
+        progress: f32,
+        step_index: u8,
+        origin: [f32; 2],
+        target_pos: [f32; 2],
+    ) -> SignatureEffectSnapshot {
+        SignatureEffectSnapshot {
+            runner_id: "primal_spear".into(),
+            kind: SignatureKind::TripleSkewer,
+            phase,
+            progress,
+            origin,
+            target_pos,
+            angle_rad: 0.0,
+            radius_m: 3.1,
+            step_index,
+            empowered: false,
+        }
+    }
+
+    fn camera() -> Camera2D {
+        Camera2D::screen_only(crate::RenderConfig::new(crate::AspectRatio::Widescreen16x9))
+    }
+
+    fn render_with(
+        eff: SignatureEffectSnapshot,
+        role: FighterRole,
+        eliminated: bool,
+        enemy_pos: Option<[f32; 2]>,
+    ) -> MeshBuilder {
+        let mut config = build_duel_match(48_209, "primal_spear", "aegis_shield").unwrap();
+        for c in &mut config.contestants {
+            if c.id == "primal_spear" {
+                c.role = role;
+            } else if role == FighterRole::Raider {
+                c.role = FighterRole::RaidBoss;
+            }
+        }
+        let compiled = CompiledMatch::try_new(&config).unwrap();
+        let mut snapshot = SimulationWorld::from_compiled(&compiled, 48_209)
+            .unwrap()
+            .snapshot();
+        if let Some(caster) = snapshot.bodies.iter_mut().find(|b| b.id == "primal_spear") {
+            caster.position = [0.0, 0.0];
+            caster.role = role;
+            caster.eliminated = eliminated;
+        }
+        if let Some(pos) = enemy_pos {
+            if let Some(enemy) = snapshot.bodies.iter_mut().find(|b| b.id != "primal_spear") {
+                enemy.position = pos;
+                enemy.eliminated = false;
+            }
+        } else {
+            snapshot.bodies.retain(|b| b.id == "primal_spear");
+        }
+        snapshot.signature_effects = vec![eff];
+        let mut mesh = MeshBuilder::default();
+        build_scene_mesh_selected(
+            &mut mesh,
+            camera(),
+            &config.arena,
+            &config.contestants,
+            &snapshot,
+            &FxState::default(),
+            RenderTheme::Colosseum,
+            None,
+            None,
+            Some(&PreviewSelection {
+                runner_id: "primal_spear",
+                context_runner_id: None,
+                mode: DiagnosticLayerMode::OverlayOnly,
+                draw_signature: true,
+                owner_projectiles: false,
+                global_fx: false,
+            }),
+        );
+        mesh
+    }
+
+    fn triangles(mesh: &MeshBuilder) -> Vec<[[f32; 2]; 3]> {
+        let cam = camera();
+        let vertices: Vec<_> = mesh
+            .vertex_bytes()
+            .as_chunks::<VERTEX_STRIDE_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| {
+                assert!(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|num| f32::from_le_bytes(*num).is_finite())
+                );
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()) * cam.width_px / 80.0,
+                    f32::from_le_bytes(bytes[4..8].try_into().unwrap()) * cam.height_px / 80.0,
+                ]
+            })
+            .collect();
+        mesh.index_bytes()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|bytes| {
+                std::array::from_fn(|i| {
+                    vertices
+                        [u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize]
+                })
+            })
+            .collect()
+    }
+
+    fn max_abs_y(tris: &[[[f32; 2]; 3]]) -> f32 {
+        tris.iter()
+            .flatten()
+            .map(|p| p[1].abs())
+            .fold(0.0_f32, f32::max)
+    }
+
+    #[test]
+    fn spear_rejects_degenerate_eliminated_and_completed_detonate() {
+        for bad in [
+            SignatureEffectSnapshot {
+                progress: f32::NAN,
+                ..effect(SignaturePhase::Active, 0.2, 1, [0.0, 0.0], [3.1, 0.0])
+            },
+            SignatureEffectSnapshot {
+                angle_rad: f32::INFINITY,
+                ..effect(SignaturePhase::Active, 0.2, 1, [0.0, 0.0], [3.1, 0.0])
+            },
+            SignatureEffectSnapshot {
+                radius_m: 0.05,
+                ..effect(SignaturePhase::Active, 0.2, 1, [0.0, 0.0], [3.1, 0.0])
+            },
+            SignatureEffectSnapshot {
+                origin: [f32::NAN, 0.0],
+                ..effect(SignaturePhase::Telegraph, 0.4, 0, [0.0, 0.0], [3.1, 0.0])
+            },
+            effect(SignaturePhase::Detonate, 1.0, 3, [0.0, 0.0], [3.1, 0.0]),
+        ] {
+            let mesh = render_with(bad, FighterRole::Normal, false, None);
+            assert_eq!(mesh.vertex_bytes(), [] as [u8; 0]);
+        }
+        let elim = render_with(
+            effect(SignaturePhase::Active, 0.2, 1, [0.0, 0.0], [3.1, 0.0]),
+            FighterRole::Normal,
+            true,
+            None,
+        );
+        assert_eq!(elim.vertex_bytes(), [] as [u8; 0]);
+    }
+
+    #[test]
+    fn spear_telegraph_and_dash_are_directional_bounded_and_clear_caster() {
+        let tele = triangles(&render_with(
+            effect(SignaturePhase::Telegraph, 0.6, 0, [0.0, 0.0], [3.0, 0.0]),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        assert_ne!(tele, [] as [[[f32; 2]; 3]; 0]);
+        for tri in &tele {
+            for p in tri {
+                assert!(p[0] > 0.60, "telegraph must clear caster body: {p:?}");
+            }
+        }
+
+        let dash_none = render_with(
+            effect(SignaturePhase::Active, 0.5, 0, [0.0, 0.0], [0.02, 0.0]),
+            FighterRole::Normal,
+            false,
+            None,
+        );
+        assert_eq!(dash_none.vertex_bytes(), [] as [u8; 0]);
+
+        let dash = triangles(&render_with(
+            effect(SignaturePhase::Active, 0.5, 0, [-2.4, 0.0], [0.0, 0.0]),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        assert_ne!(dash, [] as [[[f32; 2]; 3]; 0]);
+        for tri in &dash {
+            for p in tri {
+                assert!(
+                    p[0].hypot(p[1]) > 0.60,
+                    "dash streak must clear caster body: {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spear_three_thrusts_have_quiet_gaps_stronger_third_and_raider_simplification() {
+        let t1_early = triangles(&render_with(
+            effect(SignaturePhase::Active, 0.1, 1, [0.0, 0.0], [3.1, 0.0]),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        let t3_early = triangles(&render_with(
+            effect(SignaturePhase::Active, 0.1, 3, [0.0, 0.0], [3.1, 0.0]),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        assert_ne!(t1_early, [] as [[[f32; 2]; 3]; 0]);
+        assert_ne!(t3_early, [] as [[[f32; 2]; 3]; 0]);
+        assert!(
+            max_abs_y(&t3_early) > max_abs_y(&t1_early) * 1.12,
+            "third thrust should carry stronger edge weight: t1={}, t3={}",
+            max_abs_y(&t1_early),
+            max_abs_y(&t3_early)
+        );
+
+        let gap = render_with(
+            effect(SignaturePhase::Active, 0.78, 1, [0.0, 0.0], [3.1, 0.0]),
+            FighterRole::Normal,
+            false,
+            None,
+        );
+        assert_eq!(
+            gap.vertex_bytes(),
+            [] as [u8; 0],
+            "thrust pulse must fade fast to leave quiet gaps between thrusts"
+        );
+
+        let raider_tris = triangles(&render_with(
+            effect(SignaturePhase::Active, 0.1, 2, [0.0, 0.0], [3.1, 0.0]),
+            FighterRole::Raider,
+            false,
+            None,
+        ));
+        assert_ne!(raider_tris, [] as [[[f32; 2]; 3]; 0]);
+        assert!(
+            raider_tris.len() < t1_early.len(),
+            "raider should omit decorative air flecks: raider={}, normal={}",
+            raider_tris.len(),
+            t1_early.len()
+        );
+    }
+
+    #[test]
+    fn spear_thrust_clears_enemy_and_boss_crown_and_repeats_on_hold() {
+        let eff = effect(SignaturePhase::Active, 0.15, 2, [0.0, 0.0], [3.1, 0.0]);
+        let a = render_with(eff.clone(), FighterRole::Normal, false, None);
+        let b = render_with(eff.clone(), FighterRole::Normal, false, None);
+        assert_eq!(a.vertex_bytes(), b.vertex_bytes());
+
+        let enemy_pos = [2.2, 0.0];
+        let guarded = triangles(&render_with(
+            eff,
+            FighterRole::RaidBoss,
+            false,
+            Some(enemy_pos),
+        ));
+        assert_ne!(guarded, [] as [[[f32; 2]; 3]; 0]);
+        for tri in &guarded {
+            for p in tri {
+                assert!(
+                    (p[0] - enemy_pos[0]).hypot(p[1] - enemy_pos[1]) > 0.60,
+                    "spear thrust must clear enemy body: {p:?}"
+                );
+                assert!(
+                    p[0].hypot(p[1]) > 0.85,
+                    "spear thrust must clear boss body + crown: {p:?}"
+                );
+            }
         }
     }
 }
