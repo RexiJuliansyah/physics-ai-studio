@@ -116,6 +116,8 @@ pub enum SfxKind {
     CycloneVolley,
     /// Aegis Shield Signature activation with a damped metallic shield seat and plate latch.
     AegisBastionNova,
+    /// Primal Spear Signature activation with lean aerodynamic draw tension and tip friction.
+    TripleSkewer,
 }
 
 impl SfxKind {
@@ -140,13 +142,14 @@ impl SfxKind {
     ];
 
     /// Weapon-specific Signature Ultimate procedural recipes (exposed via explicit slug).
-    pub const SIGNATURE_RECIPES: [Self; 6] = [
+    pub const SIGNATURE_RECIPES: [Self; 7] = [
         Self::GuillotineRampage,
         Self::IaidoFlashCut,
         Self::SeismicCleave,
         Self::StarfallRicochet,
         Self::CycloneVolley,
         Self::AegisBastionNova,
+        Self::TripleSkewer,
     ];
 
     /// Rendered voice length in milliseconds (includes the decay tail).
@@ -161,6 +164,7 @@ impl SfxKind {
             Self::ImpactPunch => 48,
             Self::BowRelease => 110,
             Self::MagicCast => 75,
+            Self::TripleSkewer => 70,
             Self::CycloneVolley => 85,
             Self::StarfallRicochet => 105,
             Self::AegisBastionNova => 115,
@@ -217,6 +221,7 @@ impl SfxKind {
             Self::StarfallRicochet => "StarfallRicochet",
             Self::CycloneVolley => "CycloneVolley",
             Self::AegisBastionNova => "AegisBastionNova",
+            Self::TripleSkewer => "TripleSkewer",
             Self::KoFinish => "KoFinish",
             Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
@@ -244,6 +249,7 @@ impl SfxKind {
             Self::StarfallRicochet => "starfall-ricochet",
             Self::CycloneVolley => "cyclone-volley",
             Self::AegisBastionNova => "aegis-bastion-nova",
+            Self::TripleSkewer => "triple-skewer",
             Self::KoFinish => "ko-finish",
             Self::MiniKo => "mini-ko",
             Self::WallTap => "wall-tap",
@@ -272,6 +278,7 @@ impl SfxKind {
             "starfall-ricochet" | "starfallricochet" => Some(Self::StarfallRicochet),
             "cyclone-volley" | "cyclonevolley" => Some(Self::CycloneVolley),
             "aegis-bastion-nova" | "aegisbastionnova" => Some(Self::AegisBastionNova),
+            "triple-skewer" | "tripleskewer" => Some(Self::TripleSkewer),
             "ko-finish" | "kofinish" => Some(Self::KoFinish),
             "mini-ko" | "miniko" => Some(Self::MiniKo),
             "wall-tap" | "walltap" => Some(Self::WallTap),
@@ -605,6 +612,7 @@ fn synthesize_inner(
         SfxKind::StarfallRicochet => starfall_ricochet(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::CycloneVolley => cyclone_volley(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::AegisBastionNova => aegis_bastion_nova(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::TripleSkewer => triple_skewer(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
         SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
@@ -1427,6 +1435,82 @@ fn aegis_bastion_nova(
 
             record_components(&mut tap, &[shield_seat, bastion_lock, plate_air]);
             shield_seat + bastion_lock + plate_air
+        })
+        .collect()
+}
+
+fn triple_skewer(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
+    // Primal Spear Signature activation (70 ms / 3,360 samples): short restrained tension cue
+    // preserving the three mechanical thrust timings without adding extra phase audio.
+    const MODES: [(f32, f32, f32); 2] = [(620.0, 0.34, 0.052), (985.0, 0.24, 0.040)];
+    const TIP_DURATION: f32 = 0.018;
+
+    let modes = MODES.map(|(frequency, level, duration)| {
+        (
+            frequency * pitch * rng.next_bipolar().mul_add(0.005, 1.0),
+            level,
+            duration,
+            rng.next_unit() * TAU,
+        )
+    });
+    let point_hz = 1_920.0 * pitch * rng.next_bipolar().mul_add(0.005, 1.0);
+    let mut air_sweep = Biquad::bandpass((720.0 * pitch).clamp(380.0, 3_200.0), 1.9);
+    let mut air_highpass = Biquad::highpass((580.0 * pitch).clamp(300.0, 2_400.0), 0.707);
+    let mut air_lowpass = Biquad::lowpass((2_800.0 * pitch).clamp(1_400.0, 7_600.0), 0.707);
+    let tip_lo = (1_480.0 * pitch).clamp(700.0, 4_800.0);
+    let tip_hi = (2_350.0 * pitch).clamp(tip_lo + 250.0, 7_800.0);
+    let mut tip_band = Biquad::band(tip_lo, tip_hi);
+
+    let tension_gain = intensity.mul_add(0.14, 1.0);
+    let tip_gain = intensity.mul_add(0.16, 1.0);
+
+    push_component_samples(
+        &mut tap,
+        &["spear_tension", "tip_friction", "shaft_reed"],
+        n,
+    );
+
+    (0..n)
+        .map(|index| {
+            let t = time_at(index);
+            if index % 16 == 0 {
+                let center = (glide(t, 720.0, 1_380.0, 0.056) * pitch).clamp(400.0, 5_600.0);
+                air_sweep.retune_bandpass(center, 1.9);
+            }
+            let spear_tension = air_lowpass
+                .process(air_highpass.process(air_sweep.process(rng.next_bipolar())))
+                * attack(t, 0.006)
+                * decay((t - 0.006).max(0.0), 0.048)
+                * 1.35
+                * tension_gain;
+
+            let tip_friction = if t < TIP_DURATION {
+                (tip_band.process(rng.next_bipolar()) * 1.15 + (TAU * point_hz * t).sin() * 0.20)
+                    * attack(t, 0.0015)
+                    * decay(t, TIP_DURATION)
+                    * tip_gain
+            } else {
+                0.0
+            };
+
+            let shaft_reed = modes
+                .iter()
+                .map(|&(frequency, level, duration, phase)| {
+                    (TAU * frequency * t + phase).sin()
+                        * level
+                        * decay((t - 0.004).max(0.0), duration)
+                })
+                .sum::<f32>()
+                * attack(t, 0.004);
+
+            record_components(&mut tap, &[spear_tension, tip_friction, shaft_reed]);
+            spear_tension + tip_friction + shaft_reed
         })
         .collect()
 }

@@ -291,6 +291,7 @@ impl AudioTrack {
                 ("arcane_wand", WeaponArchetype::Wand) => Some(SfxKind::StarfallRicochet),
                 ("titan_bow", WeaponArchetype::Bow) => Some(SfxKind::CycloneVolley),
                 ("aegis_shield", WeaponArchetype::Shield) => Some(SfxKind::AegisBastionNova),
+                ("primal_spear", WeaponArchetype::Spear) => Some(SfxKind::TripleSkewer),
                 _ => None,
             };
             if let Some(recipe) = recipe {
