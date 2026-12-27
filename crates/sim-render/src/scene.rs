@@ -2826,79 +2826,36 @@ fn draw_signature_effects(
             (base_pal.ring, base_pal.highlight)
         };
 
+        let colors = [primary, secondary];
         match eff.kind {
             SignatureKind::CycloneVolley => {
-                draw_sig_cyclone_volley(
-                    mesh,
-                    cam,
-                    eff,
-                    [primary, secondary],
-                    t_mult,
-                    &snapshot.bodies,
-                );
+                draw_sig_cyclone_volley(mesh, cam, eff, colors, t_mult, &snapshot.bodies);
             }
             SignatureKind::TripleSkewer => {
-                draw_sig_triple_skewer(
-                    mesh,
-                    cam,
-                    eff,
-                    [primary, secondary],
-                    t_mult,
-                    &snapshot.bodies,
-                );
+                draw_sig_triple_skewer(mesh, cam, eff, colors, t_mult, &snapshot.bodies);
             }
             SignatureKind::GladiatorCrescent => {
-                draw_sig_gladiator_crescent(mesh, cam, eff, primary, secondary, t_mult);
+                draw_sig_gladiator_crescent(mesh, cam, eff, colors, t_mult, &snapshot.bodies);
             }
-            SignatureKind::IaidoFlashCut => {
-                draw_sig_iaido_flash_cut(
-                    mesh,
-                    cam,
-                    eff,
-                    [primary, secondary],
-                    t_mult,
-                    (&snapshot.bodies, fx, contestant_map),
-                );
-            }
+            SignatureKind::IaidoFlashCut => draw_sig_iaido_flash_cut(
+                mesh,
+                cam,
+                eff,
+                colors,
+                t_mult,
+                (&snapshot.bodies, fx, contestant_map),
+            ),
             SignatureKind::SeismicCleave => {
-                draw_sig_seismic_cleave(
-                    mesh,
-                    cam,
-                    eff,
-                    [primary, secondary],
-                    t_mult,
-                    &snapshot.bodies,
-                );
+                draw_sig_seismic_cleave(mesh, cam, eff, colors, t_mult, &snapshot.bodies);
             }
             SignatureKind::AegisBastionNova => {
-                draw_sig_aegis_bastion_nova(
-                    mesh,
-                    cam,
-                    eff,
-                    [primary, secondary],
-                    t_mult,
-                    &snapshot.bodies,
-                );
+                draw_sig_aegis_bastion_nova(mesh, cam, eff, colors, t_mult, &snapshot.bodies);
             }
             SignatureKind::StarfallRicochet => {
-                draw_sig_starfall_ricochet(
-                    mesh,
-                    cam,
-                    eff,
-                    [primary, secondary],
-                    t_mult,
-                    &snapshot.bodies,
-                );
+                draw_sig_starfall_ricochet(mesh, cam, eff, colors, t_mult, &snapshot.bodies);
             }
             SignatureKind::GuillotineRampage => {
-                draw_sig_guillotine_rampage(
-                    mesh,
-                    cam,
-                    eff,
-                    [primary, secondary],
-                    t_mult,
-                    &snapshot.bodies,
-                );
+                draw_sig_guillotine_rampage(mesh, cam, eff, colors, t_mult, &snapshot.bodies);
             }
         }
     }
@@ -4059,56 +4016,450 @@ mod spear_geometry_tests {
     }
 }
 
+fn gladius_phase_params(
+    eff: &SignatureEffectSnapshot,
+    base_r: f32,
+    floor: f32,
+    thickness: f32,
+) -> Option<(f32, f32, f32, f32, bool)> {
+    let progress = eff.progress.clamp(0.0, 1.0);
+    match eff.phase {
+        SignaturePhase::Telegraph => Some((
+            (base_r * (0.90 + 0.10 * progress)).max(floor + 0.26),
+            0.62 + 0.26 * progress,
+            (0.14 + 0.06 * progress) * thickness,
+            0.46 + 0.44 * progress,
+            false,
+        )),
+        SignaturePhase::Active => {
+            let step = f32::from(eff.step_index.min(2));
+            let step_boost = match eff.step_index {
+                0 => 0.0,
+                1 => 0.10,
+                _ => 0.18,
+            };
+            Some((
+                (base_r + step_boost * thickness).max(floor + 0.30),
+                1.02 + 0.12 * step,
+                (0.22 + 0.03 * step) * thickness,
+                0.90,
+                thickness >= 1.0,
+            ))
+        }
+        SignaturePhase::Detonate => {
+            let fade = (1.0 - progress).powi(2);
+            (fade > 0.01).then(|| {
+                (
+                    (base_r * (1.04 - 0.14 * progress)).max(floor + 0.20),
+                    0.95 * (1.0 - 0.35 * progress),
+                    0.15 * thickness * fade.sqrt(),
+                    0.82 * fade,
+                    false,
+                )
+            })
+        }
+    }
+}
+
 fn draw_sig_gladiator_crescent(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     eff: &SignatureEffectSnapshot,
-    primary: LinearColor,
-    secondary: LinearColor,
-    t_mult: f32,
+    [primary, secondary]: [LinearColor; 2],
+    thickness: f32,
+    bodies: &[BodySnapshot],
 ) {
-    let r = eff.radius_m.clamp(1.0, 2.8);
-    let fade = if eff.phase == SignaturePhase::Detonate {
-        (1.0 - eff.progress).clamp(0.0, 1.0)
+    if !eff.progress.is_finite()
+        || !eff.angle_rad.is_finite()
+        || !eff.radius_m.is_finite()
+        || eff.radius_m <= 0.1
+        || !eff.origin.into_iter().all(f32::is_finite)
+        || !(0.75..=1.45).contains(&thickness)
+        || !primary.into_iter().chain(secondary).all(f32::is_finite)
+    {
+        return;
+    }
+    let caster = bodies.iter().find(|body| body.id == eff.runner_id);
+    if caster.is_some_and(|body| body.eliminated || !body.position.into_iter().all(f32::is_finite))
+    {
+        return;
+    }
+    let caster_r = caster.map_or(0.55, |body| {
+        if body.body_radius.is_finite() && body.body_radius > 0.0 {
+            body.body_radius
+        } else {
+            0.55
+        }
+    });
+    let boss_pad = if caster.is_some_and(|body| body.role == FighterRole::RaidBoss) {
+        0.24
     } else {
-        0.85
+        0.0
     };
-    let span = if eff.phase == SignaturePhase::Telegraph {
-        0.55
-    } else {
-        1.15
+    let floor = caster_r + boss_pad + 0.16;
+    let base_r = eff.radius_m.clamp(floor + 0.35, 2.8);
+    let Some((radius, span, width, alpha, emit_flecks)) =
+        gladius_phase_params(eff, base_r, floor, thickness)
+    else {
+        return;
     };
-    let band = 0.14 * t_mult;
-    mesh.push_world_arc_ring(
+    let center = caster.map_or(eff.origin, |body| body.position);
+    let bronze_body = iaido_tint(ARENA_IRON_BASE, primary, 0.54);
+    let ivory_rim = iaido_tint(IMPACT_FLASH_IVORY, secondary, 0.28);
+    let ink = 0.048 * thickness;
+    push_gladius_crescent(
+        mesh,
         cam,
-        eff.origin,
-        (r - band - 0.04).max(0.2),
-        r + 0.04,
-        eff.angle_rad - span,
-        eff.angle_rad + span,
-        14,
-        with_alpha(ARENA_INK_OUTLINE, 0.60 * fade),
+        center,
+        [eff.angle_rad - span - 0.04, eff.angle_rad + span + 0.04],
+        [radius + ink, width + ink * 1.9, floor],
+        with_alpha(ARENA_INK_OUTLINE, 0.80 * alpha),
+        bodies,
     );
-    mesh.push_world_arc_ring(
+    push_gladius_crescent(
+        mesh,
         cam,
-        eff.origin,
-        (r - band).max(0.2),
-        r,
-        eff.angle_rad - span,
-        eff.angle_rad + span,
-        14,
-        with_alpha(primary, 0.72 * fade),
+        center,
+        [eff.angle_rad - span, eff.angle_rad + span],
+        [radius, width, floor],
+        with_alpha(bronze_body, 0.88 * alpha),
+        bodies,
     );
-    mesh.push_world_arc_ring(
+    push_gladius_crescent(
+        mesh,
         cam,
-        eff.origin,
-        (r - band * 0.4).max(0.2),
-        r,
-        eff.angle_rad - span * 0.7,
-        eff.angle_rad + span * 0.7,
-        10,
-        with_alpha(secondary, 0.78 * fade),
+        center,
+        [eff.angle_rad - span * 0.82, eff.angle_rad + span * 0.82],
+        [radius, width * 0.34, floor],
+        with_alpha(ivory_rim, 0.92 * alpha),
+        bodies,
     );
+    if emit_flecks {
+        push_gladius_flecks(
+            mesh,
+            cam,
+            center,
+            eff.angle_rad,
+            [radius + 0.06 * thickness, span, thickness],
+            with_alpha(ivory_rim, 0.78 * alpha),
+            bodies,
+        );
+    }
+}
+
+fn push_gladius_crescent(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    [start, end]: [f32; 2],
+    [outer_r, max_width, floor]: [f32; 3],
+    color: LinearColor,
+    bodies: &[BodySnapshot],
+) {
+    const SEGMENTS: u8 = 16;
+    if !(end > start && outer_r > floor && max_width > 0.005) {
+        return;
+    }
+    let slice = |index: u8| {
+        let t = f32::from(index) / f32::from(SEGMENTS);
+        let angle = start + (end - start) * t;
+        // Opposed inner/outer curves converge cleanly to pointed tips at t=0 and t=1.
+        let taper = (PI * t).sin();
+        let w = max_width * taper;
+        let r_out = outer_r - max_width * 0.14 * (1.0 - taper);
+        let r_in = (r_out - w).max(floor);
+        [
+            seismic_point(center, angle, r_in),
+            seismic_point(center, angle, r_out),
+        ]
+    };
+    let mut last = slice(0);
+    for index in 1..=SEGMENTS {
+        let next = slice(index);
+        let quad = [last[0], last[1], next[1], next[0]];
+        if seismic_clear(&quad, bodies) {
+            let pts = quad.map(|p| cam.world_to_ndc(p));
+            let area = (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1])
+                - (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[0][0]);
+            if area.is_finite() && area.abs() > 1e-10 {
+                let [a, b, c, d] = pts.map(|p| mesh.push_ndc_vertex(p, color));
+                mesh.push_triangle(a, b, c);
+                mesh.push_triangle(a, c, d);
+            }
+        }
+        last = next;
+    }
+}
+
+fn push_gladius_flecks(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    aim: f32,
+    [radius, span, thickness]: [f32; 3],
+    color: LinearColor,
+    bodies: &[BodySnapshot],
+) {
+    for sign in [-1.0_f32, 1.0_f32] {
+        let a = aim + sign * (span * 0.62);
+        let len = 0.095 * thickness;
+        let tri = [
+            seismic_point(center, a - 0.03, radius),
+            seismic_point(center, a + 0.05, radius + len),
+            seismic_point(center, a + 0.02, radius - len * 0.35),
+        ];
+        if seismic_clear(&tri, bodies) {
+            let [v0, v1, v2] = tri.map(|p| mesh.push_ndc_vertex(cam.world_to_ndc(p), color));
+            mesh.push_triangle(v0, v1, v2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod gladius_geometry_tests {
+    use super::*;
+    use crate::mesh::VERTEX_STRIDE_BYTES;
+    use sim_core::{CompiledMatch, SimulationWorld, build_duel_match};
+
+    fn effect(phase: SignaturePhase, progress: f32, step_index: u8) -> SignatureEffectSnapshot {
+        SignatureEffectSnapshot {
+            runner_id: "colosseum_gladius".into(),
+            kind: SignatureKind::GladiatorCrescent,
+            phase,
+            progress,
+            origin: [0.0, 0.0],
+            target_pos: [3.0, 0.0],
+            angle_rad: 0.0,
+            radius_m: 1.95,
+            step_index,
+            empowered: false,
+        }
+    }
+
+    fn camera() -> Camera2D {
+        Camera2D::screen_only(crate::RenderConfig::new(crate::AspectRatio::Widescreen16x9))
+    }
+
+    fn render_with(
+        eff: SignatureEffectSnapshot,
+        role: FighterRole,
+        eliminated: bool,
+        enemy_pos: Option<[f32; 2]>,
+    ) -> MeshBuilder {
+        let mut config = build_duel_match(48_209, "colosseum_gladius", "aegis_shield").unwrap();
+        for c in &mut config.contestants {
+            if c.id == "colosseum_gladius" {
+                c.role = role;
+            } else if role == FighterRole::Raider {
+                c.role = FighterRole::RaidBoss;
+            }
+        }
+        let compiled = CompiledMatch::try_new(&config).unwrap();
+        let mut snapshot = SimulationWorld::from_compiled(&compiled, 48_209)
+            .unwrap()
+            .snapshot();
+        if let Some(caster) = snapshot
+            .bodies
+            .iter_mut()
+            .find(|b| b.id == "colosseum_gladius")
+        {
+            caster.position = [0.0, 0.0];
+            caster.role = role;
+            caster.eliminated = eliminated;
+        }
+        if let Some(pos) = enemy_pos {
+            if let Some(enemy) = snapshot
+                .bodies
+                .iter_mut()
+                .find(|b| b.id != "colosseum_gladius")
+            {
+                enemy.position = pos;
+                enemy.eliminated = false;
+            }
+        } else {
+            snapshot.bodies.retain(|b| b.id == "colosseum_gladius");
+        }
+        snapshot.signature_effects = vec![eff];
+        let mut mesh = MeshBuilder::default();
+        build_scene_mesh_selected(
+            &mut mesh,
+            camera(),
+            &config.arena,
+            &config.contestants,
+            &snapshot,
+            &FxState::default(),
+            RenderTheme::Colosseum,
+            None,
+            None,
+            Some(&PreviewSelection {
+                runner_id: "colosseum_gladius",
+                context_runner_id: None,
+                mode: DiagnosticLayerMode::OverlayOnly,
+                draw_signature: true,
+                owner_projectiles: false,
+                global_fx: false,
+            }),
+        );
+        mesh
+    }
+
+    fn triangles(mesh: &MeshBuilder) -> Vec<[[f32; 2]; 3]> {
+        let cam = camera();
+        let vertices: Vec<_> = mesh
+            .vertex_bytes()
+            .as_chunks::<VERTEX_STRIDE_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| {
+                assert!(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|num| f32::from_le_bytes(*num).is_finite())
+                );
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()) * cam.width_px / 80.0,
+                    f32::from_le_bytes(bytes[4..8].try_into().unwrap()) * cam.height_px / 80.0,
+                ]
+            })
+            .collect();
+        mesh.index_bytes()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|bytes| {
+                std::array::from_fn(|i| {
+                    vertices
+                        [u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gladius_rejects_degenerate_eliminated_and_completed_detonate() {
+        for bad in [
+            SignatureEffectSnapshot {
+                progress: f32::NAN,
+                ..effect(SignaturePhase::Active, 0.4, 1)
+            },
+            SignatureEffectSnapshot {
+                angle_rad: f32::INFINITY,
+                ..effect(SignaturePhase::Active, 0.4, 1)
+            },
+            SignatureEffectSnapshot {
+                radius_m: 0.05,
+                ..effect(SignaturePhase::Active, 0.4, 1)
+            },
+            SignatureEffectSnapshot {
+                origin: [f32::NAN, 0.0],
+                ..effect(SignaturePhase::Telegraph, 0.5, 0)
+            },
+            effect(SignaturePhase::Detonate, 1.0, 2),
+        ] {
+            let mesh = render_with(bad, FighterRole::Normal, false, None);
+            assert_eq!(mesh.vertex_bytes(), [] as [u8; 0]);
+        }
+        let elim = render_with(
+            effect(SignaturePhase::Active, 0.4, 1),
+            FighterRole::Normal,
+            true,
+            None,
+        );
+        assert_eq!(elim.vertex_bytes(), [] as [u8; 0]);
+    }
+
+    #[test]
+    fn gladius_telegraph_is_directional_and_tapered_forward() {
+        let right = triangles(&render_with(
+            effect(SignaturePhase::Telegraph, 0.6, 0),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        let left = triangles(&render_with(
+            SignatureEffectSnapshot {
+                angle_rad: PI,
+                ..effect(SignaturePhase::Telegraph, 0.6, 0)
+            },
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        assert_ne!(right, [] as [[[f32; 2]; 3]; 0]);
+        assert_ne!(left, [] as [[[f32; 2]; 3]; 0]);
+        let right_mean_x: f64 = right.iter().flatten().map(|p| f64::from(p[0])).sum::<f64>()
+            / f64::from(u32::try_from(right.len() * 3).unwrap_or(1));
+        let left_mean_x: f64 = left.iter().flatten().map(|p| f64::from(p[0])).sum::<f64>()
+            / f64::from(u32::try_from(left.len() * 3).unwrap_or(1));
+        assert!(right_mean_x > 0.7 && left_mean_x < -0.7);
+    }
+
+    #[test]
+    fn gladius_active_responds_to_step_repeats_on_hold_and_trims_for_raider() {
+        let s1_a = render_with(
+            effect(SignaturePhase::Active, 0.3, 1),
+            FighterRole::Normal,
+            false,
+            None,
+        );
+        let s1_b = render_with(
+            effect(SignaturePhase::Active, 0.3, 1),
+            FighterRole::Normal,
+            false,
+            None,
+        );
+        assert_eq!(s1_a.vertex_bytes(), s1_b.vertex_bytes());
+
+        let s2 = render_with(
+            effect(SignaturePhase::Active, 0.3, 2),
+            FighterRole::Normal,
+            false,
+            None,
+        );
+        assert_ne!(s1_a.vertex_bytes(), s2.vertex_bytes());
+
+        let normal_tris = triangles(&s1_a);
+        let raider_tris = triangles(&render_with(
+            effect(SignaturePhase::Active, 0.3, 1),
+            FighterRole::Raider,
+            false,
+            None,
+        ));
+        assert_ne!(normal_tris, [] as [[[f32; 2]; 3]; 0]);
+        assert_ne!(raider_tris, [] as [[[f32; 2]; 3]; 0]);
+        assert!(
+            raider_tris.len() < normal_tris.len(),
+            "raider should trim release flecks: raider={}, normal={}",
+            raider_tris.len(),
+            normal_tris.len()
+        );
+    }
+
+    #[test]
+    fn gladius_clears_living_bodies_and_boss_crown() {
+        let enemy_pos = [1.95, 0.0];
+        let guarded = triangles(&render_with(
+            effect(SignaturePhase::Active, 0.4, 1),
+            FighterRole::RaidBoss,
+            false,
+            Some(enemy_pos),
+        ));
+        assert_ne!(guarded, [] as [[[f32; 2]; 3]; 0]);
+        for tri in &guarded {
+            for p in tri {
+                assert!(
+                    (p[0] - enemy_pos[0]).hypot(p[1] - enemy_pos[1]) > 0.60,
+                    "gladius crescent must clear enemy body: {p:?}"
+                );
+                assert!(
+                    p[0].hypot(p[1]) > 0.85,
+                    "gladius crescent must clear boss body + crown: {p:?}"
+                );
+            }
+        }
+    }
 }
 
 const IAIDO_MIN_SEGMENT_M: f32 = 0.035;
