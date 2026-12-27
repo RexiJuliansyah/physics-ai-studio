@@ -2847,7 +2847,14 @@ fn draw_signature_effects(
                 );
             }
             SignatureKind::SeismicCleave => {
-                draw_sig_seismic_cleave(mesh, cam, eff, primary, secondary, t_mult);
+                draw_sig_seismic_cleave(
+                    mesh,
+                    cam,
+                    eff,
+                    [primary, secondary],
+                    t_mult,
+                    &snapshot.bodies,
+                );
             }
             SignatureKind::AegisBastionNova => {
                 draw_sig_aegis_bastion_nova(mesh, cam, eff, primary, secondary, t_mult);
@@ -3844,117 +3851,402 @@ mod iaido_geometry_tests {
     }
 }
 
+#[cfg(test)]
+mod seismic_geometry_tests {
+    use super::*;
+    use crate::mesh::VERTEX_STRIDE_BYTES;
+    use sim_core::{CompiledMatch, SimulationWorld, build_duel_match};
+
+    fn effect(phase: SignaturePhase, progress: f32) -> SignatureEffectSnapshot {
+        SignatureEffectSnapshot {
+            runner_id: "dragon_slayer".into(),
+            kind: SignatureKind::SeismicCleave,
+            phase,
+            progress,
+            origin: [0.0, 0.0],
+            target_pos: [0.0, 0.0],
+            angle_rad: 0.0,
+            radius_m: 3.0,
+            step_index: u8::from(phase == SignaturePhase::Detonate),
+            empowered: false,
+        }
+    }
+
+    fn render(eff: SignatureEffectSnapshot, blade_angle: f32, eliminated: bool) -> MeshBuilder {
+        let config = build_duel_match(48_209, "dragon_slayer", "aegis_shield").unwrap();
+        let compiled = CompiledMatch::try_new(&config).unwrap();
+        let mut snapshot = SimulationWorld::from_compiled(&compiled, 48_209)
+            .unwrap()
+            .snapshot();
+        let caster = snapshot
+            .bodies
+            .iter_mut()
+            .find(|body| body.id == eff.runner_id)
+            .unwrap();
+        caster.position = [0.0, 0.0];
+        caster.weapon_angle = blade_angle;
+        caster.eliminated = eliminated;
+        snapshot.signature_effects = vec![eff];
+        let mut mesh = MeshBuilder::default();
+        build_scene_mesh_selected(
+            &mut mesh,
+            Camera2D::screen_only(crate::RenderConfig::new(crate::AspectRatio::Widescreen16x9)),
+            &config.arena,
+            &config.contestants,
+            &snapshot,
+            &FxState::default(),
+            RenderTheme::Colosseum,
+            None,
+            None,
+            Some(&PreviewSelection {
+                runner_id: "dragon_slayer",
+                context_runner_id: None,
+                mode: DiagnosticLayerMode::OverlayOnly,
+                draw_signature: true,
+                owner_projectiles: false,
+                global_fx: false,
+            }),
+        );
+        mesh
+    }
+
+    #[test]
+    fn seismic_discards_non_finite_and_degenerate_snapshot_geometry() {
+        for invalid_radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut invalid = effect(SignaturePhase::Telegraph, 0.5);
+            invalid.radius_m = invalid_radius;
+            assert_eq!(render(invalid, -1.57, false).index_count(), 0);
+        }
+        let mut invalid = effect(SignaturePhase::Detonate, 0.4);
+        invalid.angle_rad = f32::NAN;
+        assert_eq!(render(invalid, 0.0, false).index_count(), 0);
+    }
+
+    #[test]
+    fn seismic_active_follows_displayed_blade_and_repeats_during_hold() {
+        let active = effect(SignaturePhase::Active, 0.75);
+        let first = render(active.clone(), -0.8, false);
+        let advanced = render(active.clone(), 0.5, false);
+        assert!(first.index_count() > 0 && advanced.index_count() > 0);
+        assert_ne!(first.vertex_bytes(), advanced.vertex_bytes());
+        assert_eq!(
+            first.vertex_bytes(),
+            render(active, -0.8, false).vertex_bytes()
+        );
+        assert!(
+            first
+                .vertex_bytes()
+                .as_chunks::<VERTEX_STRIDE_BYTES>()
+                .0
+                .iter()
+                .all(|vertex| vertex
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|number| f32::from_le_bytes(*number).is_finite()))
+        );
+    }
+
+    #[test]
+    fn seismic_detonate_observes_recovery_progress_and_caster_elimination() {
+        let early = effect(SignaturePhase::Detonate, 0.15);
+        assert!(render(early.clone(), 0.0, false).index_count() > 0);
+        assert_eq!(render(early, 0.0, true).index_count(), 0);
+        assert_eq!(
+            render(effect(SignaturePhase::Detonate, 1.0), 0.0, false).index_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn seismic_clearance_keeps_nearby_ground_geometry_and_excludes_body_intersections() {
+        let config = build_duel_match(48_209, "dragon_slayer", "aegis_shield").unwrap();
+        let compiled = CompiledMatch::try_new(&config).unwrap();
+        let mut snapshot = SimulationWorld::from_compiled(&compiled, 48_209)
+            .unwrap()
+            .snapshot();
+        let body = &mut snapshot.bodies[0];
+        body.position = [0.0, 0.0];
+        body.body_radius = 0.65;
+        let beside = [[0.80, -0.45], [0.80, 0.45], [1.00, 0.45], [1.00, -0.45]];
+        let crosses = [[0.72, -0.45], [0.72, 0.45], [1.00, 0.45], [1.00, -0.45]];
+        assert!(seismic_clear(&beside, std::slice::from_ref(body)));
+        assert!(!seismic_clear(&crosses, std::slice::from_ref(body)));
+        body.role = FighterRole::RaidBoss;
+        assert!(!seismic_clear(&beside, std::slice::from_ref(body)));
+    }
+}
+
 fn draw_sig_seismic_cleave(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     eff: &SignatureEffectSnapshot,
-    primary: LinearColor,
-    secondary: LinearColor,
-    t_mult: f32,
+    [primary, secondary]: [LinearColor; 2],
+    thickness: f32,
+    bodies: &[BodySnapshot],
 ) {
-    let r = eff.radius_m.clamp(1.0, 5.8);
+    if !eff.progress.is_finite()
+        || !eff.angle_rad.is_finite()
+        || !eff.radius_m.is_finite()
+        || eff.radius_m <= 0.1
+        || !eff.origin.into_iter().all(f32::is_finite)
+        || !(0.75..=1.45).contains(&thickness)
+    {
+        return;
+    }
+    let caster = bodies.iter().find(|body| body.id == eff.runner_id);
+    if caster.is_some_and(|body| body.eliminated || !body.weapon_angle.is_finite()) {
+        return;
+    }
+    let progress = eff.progress.clamp(0.0, 1.0);
+    let radius = eff.radius_m.min(5.8);
+    let shoulder = eff.angle_rad.rem_euclid(TAU) - PI * 0.5;
+    let center = caster.map_or(eff.origin, |body| body.position);
+    let blade = iaido_tint(ARENA_IRON_BASE, primary, 0.58);
+    let edge = iaido_tint(IMPACT_FLASH_IVORY, secondary, 0.14);
+    let band = |mesh: &mut MeshBuilder, origin, angle, reach, width, color| {
+        push_seismic_band(mesh, cam, origin, angle, [reach, width], color, bodies);
+    };
+
     match eff.phase {
         SignaturePhase::Telegraph => {
-            mesh.push_world_arc_ring(
-                cam,
-                eff.origin,
-                (r * 0.72).max(0.3),
-                r * 0.85,
-                eff.angle_rad - PI * 0.5,
-                eff.angle_rad + PI * 0.5,
-                18,
-                with_alpha(primary, 0.25 + 0.30 * eff.progress),
+            let tip = radius * 0.94;
+            let sweep = [shoulder - (0.50 + 0.42 * progress), shoulder + 0.08];
+            let width = thickness * (0.17 + 0.22 * progress);
+            band(
+                mesh,
+                center,
+                sweep,
+                tip,
+                width,
+                with_alpha(ARENA_INK_OUTLINE, 0.61),
+            );
+            band(
+                mesh,
+                center,
+                sweep,
+                tip - 0.018,
+                width * 0.70,
+                with_alpha(blade, 0.55),
+            );
+            band(
+                mesh,
+                center,
+                [shoulder - 0.24, shoulder + 0.07],
+                tip,
+                width * 0.24,
+                with_alpha(edge, 0.51),
             );
         }
         SignaturePhase::Active => {
-            // Giant 180-degree heavy greatsword sweep arc.
-            let start = eff.angle_rad - PI * 0.5;
-            let end = start + PI * eff.progress.max(0.15);
-            let band = 0.42 * t_mult;
-            mesh.push_world_arc_ring(
-                cam,
-                eff.origin,
-                (r - band - 0.06).max(0.25),
-                r + 0.06,
-                start,
-                end,
-                20,
-                with_alpha(ARENA_INK_OUTLINE, 0.76),
+            // The displayed blade includes existing interpolation. The effect progress
+            // describes the presentation phase and can advance faster than the blade.
+            let swept = caster.map_or(progress * PI * (2.0 / 3.0), |body| {
+                let angle = (body.weapon_angle - shoulder).rem_euclid(TAU);
+                if angle > TAU - 0.08 {
+                    0.0
+                } else {
+                    angle.min(PI)
+                }
+            });
+            let tip = radius - 0.15;
+            let head = shoulder + swept;
+            let trail = (swept + 0.27).min(1.70);
+            let sweep = [head - trail, head + 0.015];
+            let width = 0.61 * thickness;
+            band(
+                mesh,
+                center,
+                sweep,
+                tip + 0.022,
+                width,
+                with_alpha(ARENA_INK_OUTLINE, 0.88),
             );
-            mesh.push_world_arc_ring(
-                cam,
-                eff.origin,
-                (r - band).max(0.25),
-                r,
-                start,
-                end,
-                20,
-                with_alpha(primary, 0.78),
+            band(
+                mesh,
+                center,
+                sweep,
+                tip,
+                width * 0.77,
+                with_alpha(blade, 0.85),
             );
-            mesh.push_world_arc_ring(
-                cam,
-                eff.origin,
-                (r - band * 0.35).max(0.25),
-                r,
-                start,
-                end,
-                20,
-                with_alpha(IMPACT_FLASH_IVORY, 0.72),
+            band(
+                mesh,
+                center,
+                [head - trail * 0.30, head + 0.015],
+                tip + 0.01,
+                width * 0.23,
+                with_alpha(edge, 0.94),
             );
         }
         SignaturePhase::Detonate => {
-            // Expanding translucent fan/cone ground shockwave (`<= 0.40 s` fade, zero persistent marks).
-            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
-            let half_fan = 0.74_f32;
-            let start = eff.angle_rad - half_fan;
-            let end = eff.angle_rad + half_fan;
-            // Translucent cone body.
-            mesh.push_world_arc_ring(
-                cam,
-                eff.origin,
-                0.45,
-                r,
-                start,
-                end,
-                16,
-                with_alpha(ARENA_IMPACT_DUST, 0.28 * fade),
-            );
-            // Leading seismic ridge arc framed in dark ink.
-            let ridge_w = 0.24 * t_mult;
-            mesh.push_world_arc_ring(
-                cam,
-                eff.origin,
-                (r - ridge_w - 0.05).max(0.2),
-                r + 0.05,
-                start,
-                end,
-                16,
-                with_alpha(ARENA_INK_OUTLINE, 0.72 * fade),
-            );
-            mesh.push_world_arc_ring(
-                cam,
-                eff.origin,
-                (r - ridge_w).max(0.2),
-                r,
-                start,
-                end,
-                16,
-                with_alpha(primary, 0.78 * fade),
-            );
-            // Inner secondary tremor arc.
-            let inner_r = (r * 0.64).max(0.5);
-            mesh.push_world_arc_ring(
-                cam,
-                eff.origin,
-                (inner_r - 0.12 * t_mult).max(0.2),
-                inner_r,
-                start + 0.08,
-                end - 0.08,
-                14,
-                with_alpha(secondary, 0.62 * fade),
-            );
+            draw_seismic_ground_fan(mesh, cam, eff, [progress, radius, thickness], edge, bodies);
         }
     }
+}
+
+fn draw_seismic_ground_fan(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    [progress, radius, thickness]: [f32; 3],
+    edge: LinearColor,
+    bodies: &[BodySnapshot],
+) {
+    let band = |mesh: &mut MeshBuilder, origin, angle, reach, width, color| {
+        push_seismic_band(mesh, cam, origin, angle, [reach, width], color, bodies);
+    };
+    // Use the recorded cone radius and fade. Beyond half progress the fan
+    // recedes at its last radius, including when a duration override is active.
+    let fade = (1.0 - progress).powi(2);
+    if fade <= 0.005 {
+        return;
+    }
+    let angle = eff.angle_rad.rem_euclid(TAU);
+    let arc = [angle - 0.74, angle + 0.74];
+    let width = radius * 0.49;
+    band(
+        mesh,
+        eff.origin,
+        arc,
+        radius,
+        width,
+        with_alpha(ARENA_STONE_BASE, 0.35 * fade),
+    );
+    band(
+        mesh,
+        eff.origin,
+        arc,
+        radius,
+        0.23 * thickness,
+        with_alpha(ARENA_STONE_SHADOW, 0.72 * fade),
+    );
+    band(
+        mesh,
+        eff.origin,
+        [angle - 0.57, angle + 0.57],
+        radius - 0.018,
+        0.074 * thickness,
+        with_alpha(edge, 0.68 * fade),
+    );
+
+    let chip_fade = (1.0 - progress * 2.3).max(0.0) * fade;
+    if chip_fade < 0.025 {
+        return;
+    }
+    let chip_count = if thickness < 1.0 { 4_u8 } else { 6 };
+    for index in 0..chip_count {
+        let fraction = (f32::from(index) + 0.5) / f32::from(chip_count);
+        let angle = angle + (fraction * 2.0 - 1.0) * 0.64;
+        let r = radius * (0.65 + 0.11 * f32::from(index % 3));
+        let size = (0.095 + 0.025 * f32::from(index % 3)) * thickness;
+        let [p, q, s] = [
+            seismic_point(eff.origin, angle - 0.035, r - size),
+            seismic_point(eff.origin, angle + 0.045, r - size * 0.3),
+            seismic_point(eff.origin, angle - 0.014, r + size),
+        ];
+        let chip = [p, q, s];
+        if seismic_clear(&chip, bodies) {
+            let color = if index % 2 == 0 {
+                ARENA_STONE_SHADOW
+            } else {
+                ARENA_STONE_LIGHT
+            };
+            let vertices = chip.map(|point| {
+                mesh.push_ndc_vertex(cam.world_to_ndc(point), with_alpha(color, 0.84 * chip_fade))
+            });
+            mesh.push_triangle(vertices[0], vertices[1], vertices[2]);
+        }
+    }
+}
+
+fn seismic_point(origin: [f32; 2], angle: f32, radius: f32) -> [f32; 2] {
+    let (sine, cosine) = angle.sin_cos();
+    [origin[0] + radius * cosine, origin[1] + radius * sine]
+}
+
+fn push_seismic_band(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    origin: [f32; 2],
+    [start, end]: [f32; 2],
+    [reach, width]: [f32; 2],
+    color: LinearColor,
+    bodies: &[BodySnapshot],
+) {
+    const SEGMENTS: u8 = 18;
+    if reach <= 0.06 || width <= 0.0 {
+        return;
+    }
+    let point = |index: u8| {
+        let t = f32::from(index) / f32::from(SEGMENTS);
+        let angle = start + (end - start) * t;
+        let breadth = width * (0.13 + 0.87 * (PI * t).sin());
+        let outer = reach - breadth * 0.11;
+        [
+            seismic_point(origin, angle, (outer - breadth).max(0.056)),
+            seismic_point(origin, angle, outer),
+        ]
+    };
+    let mut last = point(0);
+    for index in 1..=SEGMENTS {
+        let next = point(index);
+        let quad = [last[0], last[1], next[1], next[0]];
+        if seismic_clear(&quad, bodies) {
+            let points = quad.map(|p| cam.world_to_ndc(p));
+            let area = (points[1][0] - points[0][0]) * (points[2][1] - points[0][1])
+                - (points[1][1] - points[0][1]) * (points[2][0] - points[0][0]);
+            if area.is_finite() && area.abs() > 1e-10 {
+                let [a, b, c, d] = points.map(|p| mesh.push_ndc_vertex(p, color));
+                mesh.push_triangle(a, b, c);
+                mesh.push_triangle(a, c, d);
+            }
+        }
+        last = next;
+    }
+}
+
+fn seismic_clear<const N: usize>(points: &[[f32; 2]; N], bodies: &[BodySnapshot]) -> bool {
+    if !points.iter().flatten().all(|coord| coord.is_finite()) {
+        return false;
+    }
+    bodies.iter().filter(|body| !body.eliminated).all(|body| {
+        let crown = if body.role == FighterRole::RaidBoss {
+            0.22
+        } else {
+            0.0
+        };
+        if !body.position.into_iter().all(f32::is_finite)
+            || !body.body_radius.is_finite()
+            || body.body_radius <= 0.0
+        {
+            return false;
+        }
+        let clearance = f64::from(body.body_radius) + crown + 0.10;
+        let [cx, cy] = body.position.map(f64::from);
+        let mut sides = [false; 2];
+        for (start, end) in points.iter().zip(points.iter().cycle().skip(1)) {
+            let [ax, ay] = start.map(f64::from);
+            let [bx, by] = end.map(f64::from);
+            let (dx, dy) = (bx - ax, by - ay);
+            let (x, y) = (cx - ax, cy - ay);
+            let cross = dx * y - dy * x;
+            sides[0] |= cross < 0.0;
+            sides[1] |= cross > 0.0;
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq == 0.0 {
+                0.0
+            } else {
+                ((x * dx + y * dy) / len_sq).clamp(0.0, 1.0)
+            };
+            let (near_x, near_y) = (x - t * dx, y - t * dy);
+            if near_x * near_x + near_y * near_y < clearance * clearance {
+                return false;
+            }
+        }
+        // Reject a body center inside the convex cell even when all edges clear its radius.
+        sides[0] && sides[1]
+    })
 }
 
 fn draw_sig_aegis_bastion_nova(
