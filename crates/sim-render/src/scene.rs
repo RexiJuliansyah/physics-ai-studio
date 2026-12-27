@@ -2864,7 +2864,14 @@ fn draw_signature_effects(
                 );
             }
             SignatureKind::AegisBastionNova => {
-                draw_sig_aegis_bastion_nova(mesh, cam, eff, primary, secondary, t_mult);
+                draw_sig_aegis_bastion_nova(
+                    mesh,
+                    cam,
+                    eff,
+                    [primary, secondary],
+                    t_mult,
+                    &snapshot.bodies,
+                );
             }
             SignatureKind::StarfallRicochet => {
                 draw_sig_starfall_ricochet(
@@ -4751,53 +4758,473 @@ fn seismic_clear<const N: usize>(points: &[[f32; 2]; N], bodies: &[BodySnapshot]
     })
 }
 
+/// One segmented ring of Aegis shield plates (Telegraph, fortress, or Nova wavefront).
+struct AegisRing {
+    center: [f32; 2],
+    aim: f32,
+    radius: f32,
+    width: f32,
+    gap: f32,
+    alpha: f32,
+    aim_bias: f32,
+    plates: u8,
+    bevels: bool,
+    floor: f32,
+    thickness: f32,
+}
+
 fn draw_sig_aegis_bastion_nova(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     eff: &SignatureEffectSnapshot,
-    primary: LinearColor,
-    secondary: LinearColor,
-    t_mult: f32,
+    [primary, secondary]: [LinearColor; 2],
+    thickness: f32,
+    bodies: &[BodySnapshot],
 ) {
-    let r = eff.radius_m.clamp(0.8, 5.2);
-    let make_oct = |rad: f32, rot: f32| -> [[f32; 2]; 8] {
-        let mut pts = [[0.0_f32; 2]; 8];
-        for (i, slot) in pts.iter_mut().enumerate() {
-            let a = rot + f32::from(u8::try_from(i).unwrap_or(0)) * (TAU / 8.0);
-            let (s, c) = a.sin_cos();
-            *slot = [eff.origin[0] + c * rad, eff.origin[1] + s * rad];
+    if !eff.progress.is_finite()
+        || !eff.angle_rad.is_finite()
+        || !eff.radius_m.is_finite()
+        || eff.radius_m <= 0.1
+        || !eff.origin.into_iter().all(f32::is_finite)
+        || !(0.75..=1.45).contains(&thickness)
+        || !primary.into_iter().chain(secondary).all(f32::is_finite)
+    {
+        return;
+    }
+    let caster = bodies.iter().find(|body| body.id == eff.runner_id);
+    if caster.is_some_and(|body| body.eliminated || !body.position.into_iter().all(f32::is_finite))
+    {
+        return;
+    }
+    let caster_r = caster.map_or(0.55, |body| {
+        if body.body_radius.is_finite() && body.body_radius > 0.0 {
+            body.body_radius
+        } else {
+            0.55
         }
-        pts
-    };
-    let fade = if eff.phase == SignaturePhase::Detonate {
-        (1.0 - eff.progress).clamp(0.0, 1.0)
-    } else if eff.phase == SignaturePhase::Telegraph {
-        0.40 + 0.45 * eff.progress
+    });
+    let boss_pad = if caster.is_some_and(|body| body.role == FighterRole::RaidBoss) {
+        0.24
     } else {
-        0.90
+        0.0
     };
-    let thick = (if eff.phase == SignaturePhase::Detonate {
-        0.22
-    } else {
-        0.14
-    }) * t_mult;
-    let outer_ink = make_oct(r + 0.055 * t_mult, eff.angle_rad);
-    let outer = make_oct(r, eff.angle_rad);
-    let inner = make_oct((r - thick).max(0.2), eff.angle_rad);
-    let inner_ink = make_oct((r - thick - 0.045 * t_mult).max(0.15), eff.angle_rad);
-    let gleam = make_oct((r - thick * 0.42).max(0.2), eff.angle_rad);
+    let progress = eff.progress.clamp(0.0, 1.0);
+    let floor = caster_r + boss_pad + 0.16;
+    let base_r = eff.radius_m.clamp(floor + 0.35, 5.2);
+    let mut ring = AegisRing {
+        center: caster.map_or(eff.origin, |body| body.position),
+        aim: eff.angle_rad,
+        radius: base_r,
+        width: 0.20 * thickness,
+        gap: 0.16,
+        alpha: 0.90,
+        aim_bias: 0.35,
+        plates: if thickness < 1.0 { 6 } else { 8 },
+        bevels: thickness >= 1.0,
+        floor,
+        thickness,
+    };
+    let colors = [
+        iaido_tint(ARENA_IRON_BASE, primary, 0.62),
+        iaido_tint(IMPACT_FLASH_IVORY, secondary, 0.25),
+    ];
+    match eff.phase {
+        SignaturePhase::Telegraph => {
+            // Plates close inward and seal their seams as the shield seats.
+            ring.radius = (base_r * (1.22 - 0.22 * progress)).max(floor + 0.30);
+            ring.width = (0.12 + 0.06 * progress) * thickness;
+            ring.gap = 0.34 - 0.18 * progress;
+            ring.alpha = 0.45 + 0.45 * progress;
+            draw_aegis_ring(mesh, cam, &ring, colors, bodies);
+        }
+        SignaturePhase::Active => draw_aegis_ring(mesh, cam, &ring, colors, bodies),
+        SignaturePhase::Detonate => {
+            let fade = (1.0 - progress).powi(2);
+            if fade <= 0.01 {
+                return;
+            }
+            // One outward pressure wavefront that breaks into separating arcs.
+            ring.width = 0.12 * thickness * fade.sqrt().max(0.35);
+            ring.gap = 0.22 + 0.30 * progress;
+            ring.alpha = 0.85 * fade;
+            ring.aim_bias = 0.0;
+            draw_aegis_ring(mesh, cam, &ring, colors, bodies);
+            let trail_r = ring.radius - ring.width * 2.4;
+            if trail_r - ring.width * 0.5 > floor {
+                ring.radius = trail_r;
+                ring.width *= 0.5;
+                ring.alpha *= 0.35;
+                ring.bevels = false;
+                draw_aegis_ring(mesh, cam, &ring, colors, bodies);
+            }
+        }
+    }
+}
 
-    mesh.push_world_polygon_strip(
-        cam,
-        &inner_ink,
-        &outer_ink,
-        with_alpha(ARENA_INK_OUTLINE, 0.78 * fade),
-    );
-    mesh.push_world_polygon_strip(cam, &inner, &outer, with_alpha(primary, 0.80 * fade));
-    mesh.push_world_polygon_strip(cam, &gleam, &outer, with_alpha(secondary, 0.72 * fade));
-    if eff.phase == SignaturePhase::Active {
-        // Subtle fortress translucent shield fill while DR is active.
-        mesh.push_world_convex_polygon(cam, eff.origin, &inner, with_alpha(primary, 0.14));
+fn draw_aegis_ring(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    ring: &AegisRing,
+    [body, edge]: [LinearColor; 2],
+    bodies: &[BodySnapshot],
+) {
+    if ring.plates == 0 || ring.alpha <= 0.0 || ring.radius <= ring.floor {
+        return;
+    }
+    let slot = TAU / f32::from(ring.plates);
+    let half = slot * (1.0 - ring.gap.clamp(0.05, 0.70)) * 0.5;
+    let seam = 0.045 * ring.thickness;
+    let seam_angle = seam / ring.radius;
+    for index in 0..ring.plates {
+        let mid = ring.aim + f32::from(index) * slot;
+        let facing = (mid - ring.aim).cos().max(0.0);
+        let outer = ring.radius;
+        let inner = (outer - ring.width * ring.aim_bias.mul_add(facing, 1.0)).max(ring.floor);
+        if outer - inner < 0.02 {
+            continue;
+        }
+        let plate = |mesh: &mut MeshBuilder, spread: f32, radii: [f32; 2], color| {
+            push_aegis_plate(
+                mesh,
+                cam,
+                ring.center,
+                [mid - spread, mid + spread],
+                radii,
+                color,
+                bodies,
+            );
+        };
+        plate(
+            mesh,
+            half + seam_angle,
+            [(inner - seam).max(ring.floor), outer + seam],
+            with_alpha(ARENA_INK_OUTLINE, 0.78 * ring.alpha),
+        );
+        plate(
+            mesh,
+            half,
+            [inner, outer],
+            with_alpha(body, 0.86 * ring.alpha),
+        );
+        if ring.bevels {
+            plate(
+                mesh,
+                half * 0.70,
+                [outer - (outer - inner) * 0.28, outer],
+                with_alpha(edge, 0.80 * ring.alpha),
+            );
+        }
+    }
+}
+
+fn push_aegis_plate(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    [start, end]: [f32; 2],
+    [r_in, r_out]: [f32; 2],
+    color: LinearColor,
+    bodies: &[BodySnapshot],
+) {
+    const SEGMENTS: u8 = 3;
+    if !(r_out > r_in && r_in > 0.0 && end > start) {
+        return;
+    }
+    let edge = |index: u8| {
+        let angle = start + (end - start) * f32::from(index) / f32::from(SEGMENTS);
+        [
+            seismic_point(center, angle, r_in),
+            seismic_point(center, angle, r_out),
+        ]
+    };
+    let mut last = edge(0);
+    for index in 1..=SEGMENTS {
+        let next = edge(index);
+        let quad = [last[0], last[1], next[1], next[0]];
+        if seismic_clear(&quad, bodies) {
+            let points = quad.map(|p| cam.world_to_ndc(p));
+            let area = (points[1][0] - points[0][0]) * (points[2][1] - points[0][1])
+                - (points[1][1] - points[0][1]) * (points[2][0] - points[0][0]);
+            if area.is_finite() && area.abs() > 1e-10 {
+                let [a, b, c, d] = points.map(|p| mesh.push_ndc_vertex(p, color));
+                mesh.push_triangle(a, b, c);
+                mesh.push_triangle(a, c, d);
+            }
+        }
+        last = next;
+    }
+}
+
+#[cfg(test)]
+mod aegis_geometry_tests {
+    use super::*;
+    use crate::mesh::VERTEX_STRIDE_BYTES;
+    use sim_core::{CompiledMatch, SimulationWorld, build_duel_match};
+
+    fn effect(phase: SignaturePhase, progress: f32, radius_m: f32) -> SignatureEffectSnapshot {
+        SignatureEffectSnapshot {
+            runner_id: "aegis_shield".into(),
+            kind: SignatureKind::AegisBastionNova,
+            phase,
+            progress,
+            origin: [0.0, 0.0],
+            target_pos: [0.0, 0.0],
+            angle_rad: 0.25,
+            radius_m,
+            step_index: u8::from(phase == SignaturePhase::Detonate),
+            empowered: false,
+        }
+    }
+
+    fn camera() -> Camera2D {
+        Camera2D::screen_only(crate::RenderConfig::new(crate::AspectRatio::Widescreen16x9))
+    }
+
+    fn render_with(
+        eff: SignatureEffectSnapshot,
+        role: FighterRole,
+        eliminated: bool,
+        enemy_pos: Option<[f32; 2]>,
+    ) -> MeshBuilder {
+        let mut config = build_duel_match(48_209, "aegis_shield", "titan_bow").unwrap();
+        for c in &mut config.contestants {
+            if c.id == "aegis_shield" {
+                c.role = role;
+            } else if role == FighterRole::Raider {
+                c.role = FighterRole::RaidBoss;
+            }
+        }
+        let compiled = CompiledMatch::try_new(&config).unwrap();
+        let mut snapshot = SimulationWorld::from_compiled(&compiled, 48_209)
+            .unwrap()
+            .snapshot();
+        if let Some(caster) = snapshot.bodies.iter_mut().find(|b| b.id == "aegis_shield") {
+            caster.position = [0.0, 0.0];
+            caster.role = role;
+            caster.eliminated = eliminated;
+        }
+        if let Some(pos) = enemy_pos {
+            if let Some(enemy) = snapshot.bodies.iter_mut().find(|b| b.id != "aegis_shield") {
+                enemy.position = pos;
+                enemy.eliminated = false;
+            }
+        } else {
+            snapshot.bodies.retain(|b| b.id == "aegis_shield");
+        }
+        snapshot.signature_effects = vec![eff];
+        let mut mesh = MeshBuilder::default();
+        build_scene_mesh_selected(
+            &mut mesh,
+            camera(),
+            &config.arena,
+            &config.contestants,
+            &snapshot,
+            &FxState::default(),
+            RenderTheme::Colosseum,
+            None,
+            None,
+            Some(&PreviewSelection {
+                runner_id: "aegis_shield",
+                context_runner_id: None,
+                mode: DiagnosticLayerMode::OverlayOnly,
+                draw_signature: true,
+                owner_projectiles: false,
+                global_fx: false,
+            }),
+        );
+        mesh
+    }
+
+    fn triangles(mesh: &MeshBuilder) -> Vec<[[f32; 2]; 3]> {
+        let cam = camera();
+        let vertices: Vec<_> = mesh
+            .vertex_bytes()
+            .as_chunks::<VERTEX_STRIDE_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| {
+                assert!(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|num| f32::from_le_bytes(*num).is_finite())
+                );
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()) * cam.width_px / 80.0,
+                    f32::from_le_bytes(bytes[4..8].try_into().unwrap()) * cam.height_px / 80.0,
+                ]
+            })
+            .collect();
+        mesh.index_bytes()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|bytes| {
+                std::array::from_fn(|i| {
+                    vertices
+                        [u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize]
+                })
+            })
+            .collect()
+    }
+
+    fn mean_radius(tris: &[[[f32; 2]; 3]]) -> f32 {
+        assert_ne!(tris, [] as [[[f32; 2]; 3]; 0]);
+        let sum: f64 = tris
+            .iter()
+            .flatten()
+            .map(|p| f64::from(p[0]).hypot(f64::from(p[1])))
+            .sum();
+        let count = f64::from(u32::try_from(tris.len() * 3).unwrap_or(1));
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (sum / count) as f32
+        }
+    }
+
+    #[test]
+    fn aegis_rejects_degenerate_eliminated_and_completed_detonate() {
+        for bad in [
+            SignatureEffectSnapshot {
+                progress: f32::NAN,
+                ..effect(SignaturePhase::Active, 0.5, 2.2)
+            },
+            SignatureEffectSnapshot {
+                angle_rad: f32::INFINITY,
+                ..effect(SignaturePhase::Active, 0.5, 2.2)
+            },
+            SignatureEffectSnapshot {
+                radius_m: 0.05,
+                ..effect(SignaturePhase::Active, 0.5, 2.2)
+            },
+            SignatureEffectSnapshot {
+                origin: [f32::NAN, 0.0],
+                ..effect(SignaturePhase::Telegraph, 0.5, 2.0)
+            },
+            effect(SignaturePhase::Detonate, 1.0, 4.6),
+        ] {
+            let mesh = render_with(bad, FighterRole::Normal, false, None);
+            assert_eq!(mesh.vertex_bytes(), [] as [u8; 0]);
+        }
+        let elim = render_with(
+            effect(SignaturePhase::Active, 0.4, 2.2),
+            FighterRole::Normal,
+            true,
+            None,
+        );
+        assert_eq!(elim.vertex_bytes(), [] as [u8; 0]);
+    }
+
+    #[test]
+    fn aegis_telegraph_closes_inward_with_open_interior() {
+        let early = triangles(&render_with(
+            effect(SignaturePhase::Telegraph, 0.1, 2.0),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        let late = triangles(&render_with(
+            effect(SignaturePhase::Telegraph, 0.9, 2.0),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        assert_ne!(early, [] as [[[f32; 2]; 3]; 0]);
+        assert_ne!(late, [] as [[[f32; 2]; 3]; 0]);
+        assert!(
+            mean_radius(&early) > mean_radius(&late) + 0.15,
+            "telegraph plates should close inward: early={}, late={}",
+            mean_radius(&early),
+            mean_radius(&late)
+        );
+        for tri in early.iter().chain(&late) {
+            for p in tri {
+                assert!(
+                    p[0].hypot(p[1]) > 0.72,
+                    "telegraph must keep open caster interior: {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aegis_active_fortress_is_open_centered_rotates_and_simplifies_for_raider() {
+        let base_eff = effect(SignaturePhase::Active, 0.4, 2.2);
+        let normal_a = render_with(base_eff.clone(), FighterRole::Normal, false, None);
+        let normal_b = render_with(base_eff.clone(), FighterRole::Normal, false, None);
+        assert_eq!(normal_a.vertex_bytes(), normal_b.vertex_bytes());
+
+        let rotated = render_with(
+            SignatureEffectSnapshot {
+                angle_rad: 0.95,
+                ..base_eff.clone()
+            },
+            FighterRole::Normal,
+            false,
+            None,
+        );
+        assert_ne!(normal_a.vertex_bytes(), rotated.vertex_bytes());
+
+        let normal_tris = triangles(&normal_a);
+        assert_ne!(normal_tris, [] as [[[f32; 2]; 3]; 0]);
+        for tri in &normal_tris {
+            for p in tri {
+                assert!(
+                    p[0].hypot(p[1]) > 0.78,
+                    "active bastion must not fill caster interior/face: {p:?}"
+                );
+            }
+        }
+
+        let raider_tris = triangles(&render_with(base_eff, FighterRole::Raider, false, None));
+        assert_ne!(raider_tris, [] as [[[f32; 2]; 3]; 0]);
+        assert!(
+            raider_tris.len() < normal_tris.len(),
+            "raider should simplify plate/bevel geometry: raider={}, normal={}",
+            raider_tris.len(),
+            normal_tris.len()
+        );
+    }
+
+    #[test]
+    fn aegis_detonate_expands_and_clears_enemy_and_boss_crown() {
+        let early = triangles(&render_with(
+            effect(SignaturePhase::Detonate, 0.1, 2.1),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        let mid = triangles(&render_with(
+            effect(SignaturePhase::Detonate, 0.55, 3.5),
+            FighterRole::Normal,
+            false,
+            None,
+        ));
+        assert_ne!(early, [] as [[[f32; 2]; 3]; 0]);
+        assert_ne!(mid, [] as [[[f32; 2]; 3]; 0]);
+        assert!(mean_radius(&mid) > mean_radius(&early) + 0.8);
+
+        let enemy_pos = [2.2, 0.0];
+        let guarded = triangles(&render_with(
+            effect(SignaturePhase::Active, 0.5, 2.2),
+            FighterRole::RaidBoss,
+            false,
+            Some(enemy_pos),
+        ));
+        assert_ne!(guarded, [] as [[[f32; 2]; 3]; 0]);
+        for tri in &guarded {
+            for p in tri {
+                assert!(
+                    (p[0] - enemy_pos[0]).hypot(p[1] - enemy_pos[1]) > 0.60,
+                    "aegis plates must clear enemy body: {p:?}"
+                );
+                assert!(
+                    p[0].hypot(p[1]) > 0.85,
+                    "aegis plates must clear boss body + crown: {p:?}"
+                );
+            }
+        }
     }
 }
 
