@@ -791,6 +791,7 @@ impl sim_render::audio_diag::AudioMixObserver for ActivationTestCollector {
                 | SfxKind::SeismicCleave
                 | SfxKind::StarfallRicochet
                 | SfxKind::CycloneVolley
+                | SfxKind::AegisBastionNova
         )
     }
     fn on_voice(
@@ -906,7 +907,12 @@ fn signature_axe_activation_selects_guillotine_rampage_across_roles_and_preserve
     for weapon in starter_weapon_catalog() {
         if matches!(
             weapon.id.as_str(),
-            "executioner_axe" | "demon_katana" | "dragon_slayer" | "arcane_wand" | "titan_bow"
+            "executioner_axe"
+                | "demon_katana"
+                | "dragon_slayer"
+                | "arcane_wand"
+                | "titan_bow"
+                | "aegis_shield"
         ) {
             continue;
         }
@@ -1366,6 +1372,136 @@ fn cyclone_volley_has_repeatable_same_pass_string_and_wind_components() {
 }
 
 #[test]
+fn aegis_bastion_nova_uses_authoritative_shield_roster_and_generic_cooldown()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::{FighterRole, UltimateMode};
+    use sim_render::audio_diag::{AudioBusKind, EventAudioOutcome};
+    use sim_render::hitstop::HitstopTier;
+
+    let duel = build_duel_match(48_209, "aegis_shield", "titan_bow")?;
+    let mut raider = duel.contestants[0].clone();
+    raider.id = String::from("raider_3_aegis_shield");
+    raider.role = FighterRole::Raider;
+    let mut wrong = raider.clone();
+    wrong.id = String::from("aegis_shield_bad_archetype");
+    wrong.weapon.archetype = duel.contestants[1].weapon.archetype;
+    let mut custom = raider.clone();
+    custom.id = String::from("custom_shield");
+    custom.weapon.id = String::from("another_tower_shield");
+    let roster = [duel.contestants[0].clone(), raider, wrong, custom];
+    let batch = roster
+        .each_ref()
+        .map(|runner| ult_event(1, &runner.id, "Shared Label", -0.5));
+    let activation = ult_event(2, "aegis_shield", "Other Label", -0.5);
+    for (mode, expected) in [
+        (
+            UltimateMode::Signature,
+            [
+                "aegis-bastion-nova",
+                "aegis-bastion-nova",
+                "ultimate-trigger",
+                "ultimate-trigger",
+            ],
+        ),
+        (UltimateMode::Classic, ["ultimate-trigger"; 4]),
+    ] {
+        let mut track = AudioTrack::for_match(40, 48_209, &roster).with_ultimate_mode(mode);
+        let mut obs = ActivationTestCollector::default();
+        mix_batch(&mut track, &mut obs, 0, 0, &batch, HitstopTier::None);
+        assert_eq!(
+            obs.voices
+                .iter()
+                .map(|(d, _, _)| d.kind.slug())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            obs.voices
+                .iter()
+                .all(|(d, _, _)| d.bus == AudioBusKind::Ultimate && d.start_sample == 0)
+        );
+        if mode == UltimateMode::Signature {
+            assert_eq!(obs.voices[0].2.len(), 3);
+        }
+        mix_batch(
+            &mut track,
+            &mut obs,
+            1,
+            1,
+            std::slice::from_ref(&activation),
+            HitstopTier::None,
+        );
+        assert!(matches!(
+            &obs.events[4].outcome,
+            EventAudioOutcome::CooldownSuppressed(rejection)
+                if rejection.kind == SfxKind::UltimateTrigger && rejection.delta_samples == 800
+        ));
+        mix_batch(
+            &mut track,
+            &mut obs,
+            2,
+            2,
+            std::slice::from_ref(&activation),
+            HitstopTier::None,
+        );
+        assert_eq!(obs.voices[4].0.kind.slug(), expected[0]);
+        assert_eq!(obs.voices[4].0.start_sample, 1_600);
+    }
+    Ok(())
+}
+
+#[test]
+fn aegis_bastion_nova_has_repeatable_same_pass_shield_seat_components() {
+    use sim_render::procedural_sfx::{SfxParams, synthesize, synthesize_with_components};
+
+    let kind = SfxKind::from_slug("aegis-bastion-nova").expect("registered Signature recipe");
+    assert!(SfxKind::SIGNATURE_RECIPES.contains(&kind) && !SfxKind::ALL.contains(&kind));
+    assert_eq!(kind.duration_ms(), 115);
+    assert_eq!(kind.len_samples(), 5_520);
+    for seed in [1, 48_209, 76_003, u64::MAX] {
+        for pitch in [0.5, 1.0, 2.0] {
+            for intensity in [0.0, 1.0] {
+                let params = SfxParams { pitch, intensity };
+                let plain = synthesize(kind, params, seed);
+                let tapped = synthesize_with_components(kind, params, seed);
+                assert_samples_bit_identical(&plain, &synthesize(kind, params, seed));
+                assert_samples_bit_identical(&plain, &tapped.composite);
+                assert!(plain.iter().all(|sample| sample.is_finite()));
+                assert_eq!(plain.last().copied(), Some(0.0));
+                assert_eq!(tapped.components.len(), 3);
+                for (part, name) in
+                    tapped
+                        .components
+                        .iter()
+                        .zip(["shield_seat", "bastion_lock", "plate_air"])
+                {
+                    assert_eq!(part.name, name);
+                    assert_eq!(part.samples.len(), plain.len());
+                    assert!(part.samples.iter().all(|sample| sample.is_finite()));
+                    assert!(peak(&part.samples) > 0.001);
+                }
+                assert!(plain.iter().enumerate().all(|(i, &sample)| {
+                    let sum: f64 = tapped
+                        .components
+                        .iter()
+                        .map(|part| f64::from(part.samples[i]))
+                        .sum();
+                    (f64::from(sample) - sum).abs() <= 1e-6
+                }));
+            }
+        }
+    }
+    let voice = synthesize(kind, SfxParams::default(), 48_209);
+    let low = band_energy_ratio(&voice, 20.0, 250.0);
+    let shield = band_energy_ratio(&voice, 320.0, 2_600.0);
+    assert!(low < 0.05, "sub-250 Hz energy too high: {low}");
+    assert!(
+        shield > 0.75,
+        "shield 320..2600 Hz identity too low: {shield}"
+    );
+}
+
+#[test]
 fn signature_axe_activation_preserves_enraged_impact_ko_and_mini_ko_mappings()
 -> Result<(), Box<dyn std::error::Error>> {
     use sim_core::UltimateMode;
@@ -1597,6 +1733,11 @@ fn assert_w6_voice_invariants(
             assert_eq!(sd.kind.slug(), "iaido-flash-cut");
             assert_eq!(cd.kind, SfxKind::UltimateTrigger);
             assert_eq!(sd.duration_samples, 4_320);
+            assert_eq!(sd.bus, AudioBusKind::Ultimate);
+        } else if idx == 4 {
+            assert_eq!(sd.kind.slug(), "aegis-bastion-nova");
+            assert_eq!(cd.kind, SfxKind::UltimateTrigger);
+            assert_eq!(sd.duration_samples, 5_520);
             assert_eq!(sd.bus, AudioBusKind::Ultimate);
         } else if idx == 5 {
             assert_eq!(sd.kind.slug(), "cyclone-volley");

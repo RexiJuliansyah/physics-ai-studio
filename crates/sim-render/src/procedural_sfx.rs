@@ -114,6 +114,8 @@ pub enum SfxKind {
     StarfallRicochet,
     /// Titan Bow Signature activation with drawn bowstring tension and aerodynamic wind vane.
     CycloneVolley,
+    /// Aegis Shield Signature activation with a damped metallic shield seat and plate latch.
+    AegisBastionNova,
 }
 
 impl SfxKind {
@@ -138,12 +140,13 @@ impl SfxKind {
     ];
 
     /// Weapon-specific Signature Ultimate procedural recipes (exposed via explicit slug).
-    pub const SIGNATURE_RECIPES: [Self; 5] = [
+    pub const SIGNATURE_RECIPES: [Self; 6] = [
         Self::GuillotineRampage,
         Self::IaidoFlashCut,
         Self::SeismicCleave,
         Self::StarfallRicochet,
         Self::CycloneVolley,
+        Self::AegisBastionNova,
     ];
 
     /// Rendered voice length in milliseconds (includes the decay tail).
@@ -160,6 +163,7 @@ impl SfxKind {
             Self::MagicCast => 75,
             Self::CycloneVolley => 85,
             Self::StarfallRicochet => 105,
+            Self::AegisBastionNova => 115,
             Self::HazardGrind => 150,
             Self::ShieldBlock => 190,
             Self::UltimateTrigger => 340,
@@ -212,6 +216,7 @@ impl SfxKind {
             Self::SeismicCleave => "SeismicCleave",
             Self::StarfallRicochet => "StarfallRicochet",
             Self::CycloneVolley => "CycloneVolley",
+            Self::AegisBastionNova => "AegisBastionNova",
             Self::KoFinish => "KoFinish",
             Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
@@ -238,6 +243,7 @@ impl SfxKind {
             Self::SeismicCleave => "seismic-cleave",
             Self::StarfallRicochet => "starfall-ricochet",
             Self::CycloneVolley => "cyclone-volley",
+            Self::AegisBastionNova => "aegis-bastion-nova",
             Self::KoFinish => "ko-finish",
             Self::MiniKo => "mini-ko",
             Self::WallTap => "wall-tap",
@@ -265,6 +271,7 @@ impl SfxKind {
             "seismic-cleave" | "seismiccleave" => Some(Self::SeismicCleave),
             "starfall-ricochet" | "starfallricochet" => Some(Self::StarfallRicochet),
             "cyclone-volley" | "cyclonevolley" => Some(Self::CycloneVolley),
+            "aegis-bastion-nova" | "aegisbastionnova" => Some(Self::AegisBastionNova),
             "ko-finish" | "kofinish" => Some(Self::KoFinish),
             "mini-ko" | "miniko" => Some(Self::MiniKo),
             "wall-tap" | "walltap" => Some(Self::WallTap),
@@ -597,6 +604,7 @@ fn synthesize_inner(
         SfxKind::SeismicCleave => seismic_cleave(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::StarfallRicochet => starfall_ricochet(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::CycloneVolley => cyclone_volley(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::AegisBastionNova => aegis_bastion_nova(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
         SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
@@ -1340,6 +1348,85 @@ fn cyclone_volley(
 
             record_components(&mut tap, &[string_tension, bow_fibers, wind_vane]);
             string_tension + bow_fibers + wind_vane
+        })
+        .collect()
+}
+
+fn aegis_bastion_nova(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
+    // Aegis Shield Signature activation (115 ms / 5,520 samples): a hard-locking shield seat
+    // of three damped metallic chassis modes (350 / 540 / 865 Hz), a brief 1.5–2.8 kHz plate
+    // latch, and restrained 480–1,400 Hz pressure air with no sub-250 Hz body.
+    const MODES: [(f32, f32, f32); 3] = [
+        (350.0, 0.42, 0.085),
+        (540.0, 0.30, 0.072),
+        (865.0, 0.18, 0.060),
+    ];
+    const LOCK_DURATION: f32 = 0.018;
+    const AIR_START: f32 = 0.006;
+    const AIR_DURATION: f32 = 0.065;
+
+    let modes = MODES.map(|(frequency, level, duration)| {
+        (
+            frequency * pitch * rng.next_bipolar().mul_add(0.005, 1.0),
+            level,
+            duration,
+            rng.next_unit() * TAU,
+        )
+    });
+    let latch_hz = 2_150.0 * pitch * rng.next_bipolar().mul_add(0.005, 1.0);
+    let lock_lo = (1_500.0 * pitch).clamp(700.0, 4_800.0);
+    let lock_hi = (2_800.0 * pitch).clamp(lock_lo + 300.0, 8_000.0);
+    let mut lock_band = Biquad::band(lock_lo, lock_hi);
+    let air_lo = (480.0 * pitch).clamp(300.0, 2_400.0);
+    let air_hi = (1_400.0 * pitch).clamp(air_lo + 250.0, 5_600.0);
+    let mut air_band = Biquad::band(air_lo, air_hi);
+    let mut air_highpass = Biquad::highpass((420.0 * pitch).clamp(280.0, 2_000.0), 0.707);
+
+    let seat_gain = intensity.mul_add(0.14, 1.0);
+    let lock_gain = intensity.mul_add(0.10, 1.0);
+
+    push_component_samples(&mut tap, &["shield_seat", "bastion_lock", "plate_air"], n);
+
+    (0..n)
+        .map(|index| {
+            let t = time_at(index);
+            let shield_seat = modes
+                .iter()
+                .map(|&(frequency, level, duration, phase)| {
+                    (TAU * frequency * t + phase).sin()
+                        * level
+                        * decay((t - 0.004).max(0.0), duration)
+                })
+                .sum::<f32>()
+                * attack(t, 0.004)
+                * seat_gain;
+
+            let bastion_lock = if t < LOCK_DURATION {
+                let tick = lock_band.process(rng.next_bipolar()) * 0.95
+                    + (TAU * latch_hz * t).sin() * 0.16;
+                tick * attack(t, 0.0015) * decay(t, LOCK_DURATION) * lock_gain
+            } else {
+                0.0
+            };
+
+            let air_time = t - AIR_START;
+            let plate_air = if (0.0..AIR_DURATION).contains(&air_time) {
+                air_highpass.process(air_band.process(rng.next_bipolar()))
+                    * attack(air_time, 0.010)
+                    * decay(air_time, AIR_DURATION)
+                    * 0.42
+            } else {
+                0.0
+            };
+
+            record_components(&mut tap, &[shield_seat, bastion_lock, plate_air]);
+            shield_seat + bastion_lock + plate_air
         })
         .collect()
 }

@@ -35,6 +35,7 @@ Valid `<SLUG>` values (also accepts `snake_case` or `UpperCamelCase`):
   - `seismic-cleave` is the Dragon Slayer activation (`SfxKind::SeismicCleave`, 160 ms, 7,680 samples). Its three in-pass components are `blade_pressure`, `loaded_air` and `stone_grain`.
   - `starfall-ricochet` is the Arcane Wand activation (`SfxKind::StarfallRicochet`, 105 ms, 5,040 samples). Its three in-pass components are `arcane_chime`, `crystal_sparkle` and `star_shimmer`.
   - `cyclone-volley` is the Titan Bow activation (`SfxKind::CycloneVolley`, 85 ms, 4,080 samples). Its three in-pass components are `string_tension`, `bow_fibers` and `wind_vane`.
+  - `aegis-bastion-nova` is the Aegis Shield activation (`SfxKind::AegisBastionNova`, 115 ms, 5,520 samples). Its three in-pass components are `shield_seat`, `bastion_lock` and `plate_air`.
 
 **Legacy catalog compatibility:** `SfxKind::ALL` intentionally retains the original 14 legacy recipes, `--recipe all` intentionally enumerates only those 14 legacy recipes in `CATALOG_COMPONENT_PRIORITY` order (`33` total components under the `32`-file cap, with `HazardGrind.grit` recorded as omitted), and the default legacy 19-cue reel (`sim-cli sfx-preview [--out ...] [--seed ...]`) remains unchanged and bit-identical. Inspect Signature-only recipes and all of their components directly via `--recipe <SLUG> --emit-components` (for example, `--recipe guillotine-rampage --emit-components`).
 
