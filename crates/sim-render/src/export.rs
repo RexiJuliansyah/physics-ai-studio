@@ -4546,8 +4546,8 @@ mod tests {
         );
         assert_eq!(
             sig_kinds.get("aegis_shield").copied(),
-            Some(crate::procedural_sfx::SfxKind::UltimateTrigger),
-            "export.rs Signature Aegis Shield activation must retain UltimateTrigger"
+            Some(crate::procedural_sfx::SfxKind::AegisBastionNova),
+            "export.rs Signature Aegis Shield activation must route to AegisBastionNova"
         );
         assert_eq!(
             cls_kinds.get("executioner_axe").copied(),
