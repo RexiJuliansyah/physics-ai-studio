@@ -643,7 +643,7 @@ pub fn build_scene_mesh_selected(
             cam,
             &contestant_map,
             &orb_palettes,
-            snapshot,
+            (snapshot, fx),
             raid_mode,
             selection,
         );
@@ -2798,7 +2798,7 @@ fn draw_signature_effects(
     cam: Camera2D,
     contestant_map: &BTreeMap<&str, &ContestantConfig>,
     orb_palettes: &BTreeMap<&str, OrbPalette>,
-    snapshot: &RenderSnapshot,
+    (snapshot, fx): (&RenderSnapshot, &FxState),
     raid_mode: bool,
     selection: Option<&PreviewSelection<'_>>,
 ) {
@@ -2837,7 +2837,14 @@ fn draw_signature_effects(
                 draw_sig_gladiator_crescent(mesh, cam, eff, primary, secondary, t_mult);
             }
             SignatureKind::IaidoFlashCut => {
-                draw_sig_iaido_flash_cut(mesh, cam, eff, primary, secondary, t_mult);
+                draw_sig_iaido_flash_cut(
+                    mesh,
+                    cam,
+                    eff,
+                    [primary, secondary],
+                    t_mult,
+                    (&snapshot.bodies, fx, contestant_map),
+                );
             }
             SignatureKind::SeismicCleave => {
                 draw_sig_seismic_cleave(mesh, cam, eff, primary, secondary, t_mult);
@@ -3083,92 +3090,757 @@ fn draw_sig_gladiator_crescent(
     );
 }
 
+const IAIDO_MIN_SEGMENT_M: f32 = 0.035;
+
+#[derive(Clone, Copy)]
+struct IaidoAxis {
+    origin: [f32; 2],
+    direction: [f32; 2],
+}
+
+impl IaidoAxis {
+    fn point(self, along: f32, across: f32) -> [f32; 2] {
+        let [x, y] = self.direction;
+        [
+            self.origin[0] + along * x - across * y,
+            self.origin[1] + along * y + across * x,
+        ]
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn blocked_span(self, center: [f32; 2], radius: f64, span: [f32; 2]) -> Option<[f32; 2]> {
+        let [x, y] = self.direction.map(f64::from);
+        let dx = f64::from(center[0]) - f64::from(self.origin[0]);
+        let dy = f64::from(center[1]) - f64::from(self.origin[1]);
+        let along = dx * x + dy * y;
+        let across = dx * y - dy * x;
+        let chord_sq = radius * radius - across * across;
+        if !along.is_finite() || !chord_sq.is_finite() || chord_sq <= 0.0 {
+            return None;
+        }
+        let half = chord_sq.sqrt();
+        let left = (along - half).max(f64::from(span[0]));
+        let right = (along + half).min(f64::from(span[1]));
+        // Narrow only after clipping the chord to the finite candidate span.
+        (left < right).then_some([left as f32, right as f32])
+    }
+}
+
+struct IaidoStroke {
+    axis: IaidoAxis,
+    span: [f32; 2],
+    width: f32,
+    edge_width: f32,
+    opacity: f32,
+    speed: f32,
+}
+
+fn iaido_stroke(
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    caster: Option<&BodySnapshot>,
+    fx: &FxState,
+) -> Option<IaidoStroke> {
+    if !eff.origin.into_iter().all(f32::is_finite)
+        || !eff.target_pos.into_iter().all(f32::is_finite)
+        || !eff.angle_rad.is_finite()
+        || !(0.0..=1.0).contains(&eff.progress)
+        || !eff.radius_m.is_finite()
+        || eff.radius_m <= 0.0
+        || caster.is_some_and(|body| body.eliminated)
+    {
+        return None;
+    }
+    let p = eff.progress;
+    match eff.phase {
+        SignaturePhase::Telegraph => {
+            let (sin, cos) = eff.angle_rad.sin_cos();
+            let body_r = caster.map_or(eff.radius_m - 1.2, |body| body.body_radius);
+            if !body_r.is_finite() || body_r <= 0.0 {
+                return None;
+            }
+            let origin = caster.map_or(eff.origin, |body| {
+                jittered_world_pos(cam, body.position, fx, &body.id)
+            });
+            let near = body_r + 0.19;
+            let length = (eff.radius_m * 0.48).clamp(0.74, 1.02) * (0.94 + 0.06 * p);
+            Some(IaidoStroke {
+                axis: IaidoAxis {
+                    origin,
+                    direction: [cos, sin],
+                },
+                span: [near, near + length],
+                width: 0.14,
+                edge_width: 0.035,
+                opacity: 0.60 + 0.30 * p,
+                speed: 0.0,
+            })
+        }
+        SignaturePhase::Active | SignaturePhase::Detonate => {
+            let dx = eff.target_pos[0] - eff.origin[0];
+            let dy = eff.target_pos[1] - eff.origin[1];
+            let length = dx.hypot(dy);
+            // Arena and cog projection can lengthen the requested blink. Bound
+            // pathological spans in display space without replacing valid endpoints.
+            let view_diagonal = cam.width_px.hypot(cam.height_px) / cam.effective_ppm();
+            if !(IAIDO_MIN_SEGMENT_M..=2.0 * view_diagonal).contains(&length) {
+                return None;
+            }
+            let axis = IaidoAxis {
+                origin: eff.origin,
+                direction: [dx / length, dy / length],
+            };
+            let inset = (length * 0.08).min(0.055);
+            let span = [inset, length - inset];
+            if eff.phase == SignaturePhase::Active {
+                let speed = (1.0 - p * 4.0).max(0.0);
+                Some(IaidoStroke {
+                    axis,
+                    span,
+                    width: (0.11 + 0.15 * speed).min(eff.radius_m * 0.75),
+                    edge_width: 0.032 + 0.012 * speed,
+                    opacity: 0.56 + 0.34 * speed,
+                    speed,
+                })
+            } else {
+                // Recover the evaluated step from normalized progress and the
+                // configured duration. Held snapshots repeat the same geometry.
+                let total = caster.map_or(44, |body| body.ultimate_duration_ticks.max(44));
+                let detonate_steps = u16::try_from(total - 23).unwrap_or(u16::MAX);
+                let fade = 1.0 - (p * f32::from(detonate_steps)) / 6.0;
+                (fade > 0.0).then_some(IaidoStroke {
+                    axis,
+                    span,
+                    width: 0.09 + 0.13 * fade,
+                    edge_width: 0.042,
+                    opacity: fade,
+                    speed: 0.0,
+                })
+            }
+        }
+    }
+}
+
+fn iaido_blocked_spans(
+    cam: Camera2D,
+    axis: IaidoAxis,
+    span: [f32; 2],
+    clearance: f32,
+    bodies: &[BodySnapshot],
+    fx: &FxState,
+    contestants: &BTreeMap<&str, &ContestantConfig>,
+) -> Option<Vec<[f32; 2]>> {
+    // Use the same displayed transforms as the fighter layer, including interpolation
+    // and jitter. Clip marks in place around silhouettes instead of shifting the anchors.
+    let mut blocked = Vec::new();
+    for body in bodies.iter().filter(|body| !body.eliminated) {
+        let radius = body.body_radius;
+        let pos = jittered_world_pos(cam, body.position, fx, &body.id);
+        if !radius.is_finite() || radius <= 0.0 || !pos.into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let boss = body.role == FighterRole::RaidBoss
+            || contestants
+                .get(body.id.as_str())
+                .is_some_and(|cfg| cfg.role == FighterRole::RaidBoss);
+        let padding = f64::from(0.04 + clearance);
+        blocked.extend(axis.blocked_span(
+            pos,
+            f64::from(radius) + f64::from(orb_ink_outline_m(boss, 1.0)) + padding,
+            span,
+        ));
+        if boss {
+            // Enclose the rendered crown band, points, and outline jewels.
+            let r = radius.max(0.2);
+            let crown = [pos[0], pos[1] + 1.37 * r + 0.08];
+            if !crown[1].is_finite() {
+                return None;
+            }
+            let jewel = (r * 0.105).clamp(0.05, 0.12) + 0.03;
+            let crown_radius = f64::from(0.66 * r + jewel).hypot(f64::from(0.37 * r + jewel));
+            blocked.extend(axis.blocked_span(crown, crown_radius + padding, span));
+        }
+    }
+    blocked.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    Some(blocked)
+}
+
+fn iaido_tint(mut base: LinearColor, tint: LinearColor, weight: f32) -> LinearColor {
+    for (channel, tint) in base.iter_mut().zip(tint) {
+        *channel = *channel * (1.0 - weight) + tint * weight;
+    }
+    base
+}
+
 fn draw_sig_iaido_flash_cut(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     eff: &SignatureEffectSnapshot,
-    primary: LinearColor,
-    secondary: LinearColor,
-    t_mult: f32,
+    colors: [LinearColor; 2],
+    thickness: f32,
+    (bodies, fx, contestants): (
+        &[BodySnapshot],
+        &FxState,
+        &BTreeMap<&str, &ContestantConfig>,
+    ),
 ) {
-    match eff.phase {
-        SignaturePhase::Telegraph => {
-            let r = (eff.radius_m * (1.25 - 0.55 * eff.progress)).max(0.35);
-            mesh.push_world_ring(
+    if !(0.75..=1.45).contains(&thickness) || !colors.into_iter().flatten().all(f32::is_finite) {
+        return;
+    }
+    let caster = bodies.iter().find(|body| body.id == eff.runner_id);
+    let Some(IaidoStroke {
+        axis,
+        span,
+        width,
+        edge_width,
+        opacity,
+        speed,
+    }) = iaido_stroke(cam, eff, caster, fx)
+    else {
+        return;
+    };
+    let [axis_x, _] = axis.direction;
+    let accent = speed > 0.15 && axis_x.abs() > 0.1;
+    let accent_offset = 0.16 * thickness;
+    let clearance = if accent {
+        accent_offset + 0.018 * thickness
+    } else {
+        width.max(edge_width) * thickness * 0.5
+    };
+    let Some(blocked) = iaido_blocked_spans(cam, axis, span, clearance, bodies, fx, contestants)
+    else {
+        return;
+    };
+    let [primary, secondary] = colors;
+    let steel = iaido_tint(ARENA_IRON_BASE, primary, 0.56);
+    let edge = iaido_tint(IMPACT_FLASH_IVORY, secondary, 0.35);
+    let mut start = span[0];
+    let mut accent_drawn = false;
+    for [left, right] in blocked.into_iter().chain([[span[1], span[1]]]) {
+        let end = left.min(span[1]);
+        let length = end - start;
+        if length >= IAIDO_MIN_SEGMENT_M {
+            push_iaido_blade(
+                mesh,
                 cam,
-                eff.origin,
-                (r - 0.09 * t_mult).max(0.1),
-                r,
-                20,
-                with_alpha(primary, 0.45 + 0.40 * eff.progress),
+                axis,
+                [start, end],
+                [width, thickness],
+                0.0,
+                with_alpha(ARENA_INK_OUTLINE, 0.86 * opacity),
             );
-        }
-        SignaturePhase::Active => {
-            // Orb afterimage silhouettes along `[origin, target_pos]` + razor-thin tension cut line.
-            let body_r = eff.radius_m.clamp(0.35, 1.1);
-            for ghost in 0..4_u8 {
-                let frac = f32::from(ghost) / 4.0;
-                let gx = eff.origin[0] + (eff.target_pos[0] - eff.origin[0]) * frac;
-                let gy = eff.origin[1] + (eff.target_pos[1] - eff.origin[1]) * frac;
-                let g_alpha = (0.14 + 0.20 * frac) * (1.0 - eff.progress * 0.55);
-                mesh.push_world_circle(
+            push_iaido_blade(
+                mesh,
+                cam,
+                axis,
+                [start, end],
+                [width * 0.65, thickness],
+                0.0,
+                with_alpha(steel, 0.94 * opacity),
+            );
+            push_iaido_blade(
+                mesh,
+                cam,
+                axis,
+                [start + length * 0.48, end],
+                [edge_width, thickness],
+                0.0,
+                with_alpha(edge, opacity * if eff.empowered { 1.0 } else { 0.92 }),
+            );
+            if !accent_drawn && accent && length > 0.82 {
+                push_iaido_blade(
+                    mesh,
                     cam,
-                    [gx, gy],
-                    body_r * 0.94,
-                    16,
-                    with_alpha(primary, g_alpha),
+                    axis,
+                    [start + length * 0.12, start + length * 0.50],
+                    [0.036, thickness],
+                    accent_offset * axis_x.signum(),
+                    with_alpha(edge, 0.54 * speed),
                 );
-                mesh.push_world_ring(
-                    cam,
-                    [gx, gy],
-                    body_r * 0.76,
-                    body_r * 0.96,
-                    16,
-                    with_alpha(ARENA_INK_OUTLINE, g_alpha * 1.1),
+                accent_drawn = true;
+            }
+        }
+        start = start.max(right);
+        if start >= span[1] {
+            break;
+        }
+    }
+}
+
+/// Width is the full distance across the blade shoulder before role scaling.
+fn push_iaido_blade(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    axis: IaidoAxis,
+    [start, end]: [f32; 2],
+    [width, thickness]: [f32; 2],
+    offset: f32,
+    color: LinearColor,
+) {
+    let length = end - start;
+    if !length.is_finite()
+        || length < IAIDO_MIN_SEGMENT_M * 0.5
+        || !width.is_finite()
+        || width <= 0.0
+    {
+        return;
+    }
+    let half = width.min(length * 0.55) * thickness * 0.5;
+    let heel = start + length * 0.13;
+    let shoulder = start + length * 0.72;
+    let center = axis.point(shoulder, offset);
+    let points = [
+        axis.point(start, offset),
+        axis.point(heel, offset - half * 0.24),
+        axis.point(shoulder, offset - half),
+        axis.point(end, offset),
+        axis.point(shoulder, offset + half),
+        axis.point(heel, offset + half * 0.24),
+    ];
+    let [cx, cy] = cam.world_to_ndc(center);
+    let projected = points.map(|point| cam.world_to_ndc(point));
+    for ([ax, ay], [bx, by]) in projected
+        .into_iter()
+        .zip(projected.into_iter().cycle().skip(1))
+    {
+        let area = (ax - cx) * (by - cy) - (ay - cy) * (bx - cx);
+        if !area.is_finite() || area <= 0.0 {
+            return;
+        }
+    }
+    mesh.push_world_convex_polygon(cam, center, &points, color);
+}
+
+#[cfg(test)]
+mod iaido_geometry_tests {
+    use super::*;
+    use crate::mesh::VERTEX_STRIDE_BYTES;
+    use sim_core::{CompiledMatch, MatchConfig, SimulationWorld, build_duel_match};
+
+    fn fixture() -> (MatchConfig, RenderSnapshot) {
+        let cfg = build_duel_match(48_209, "demon_katana", "aegis_shield").unwrap();
+        let compiled = CompiledMatch::try_new(&cfg).unwrap();
+        let snapshot = SimulationWorld::from_compiled(&compiled, 48_209)
+            .unwrap()
+            .snapshot();
+        (cfg, snapshot)
+    }
+
+    fn effect(phase: SignaturePhase, progress: f32) -> SignatureEffectSnapshot {
+        SignatureEffectSnapshot {
+            runner_id: "demon_katana".into(),
+            kind: SignatureKind::IaidoFlashCut,
+            phase,
+            progress,
+            origin: [0.0, 0.0],
+            target_pos: [4.0, 0.0],
+            angle_rad: 0.0,
+            radius_m: match phase {
+                SignaturePhase::Telegraph => 1.75,
+                SignaturePhase::Active => 0.55,
+                SignaturePhase::Detonate => 1.45,
+            },
+            step_index: 0,
+            empowered: false,
+        }
+    }
+
+    fn camera() -> Camera2D {
+        Camera2D::screen_only(crate::RenderConfig::new(crate::AspectRatio::Widescreen16x9))
+    }
+
+    fn overlay(cfg: &MatchConfig, snapshot: &RenderSnapshot, runner: &str) -> MeshBuilder {
+        overlay_with_fx(cfg, snapshot, runner, &FxState::default())
+    }
+
+    fn overlay_with_fx(
+        cfg: &MatchConfig,
+        snapshot: &RenderSnapshot,
+        runner: &str,
+        fx: &FxState,
+    ) -> MeshBuilder {
+        let mut mesh = MeshBuilder::default();
+        build_scene_mesh_selected(
+            &mut mesh,
+            camera(),
+            &cfg.arena,
+            &cfg.contestants,
+            snapshot,
+            fx,
+            RenderTheme::Colosseum,
+            None,
+            None,
+            Some(&PreviewSelection {
+                runner_id: runner,
+                context_runner_id: None,
+                mode: DiagnosticLayerMode::OverlayOnly,
+                draw_signature: true,
+                owner_projectiles: false,
+                global_fx: false,
+            }),
+        );
+        mesh
+    }
+
+    fn render(eff: SignatureEffectSnapshot) -> MeshBuilder {
+        let (cfg, mut snapshot) = fixture();
+        snapshot.bodies.clear();
+        snapshot.signature_effects = vec![eff];
+        overlay(&cfg, &snapshot, "demon_katana")
+    }
+
+    fn triangles(mesh: &MeshBuilder) -> Vec<[[f32; 2]; 3]> {
+        let cam = camera();
+        let vertices: Vec<_> = mesh
+            .vertex_bytes()
+            .as_chunks::<VERTEX_STRIDE_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| {
+                assert!(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|bytes| f32::from_le_bytes(*bytes).is_finite())
+                );
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()) * cam.width_px / 80.0,
+                    f32::from_le_bytes(bytes[4..8].try_into().unwrap()) * cam.height_px / 80.0,
+                ]
+            })
+            .collect();
+        mesh.index_bytes()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|bytes| {
+                std::array::from_fn(|i| {
+                    vertices
+                        [u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize]
+                })
+            })
+            .collect()
+    }
+
+    fn assert_clear(mesh: &MeshBuilder, center: [f32; 2], radius: f32) {
+        for triangle in triangles(mesh) {
+            let mut all_left = true;
+            let mut all_right = true;
+            for i in 0..3 {
+                let [ax, ay] = triangle[i];
+                let [bx, by] = triangle[(i + 1) % 3];
+                let (dx, dy) = (bx - ax, by - ay);
+                let (cx, cy) = (center[0] - ax, center[1] - ay);
+                let side = dx * cy - dy * cx;
+                all_left &= side >= 0.0;
+                all_right &= side <= 0.0;
+                let edge_len_sq = dx * dx + dy * dy;
+                if edge_len_sq > 1e-10 {
+                    let t = ((cx * dx + cy * dy) / edge_len_sq).clamp(0.0, 1.0);
+                    assert!((cx - t * dx).hypot(cy - t * dy) >= radius - 1e-4);
+                }
+            }
+            assert!(!all_left && !all_right, "triangle encloses the body center");
+        }
+    }
+
+    fn assert_span(mesh: &MeshBuilder, length: f32) {
+        let triangles = triangles(mesh);
+        assert_ne!(triangles.as_slice(), &[] as &[[[f32; 2]; 3]]);
+        let mut winding = 0.0;
+        for [[ax, ay], [bx, by], [cx, cy]] in triangles {
+            for x in [ax, bx, cx] {
+                assert!(
+                    (-0.0001..=length + 0.0001).contains(&x),
+                    "x={x}, length={length}"
                 );
             }
-            // Thin katana cut line (single crisp line — NOT an X mark).
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                eff.target_pos,
-                0.10 * t_mult,
-                with_alpha(ARENA_INK_OUTLINE, 0.85),
-            );
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                eff.target_pos,
-                0.045 * t_mult,
-                with_alpha(IMPACT_FLASH_IVORY, 0.92),
+            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            assert!(area.abs() > 1e-7);
+            if winding == 0.0 {
+                winding = area.signum();
+            }
+            assert!(area * winding > 0.0, "inconsistent winding");
+        }
+    }
+
+    #[test]
+    fn iaido_telegraph_is_directional_and_mirrors_aim() {
+        let mut cue = effect(SignaturePhase::Telegraph, 0.6);
+        cue.target_pos = [-10.0, 4.0];
+        let forward = triangles(&render(cue.clone()));
+        cue.angle_rad = PI;
+        let reverse = triangles(&render(cue));
+        assert_ne!(forward.as_slice(), &[] as &[[[f32; 2]; 3]]);
+        assert_eq!(forward.len(), reverse.len());
+        for (a, b) in forward.iter().flatten().zip(reverse.iter().flatten()) {
+            assert!(a[0] > 0.55 && a[1].abs() < 0.3);
+            assert!((a[0] + b[0]).abs() < 1e-4 && (a[1] + b[1]).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn iaido_blink_uses_the_recorded_segment_even_when_wall_clamped() {
+        for length in [0.45, 4.0, 6.2, 12.15] {
+            let mut cue = effect(SignaturePhase::Active, 0.0);
+            cue.target_pos = [length, 0.0];
+            cue.angle_rad = FRAC_PI_4;
+            assert_span(&render(cue), length);
+        }
+        let mut oblique = effect(SignaturePhase::Active, 0.0);
+        oblique.target_pos = [3.8, 0.9];
+        let right = triangles(&render(oblique.clone()));
+        oblique.target_pos[0] = -oblique.target_pos[0];
+        let left = triangles(&render(oblique));
+        assert_eq!(right.len(), left.len());
+        for [x, y] in right.iter().flatten() {
+            assert!(
+                left.iter()
+                    .flatten()
+                    .any(|[a, b]| (x + a).abs() < 1e-4 && (y - b).abs() < 1e-4)
             );
         }
-        SignaturePhase::Detonate => {
-            // Brief clean flash detonation along the slash line that fades out completely.
-            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
-            let width = (0.24 * fade + 0.04) * t_mult;
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                eff.target_pos,
-                width + 0.06 * t_mult,
-                with_alpha(ARENA_INK_OUTLINE, 0.78 * fade),
-            );
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                eff.target_pos,
-                width,
-                with_alpha(primary, 0.85 * fade),
-            );
-            mesh.push_world_segment(
-                cam,
-                eff.origin,
-                eff.target_pos,
-                width * 0.45,
-                with_alpha(secondary, 0.92 * fade),
+    }
+
+    #[test]
+    fn iaido_invalid_snapshot_geometry_is_omitted() {
+        let cue = effect(SignaturePhase::Active, 0.0);
+        let mut invalid = [(); 9].map(|()| cue.clone());
+        invalid[0].target_pos = [0.0, 0.0];
+        invalid[1].target_pos = [0.001, 0.0];
+        invalid[2].origin = [f32::NAN, 0.0];
+        invalid[3].target_pos = [f32::INFINITY, 0.0];
+        invalid[4].angle_rad = f32::NAN;
+        invalid[5].radius_m = f32::INFINITY;
+        invalid[6].progress = f32::NAN;
+        invalid[7].target_pos = [5000.0, 0.0];
+        invalid[8].progress = -0.25;
+        for (index, cue) in invalid.into_iter().enumerate() {
+            assert_eq!(
+                render(cue).index_count(),
+                0,
+                "malformed snapshot case {index}"
             );
         }
+    }
+
+    #[test]
+    fn iaido_telegraph_respects_actual_boss_body_and_rejects_invalid_body_radius() {
+        let (mut cfg, mut snapshot) = fixture();
+        cfg.contestants
+            .iter_mut()
+            .find(|c| c.id == "demon_katana")
+            .unwrap()
+            .role = FighterRole::RaidBoss;
+        snapshot.bodies.retain(|b| b.id == "demon_katana");
+        snapshot.bodies[0].role = FighterRole::RaidBoss;
+        snapshot.bodies[0].position = [0.0, 0.0];
+        snapshot.bodies[0].body_radius = 1.15;
+        let mut cue = effect(SignaturePhase::Telegraph, 0.3);
+        cue.radius_m = 2.35;
+        snapshot.signature_effects = vec![cue];
+        let mesh = overlay(&cfg, &snapshot, "demon_katana");
+        assert!(mesh.index_count() > 0);
+        assert_clear(&mesh, [0.0, 0.0], 1.27);
+        snapshot.bodies[0].body_radius = f32::NAN;
+        assert_eq!(overlay(&cfg, &snapshot, "demon_katana").index_count(), 0);
+    }
+
+    #[test]
+    fn iaido_interpolated_fighter_clears_the_mark_without_moving_its_anchors() {
+        let (cfg, mut previous) = fixture();
+        previous.bodies.retain(|b| b.id == "demon_katana");
+        previous.bodies[0].position = [4.0, 0.0];
+        previous.signature_effects = vec![effect(SignaturePhase::Active, 0.5)];
+        let mut next = previous.clone();
+        next.bodies[0].position = [0.0, 0.0];
+        let display = crate::cinematic::interpolate_snapshot(&previous, &next, 0.5);
+        let mesh = overlay(&cfg, &display, "demon_katana");
+        assert_clear(&mesh, [2.0, 0.0], 0.64);
+        assert_span(&mesh, 4.0);
+        let points = triangles(&mesh);
+        assert!(points.iter().flatten().any(|[x, _]| *x < 1.0));
+        assert!(points.iter().flatten().any(|[x, _]| *x > 3.0));
+    }
+
+    #[test]
+    fn iaido_role_scales_width_once_through_the_real_dispatch() {
+        let (mut cfg, mut snapshot) = fixture();
+        cfg.contestants
+            .iter_mut()
+            .find(|c| c.id == "aegis_shield")
+            .unwrap()
+            .role = FighterRole::RaidBoss;
+        snapshot.bodies.retain(|b| b.id == "demon_katana");
+        snapshot.bodies[0].position = [8.0, 4.0];
+        let caster = cfg
+            .contestants
+            .iter()
+            .position(|c| c.id == "demon_katana")
+            .unwrap();
+        for length in [4.0, 0.22] {
+            let mut cue = effect(SignaturePhase::Active, 0.5);
+            cue.target_pos[0] = length;
+            snapshot.signature_effects = vec![cue];
+            let widths = [
+                FighterRole::Normal,
+                FighterRole::Raider,
+                FighterRole::RaidBoss,
+            ]
+            .map(|role| {
+                cfg.contestants[caster].role = role;
+                snapshot.bodies[0].role = role;
+                let mesh = overlay(&cfg, &snapshot, "demon_katana");
+                triangles(&mesh)
+                    .iter()
+                    .flatten()
+                    .fold(0.0_f32, |max, [_, y]| max.max(y.abs()))
+            });
+            assert!(
+                (widths[1] / widths[0] - 0.75).abs() < 0.01,
+                "{length}: {widths:?}"
+            );
+            assert!(
+                (widths[2] / widths[0] - 1.45).abs() < 0.01,
+                "{length}: {widths:?}"
+            );
+            assert!((0.04..=0.07).contains(&widths[0]), "{length}: {widths:?}");
+        }
+    }
+
+    #[test]
+    fn iaido_clips_around_a_jittered_boss_crown() {
+        let (mut cfg, mut snapshot) = fixture();
+        let boss = "aegis_shield";
+        cfg.contestants
+            .iter_mut()
+            .find(|c| c.id == boss)
+            .unwrap()
+            .role = FighterRole::RaidBoss;
+        snapshot.bodies.retain(|b| b.id == boss);
+        snapshot.bodies[0].role = FighterRole::RaidBoss;
+        snapshot.bodies[0].position = [0.0, 0.0];
+        snapshot.bodies[0].body_radius = 1.15;
+        let mut fx = FxState::default();
+        fx.trigger_orb_jitter(boss, [1.0, 0.0], 0.22, 5);
+        let [x, y] = jittered_world_pos(camera(), [0.0, 0.0], &fx, boss);
+        assert!(x.abs() > 0.01);
+        let mut cue = effect(SignaturePhase::Active, 0.5);
+        cue.origin = [x + 0.932_337, y + 1.291_107];
+        cue.target_pos = [x + 0.795_365, y + 1.096_356];
+        snapshot.signature_effects = vec![cue];
+        assert_eq!(
+            overlay_with_fx(&cfg, &snapshot, "demon_katana", &fx).index_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn iaido_body_clearance_stays_closed_for_overflow_sized_radii() {
+        let (cfg, mut snapshot) = fixture();
+        snapshot.bodies.retain(|b| b.id == "aegis_shield");
+        snapshot.bodies[0].position = [2.0, 0.0];
+        snapshot.bodies[0].body_radius = 2.0e19;
+        snapshot.signature_effects = vec![effect(SignaturePhase::Active, 0.5)];
+        assert_eq!(overlay(&cfg, &snapshot, "demon_katana").index_count(), 0);
+    }
+
+    #[test]
+    fn iaido_duplicate_weapon_runners_keep_separate_geometry() {
+        let (mut cfg, mut snapshot) = fixture();
+        let katana = cfg
+            .contestants
+            .iter()
+            .find(|c| c.id == "demon_katana")
+            .unwrap()
+            .clone();
+        let mut other = katana;
+        other.id = "second_katana".into();
+        cfg.contestants.push(other);
+        snapshot.bodies.clear();
+        let first = effect(SignaturePhase::Active, 0.5);
+        let mut second = first.clone();
+        second.runner_id = "second_katana".into();
+        second.origin[1] = 3.0;
+        second.target_pos[1] = 3.0;
+        snapshot.signature_effects = vec![first, second];
+        for (runner, y) in [("demon_katana", 0.0), ("second_katana", 3.0)] {
+            let points = triangles(&overlay(&cfg, &snapshot, runner));
+            assert_ne!(points.as_slice(), &[] as &[[[f32; 2]; 3]]);
+            assert!(points.iter().flatten().all(|p| (p[1] - y).abs() < 0.15));
+        }
+        let (_, original) = fixture();
+        let mut first_body = original
+            .bodies
+            .into_iter()
+            .find(|b| b.id == "demon_katana")
+            .unwrap();
+        first_body.position = [0.0, 0.0];
+        let mut second_body = first_body.clone();
+        second_body.id = "second_katana".into();
+        second_body.position = [0.0, 3.0];
+        snapshot.bodies = vec![first_body, second_body];
+        let first = effect(SignaturePhase::Telegraph, 0.25);
+        let mut second = first.clone();
+        second.runner_id = "second_katana".into();
+        // Both effect origins match. The selected rendered body supplies the different transform.
+        snapshot.signature_effects = vec![first, second];
+        let second_only = triangles(&overlay(&cfg, &snapshot, "second_katana"));
+        assert_ne!(second_only.as_slice(), &[] as &[[[f32; 2]; 3]]);
+        assert!(
+            second_only
+                .iter()
+                .flatten()
+                .all(|p| (p[1] - 3.0).abs() < 0.15)
+        );
+    }
+
+    #[test]
+    fn iaido_held_snapshot_is_deterministic_and_disappears_with_the_effect() {
+        let (cfg, mut snapshot) = fixture();
+        snapshot.bodies.clear();
+        snapshot.signature_effects = vec![effect(SignaturePhase::Active, 0.08)];
+        snapshot.hit_stop_ticks = 2;
+        let first = overlay(&cfg, &snapshot, "demon_katana");
+        snapshot.tick += 1;
+        snapshot.hit_stop_ticks -= 1;
+        let held = overlay(&cfg, &snapshot, "demon_katana");
+        assert!(first.index_count() > 0);
+        assert_eq!(first.vertex_bytes(), held.vertex_bytes());
+        assert_eq!(first.index_bytes(), held.index_bytes());
+        snapshot.signature_effects.clear();
+        assert_eq!(overlay(&cfg, &snapshot, "demon_katana").index_count(), 0);
+    }
+
+    #[test]
+    fn iaido_release_draws_without_marks_and_recovery_follows_normalized_progress() {
+        let cue = effect(SignaturePhase::Detonate, 0.0);
+        let onset = render(cue.clone());
+        assert_span(&onset, 4.0);
+        let mut marked = cue.clone();
+        marked.step_index = 4;
+        assert_eq!(onset.vertex_bytes(), render(marked).vertex_bytes());
+        let mut recovery = cue.clone();
+        recovery.progress = 5.0 / 21.0;
+        let fading = render(recovery.clone());
+        assert!(fading.index_count() > 0);
+        assert_ne!(onset.vertex_bytes(), fading.vertex_bytes());
+        recovery.progress = 7.0 / 21.0;
+        assert_eq!(render(recovery.clone()).index_count(), 0);
+        recovery.progress = 7.0 / 41.0;
+        assert!(
+            render(recovery.clone()).index_count() > 0,
+            "absent-body diagnostic uses the nominal duration"
+        );
+        let (cfg, mut snapshot) = fixture();
+        snapshot.bodies.retain(|b| b.id == "demon_katana");
+        snapshot.bodies[0].position = [5.0, 2.0];
+        snapshot.bodies[0].ultimate_duration_ticks = 64;
+        snapshot.signature_effects = vec![recovery];
+        assert_eq!(overlay(&cfg, &snapshot, "demon_katana").index_count(), 0);
+        snapshot.signature_effects[0].progress = 5.0 / 41.0;
+        assert!(overlay(&cfg, &snapshot, "demon_katana").index_count() > 0);
     }
 }
 
@@ -4097,7 +4769,7 @@ mod axe_geometry_tests {
                 camera(),
                 &contestant_map,
                 &orb_palettes,
-                &snapshot,
+                (&snapshot, &FxState::default()),
                 raid_mode,
                 None,
             );
