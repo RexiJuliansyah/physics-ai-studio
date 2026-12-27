@@ -2828,7 +2828,14 @@ fn draw_signature_effects(
 
         match eff.kind {
             SignatureKind::CycloneVolley => {
-                draw_sig_cyclone_volley(mesh, cam, eff, primary, secondary, t_mult);
+                draw_sig_cyclone_volley(
+                    mesh,
+                    cam,
+                    eff,
+                    [primary, secondary],
+                    t_mult,
+                    &snapshot.bodies,
+                );
             }
             SignatureKind::TripleSkewer => {
                 draw_sig_triple_skewer(mesh, cam, eff, primary, secondary, t_mult);
@@ -2883,77 +2890,565 @@ fn draw_signature_effects(
     }
 }
 
+#[cfg(test)]
+mod cyclone_geometry_tests {
+    use super::*;
+    use crate::mesh::VERTEX_STRIDE_BYTES;
+    use sim_core::{CompiledMatch, SimulationWorld, build_duel_match};
+
+    fn effect(phase: SignaturePhase, progress: f32, step_index: u8) -> SignatureEffectSnapshot {
+        SignatureEffectSnapshot {
+            runner_id: "titan_bow".into(),
+            kind: SignatureKind::CycloneVolley,
+            phase,
+            progress,
+            origin: [0.0, 0.0],
+            target_pos: [0.0, 0.0],
+            angle_rad: 0.0,
+            radius_m: 1.9,
+            step_index,
+            empowered: false,
+        }
+    }
+
+    fn camera() -> Camera2D {
+        Camera2D::screen_only(crate::RenderConfig::new(crate::AspectRatio::Widescreen16x9))
+    }
+
+    fn render_with(
+        eff: SignatureEffectSnapshot,
+        role: FighterRole,
+        eliminated: bool,
+        enemy_pos: Option<[f32; 2]>,
+    ) -> MeshBuilder {
+        let mut config = build_duel_match(48_209, "titan_bow", "aegis_shield").unwrap();
+        for c in &mut config.contestants {
+            if c.id == "titan_bow" {
+                c.role = role;
+            } else if role == FighterRole::Raider {
+                c.role = FighterRole::RaidBoss;
+            }
+        }
+        let compiled = CompiledMatch::try_new(&config).unwrap();
+        let mut snapshot = SimulationWorld::from_compiled(&compiled, 48_209)
+            .unwrap()
+            .snapshot();
+        if let Some(caster) = snapshot.bodies.iter_mut().find(|b| b.id == "titan_bow") {
+            caster.position = [0.0, 0.0];
+            caster.role = role;
+            caster.eliminated = eliminated;
+        }
+        if let Some(pos) = enemy_pos {
+            if let Some(enemy) = snapshot.bodies.iter_mut().find(|b| b.id != "titan_bow") {
+                enemy.position = pos;
+                enemy.eliminated = false;
+            }
+        } else {
+            snapshot.bodies.retain(|b| b.id == "titan_bow");
+        }
+        snapshot.signature_effects = vec![eff];
+        let mut mesh = MeshBuilder::default();
+        build_scene_mesh_selected(
+            &mut mesh,
+            camera(),
+            &config.arena,
+            &config.contestants,
+            &snapshot,
+            &FxState::default(),
+            RenderTheme::Colosseum,
+            None,
+            None,
+            Some(&PreviewSelection {
+                runner_id: "titan_bow",
+                context_runner_id: None,
+                mode: DiagnosticLayerMode::OverlayOnly,
+                draw_signature: true,
+                owner_projectiles: false,
+                global_fx: false,
+            }),
+        );
+        mesh
+    }
+
+    fn triangles(mesh: &MeshBuilder) -> Vec<[[f32; 2]; 3]> {
+        let cam = camera();
+        let vertices: Vec<_> = mesh
+            .vertex_bytes()
+            .as_chunks::<VERTEX_STRIDE_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| {
+                assert!(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|num| f32::from_le_bytes(*num).is_finite())
+                );
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()) * cam.width_px / 80.0,
+                    f32::from_le_bytes(bytes[4..8].try_into().unwrap()) * cam.height_px / 80.0,
+                ]
+            })
+            .collect();
+        mesh.index_bytes()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|bytes| {
+                std::array::from_fn(|i| {
+                    vertices
+                        [u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cyclone_discards_non_finite_and_degenerate_inputs() {
+        for invalid_radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut invalid = effect(SignaturePhase::Telegraph, 0.5, 0);
+            invalid.radius_m = invalid_radius;
+            assert_eq!(
+                render_with(invalid, FighterRole::Normal, false, None).index_count(),
+                0
+            );
+        }
+        let mut nan_angle = effect(SignaturePhase::Active, 0.25, 2);
+        nan_angle.angle_rad = f32::NAN;
+        assert_eq!(
+            render_with(nan_angle, FighterRole::Normal, false, None).index_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn cyclone_telegraph_is_directional_and_mirrors_aim() {
+        let mut cue = effect(SignaturePhase::Telegraph, 0.6, 0);
+        let fwd = triangles(&render_with(cue.clone(), FighterRole::Normal, false, None));
+        assert_ne!(fwd.as_slice(), &[] as &[[[f32; 2]; 3]]);
+        let fwd_n = f32::from(u16::try_from(fwd.len() * 3).unwrap_or(u16::MAX));
+        let fwd_x: f32 = fwd.iter().flatten().map(|p| p[0]).sum::<f32>() / fwd_n;
+        assert!(
+            fwd_x > 0.05,
+            "telegraph must point forward (mean_x={fwd_x})"
+        );
+        cue.angle_rad = PI;
+        let rev = triangles(&render_with(cue, FighterRole::Normal, false, None));
+        let rev_n = f32::from(u16::try_from(rev.len() * 3).unwrap_or(u16::MAX));
+        let rev_x: f32 = rev.iter().flatten().map(|p| p[0]).sum::<f32>() / rev_n;
+        assert!(
+            rev_x < -0.05 && (fwd_x + rev_x).abs() < 1e-3,
+            "reversing aim must mirror telegraph (fwd={fwd_x}, rev={rev_x})"
+        );
+    }
+
+    #[test]
+    fn cyclone_active_tracks_spin_and_step_repeats_on_hold_and_trims_for_raider() {
+        let step1 = effect(SignaturePhase::Active, 0.15, 2);
+        let mut step2 = step1.clone();
+        step2.angle_rad = 1.2;
+        step2.step_index = 4;
+        let m1 = render_with(step1.clone(), FighterRole::Normal, false, None);
+        let m2 = render_with(step2, FighterRole::Normal, false, None);
+        assert!(m1.index_count() > 0 && m2.index_count() > 0);
+        assert_ne!(m1.vertex_bytes(), m2.vertex_bytes());
+        assert_eq!(
+            m1.vertex_bytes(),
+            render_with(step1.clone(), FighterRole::Normal, false, None).vertex_bytes()
+        );
+        let raider = render_with(step1, FighterRole::Raider, false, None);
+        assert!(raider.index_count() > 0 && raider.index_count() < m1.index_count());
+    }
+
+    #[test]
+    fn cyclone_detonate_fades_cleanly_and_clears_on_elimination() {
+        let early = effect(SignaturePhase::Detonate, 0.25, 10);
+        assert!(render_with(early.clone(), FighterRole::Normal, false, None).index_count() > 0);
+        assert_eq!(
+            render_with(early, FighterRole::Normal, true, None).index_count(),
+            0
+        );
+        assert_eq!(
+            render_with(
+                effect(SignaturePhase::Detonate, 1.0, 10),
+                FighterRole::Normal,
+                false,
+                None
+            )
+            .index_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn cyclone_clears_living_bodies_and_boss_crown() {
+        let enemy_pos = [1.85, 0.0];
+        let cue = effect(SignaturePhase::Active, 0.2, 3);
+        let tris = triangles(&render_with(
+            cue,
+            FighterRole::Normal,
+            false,
+            Some(enemy_pos),
+        ));
+        assert_ne!(tris.as_slice(), &[] as &[[[f32; 2]; 3]]);
+        for tri in tris {
+            for i in 0..3 {
+                let [ax, ay] = tri[i];
+                let [bx, by] = tri[(i + 1) % 3];
+                let (dx, dy) = (bx - ax, by - ay);
+                let (cx, cy) = (enemy_pos[0] - ax, enemy_pos[1] - ay);
+                let len_sq = dx * dx + dy * dy;
+                let t = if len_sq > 1e-10 {
+                    ((cx * dx + cy * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                assert!((cx - t * dx).hypot(cy - t * dy) >= 0.64);
+            }
+        }
+    }
+}
+
 fn draw_sig_cyclone_volley(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     eff: &SignatureEffectSnapshot,
-    primary: LinearColor,
-    secondary: LinearColor,
-    t_mult: f32,
+    [primary, secondary]: [LinearColor; 2],
+    thickness: f32,
+    bodies: &[BodySnapshot],
 ) {
-    let r = eff.radius_m.clamp(0.8, 3.2);
-    let band = 0.11 * t_mult;
+    if !eff.progress.is_finite()
+        || !eff.angle_rad.is_finite()
+        || !eff.radius_m.is_finite()
+        || eff.radius_m <= 0.1
+        || !eff.origin.into_iter().all(f32::is_finite)
+        || !(0.75..=1.45).contains(&thickness)
+        || !primary.into_iter().chain(secondary).all(f32::is_finite)
+    {
+        return;
+    }
+    let caster = bodies.iter().find(|body| body.id == eff.runner_id);
+    if caster.is_some_and(|body| body.eliminated || !body.position.into_iter().all(f32::is_finite))
+    {
+        return;
+    }
+    let center = caster.map_or(eff.origin, |body| body.position);
+    let caster_r = caster.map_or(0.55, |body| {
+        if body.body_radius.is_finite() && body.body_radius > 0.0 {
+            body.body_radius
+        } else {
+            0.55
+        }
+    });
+    let boss_pad = if caster.is_some_and(|body| body.role == FighterRole::RaidBoss) {
+        0.24
+    } else {
+        0.0
+    };
+    let progress = eff.progress.clamp(0.0, 1.0);
+    let inner_floor = caster_r + boss_pad + 0.14;
+    let base_r = eff.radius_m.clamp(inner_floor + 0.24, 3.2);
+    let wind_tint = iaido_tint(ARENA_IRON_BASE, primary, 0.56);
+    let edge_tint = iaido_tint(IMPACT_FLASH_IVORY, secondary, 0.25);
+
     match eff.phase {
         SignaturePhase::Telegraph => {
-            let cur_r = r * (1.28 - 0.28 * eff.progress);
-            mesh.push_world_ring(
+            draw_cyclone_telegraph(
+                mesh,
                 cam,
-                eff.origin,
-                (cur_r - band).max(0.1),
-                cur_r,
-                24,
-                with_alpha(primary, 0.35 + 0.35 * eff.progress),
+                eff.angle_rad,
+                center,
+                [progress, inner_floor, base_r, thickness],
+                [wind_tint, edge_tint],
+                bodies,
             );
         }
         SignaturePhase::Active => {
-            // Rotating 360-degree cyclone arcs framed in thin dark ink.
-            for arm in 0..3_u8 {
-                let start = eff.angle_rad + f32::from(arm) * (TAU / 3.0);
-                let end = start + 1.35;
-                mesh.push_world_arc_ring(
+            draw_cyclone_active(
+                mesh,
+                cam,
+                eff,
+                center,
+                [inner_floor, base_r, thickness],
+                [wind_tint, edge_tint],
+                bodies,
+            );
+        }
+        SignaturePhase::Detonate => {
+            let fade = (1.0 - progress).powi(2);
+            if fade <= 0.01 {
+                return;
+            }
+            let cur_r = (base_r * (1.02 + 0.22 * progress)).max(inner_floor + 0.16);
+            let fin_count: u8 = if thickness < 1.0 { 2 } else { 3 };
+            for idx in 0..fin_count {
+                let lead =
+                    eff.angle_rad + progress * 0.45 + f32::from(idx) * (TAU / f32::from(fin_count));
+                push_cyclone_ribbon(
+                    mesh,
                     cam,
-                    eff.origin,
-                    (r - band - 0.04).max(0.1),
-                    r + 0.04,
-                    start,
-                    end,
-                    12,
-                    with_alpha(ARENA_INK_OUTLINE, 0.55),
+                    center,
+                    [lead - 0.85, lead],
+                    [cur_r - 0.05 * thickness, cur_r + 0.08 * progress],
+                    0.075 * thickness * fade.sqrt(),
+                    with_alpha(wind_tint, 0.48 * fade),
+                    inner_floor,
+                    bodies,
                 );
-                mesh.push_world_arc_ring(
+                push_cyclone_ribbon(
+                    mesh,
                     cam,
-                    eff.origin,
-                    (r - band).max(0.1),
-                    r,
-                    start,
-                    end,
-                    12,
-                    with_alpha(primary, 0.78),
-                );
-                mesh.push_world_arc_ring(
-                    cam,
-                    eff.origin,
-                    (r - band * 0.45).max(0.1),
-                    r,
-                    end - 0.45,
-                    end,
-                    6,
-                    with_alpha(secondary, 0.88),
+                    center,
+                    [lead - 0.35, lead],
+                    [cur_r, cur_r + 0.08 * progress],
+                    0.032 * thickness * fade.sqrt(),
+                    with_alpha(edge_tint, 0.65 * fade),
+                    inner_floor,
+                    bodies,
                 );
             }
         }
-        SignaturePhase::Detonate => {
-            let fade = (1.0 - eff.progress).clamp(0.0, 1.0);
-            mesh.push_world_ring(
-                cam,
-                eff.origin,
-                (r - band * 0.7).max(0.1),
-                r + 0.15 * eff.progress,
-                24,
-                with_alpha(secondary, 0.45 * fade),
-            );
-        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cyclone_telegraph(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    aim: f32,
+    center: [f32; 2],
+    [progress, inner_floor, base_r, thickness]: [f32; 4],
+    [wind_tint, edge_tint]: [LinearColor; 2],
+    bodies: &[BodySnapshot],
+) {
+    let cur_r = (base_r * (1.16 - 0.18 * progress)).max(inner_floor + 0.18);
+    let alpha = 0.42 + 0.44 * progress;
+    // Two asymmetric wind ribbons sweeping forward toward `aim` (readable bowstring draw).
+    for sign in [-1.0_f32, 1.0_f32] {
+        let start_a = aim + sign * (1.35 - 0.22 * progress);
+        let end_a = aim + sign * 0.10;
+        let span = if sign > 0.0 {
+            [end_a, start_a]
+        } else {
+            [start_a, end_a]
+        };
+        push_cyclone_ribbon(
+            mesh,
+            cam,
+            center,
+            span,
+            [cur_r + 0.10 * thickness, cur_r],
+            (0.085 + 0.04 * progress) * thickness,
+            with_alpha(ARENA_INK_OUTLINE, 0.64 * alpha),
+            inner_floor,
+            bodies,
+        );
+        push_cyclone_ribbon(
+            mesh,
+            cam,
+            center,
+            span,
+            [cur_r + 0.08 * thickness, cur_r],
+            (0.060 + 0.03 * progress) * thickness,
+            with_alpha(wind_tint, 0.68 * alpha),
+            inner_floor,
+            bodies,
+        );
+    }
+    push_cyclone_needle(
+        mesh,
+        cam,
+        center,
+        aim,
+        [
+            (cur_r - 0.08 * thickness).max(inner_floor),
+            cur_r + (0.34 + 0.14 * progress) * thickness,
+        ],
+        (0.075 + 0.03 * progress) * thickness,
+        [
+            with_alpha(ARENA_INK_OUTLINE, 0.78 * alpha),
+            with_alpha(edge_tint, 0.90 * alpha),
+        ],
+        bodies,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cyclone_active(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    center: [f32; 2],
+    [inner_floor, base_r, thickness]: [f32; 3],
+    [wind_tint, edge_tint]: [LinearColor; 2],
+    bodies: &[BodySnapshot],
+) {
+    let lead = eff.angle_rad;
+    let cur_r = (base_r * 0.98).max(inner_floor + 0.18);
+    // Primary sleek tapered slipstream ribbon trailing behind the current bow release angle.
+    push_cyclone_ribbon(
+        mesh,
+        cam,
+        center,
+        [lead - 1.95, lead + 0.04],
+        [cur_r * 0.90, cur_r + 0.04 * thickness],
+        0.135 * thickness,
+        with_alpha(ARENA_INK_OUTLINE, 0.68),
+        inner_floor,
+        bodies,
+    );
+    push_cyclone_ribbon(
+        mesh,
+        cam,
+        center,
+        [lead - 1.85, lead + 0.04],
+        [cur_r * 0.91, cur_r + 0.03 * thickness],
+        0.095 * thickness,
+        with_alpha(wind_tint, 0.68),
+        inner_floor,
+        bodies,
+    );
+    push_cyclone_ribbon(
+        mesh,
+        cam,
+        center,
+        [lead - 0.72, lead + 0.04],
+        [cur_r * 0.96, cur_r + 0.04 * thickness],
+        0.045 * thickness,
+        with_alpha(edge_tint, 0.90),
+        inner_floor,
+        bodies,
+    );
+
+    // Secondary outer wind fins (2 for Normal/Boss, trimmed to 1 for Raider clarity in Raid).
+    let fin_count: u8 = if thickness < 1.0 { 1 } else { 2 };
+    for idx in 0..fin_count {
+        let offset = 2.05 + f32::from(idx) * 2.05;
+        let fin_lead = lead - offset;
+        let fin_r = cur_r + (0.14 + 0.06 * f32::from(idx)) * thickness;
+        push_cyclone_ribbon(
+            mesh,
+            cam,
+            center,
+            [fin_lead - 1.05, fin_lead],
+            [fin_r - 0.10 * thickness, fin_r],
+            0.072 * thickness,
+            with_alpha(ARENA_INK_OUTLINE, 0.48),
+            inner_floor,
+            bodies,
+        );
+        push_cyclone_ribbon(
+            mesh,
+            cam,
+            center,
+            [fin_lead - 0.98, fin_lead],
+            [fin_r - 0.09 * thickness, fin_r],
+            0.048 * thickness,
+            with_alpha(wind_tint, 0.56),
+            inner_floor,
+            bodies,
+        );
+    }
+
+    // Crisp radial release needle aligned to current volley angle (scales with step pulse).
+    if eff.step_index > 0 {
+        let step_accent = 0.75 + 0.25 * f32::from(eff.step_index % 2);
+        push_cyclone_needle(
+            mesh,
+            cam,
+            center,
+            lead,
+            [
+                (cur_r - 0.04 * thickness).max(inner_floor),
+                cur_r + 0.34 * thickness * step_accent,
+            ],
+            0.068 * thickness,
+            [
+                with_alpha(ARENA_INK_OUTLINE, 0.72),
+                with_alpha(edge_tint, 0.88),
+            ],
+            bodies,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cyclone_ribbon(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    [start_a, end_a]: [f32; 2],
+    [start_r, end_r]: [f32; 2],
+    max_width: f32,
+    color: LinearColor,
+    inner_floor: f32,
+    bodies: &[BodySnapshot],
+) {
+    const SEGMENTS: u8 = 12;
+    if color[3] <= 0.005 || max_width <= 0.004 || (end_a - start_a).abs() < 0.01 {
+        return;
+    }
+    let sample = |idx: u8| {
+        let u = f32::from(idx) / f32::from(SEGMENTS);
+        let angle = start_a + (end_a - start_a) * u;
+        let radius = (start_r + (end_r - start_r) * u).max(inner_floor + 0.06);
+        let taper = (PI * u).sin().powf(0.75) * (0.35 + 0.65 * u);
+        let half = (max_width * taper * 0.5).max(0.004);
+        let r0 = (radius - half).max(inner_floor);
+        let r1 = (radius + half).max(r0 + 0.006);
+        let (s, c) = angle.sin_cos();
+        [
+            [center[0] + c * r0, center[1] + s * r0],
+            [center[0] + c * r1, center[1] + s * r1],
+        ]
+    };
+    let mut prev = sample(0);
+    for idx in 1..=SEGMENTS {
+        let next = sample(idx);
+        let quad = [prev[0], prev[1], next[1], next[0]];
+        push_starfall_quad(mesh, cam, quad, color, bodies);
+        prev = next;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cyclone_needle(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    angle: f32,
+    [r0, r1]: [f32; 2],
+    half_width: f32,
+    [ink_color, edge_color]: [LinearColor; 2],
+    bodies: &[BodySnapshot],
+) {
+    if r1 - r0 < 0.03 || half_width < 0.005 {
+        return;
+    }
+    let (s, c) = angle.sin_cos();
+    let pt = |along: f32, across: f32| {
+        [
+            center[0] + c * along - s * across,
+            center[1] + s * along + c * across,
+        ]
+    };
+    let mid = r0 + (r1 - r0) * 0.28;
+    let ink_pad = 0.025;
+    let ink = [
+        pt((r0 - ink_pad).max(0.05), 0.0),
+        pt(mid, -(half_width + ink_pad)),
+        pt(r1 + ink_pad * 1.4, 0.0),
+        pt(mid, half_width + ink_pad),
+    ];
+    push_starfall_quad(mesh, cam, ink, ink_color, bodies);
+    let edge = [
+        pt(r0, 0.0),
+        pt(mid, -half_width),
+        pt(r1, 0.0),
+        pt(mid, half_width),
+    ];
+    push_starfall_quad(mesh, cam, edge, edge_color, bodies);
 }
 
 fn draw_sig_triple_skewer(
