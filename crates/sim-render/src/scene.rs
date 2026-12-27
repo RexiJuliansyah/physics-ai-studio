@@ -2860,7 +2860,14 @@ fn draw_signature_effects(
                 draw_sig_aegis_bastion_nova(mesh, cam, eff, primary, secondary, t_mult);
             }
             SignatureKind::StarfallRicochet => {
-                draw_sig_starfall_ricochet(mesh, cam, eff, primary, secondary, t_mult);
+                draw_sig_starfall_ricochet(
+                    mesh,
+                    cam,
+                    eff,
+                    [primary, secondary],
+                    t_mult,
+                    &snapshot.bodies,
+                );
             }
             SignatureKind::GuillotineRampage => {
                 draw_sig_guillotine_rampage(
@@ -4299,57 +4306,679 @@ fn draw_sig_aegis_bastion_nova(
     }
 }
 
+#[cfg(test)]
+mod starfall_geometry_tests {
+    use super::*;
+    use crate::mesh::VERTEX_STRIDE_BYTES;
+    use sim_core::{CompiledMatch, SimulationWorld, build_duel_match};
+
+    fn effect(phase: SignaturePhase, progress: f32, step_index: u8) -> SignatureEffectSnapshot {
+        SignatureEffectSnapshot {
+            runner_id: "arcane_wand".into(),
+            kind: SignatureKind::StarfallRicochet,
+            phase,
+            progress,
+            origin: [0.0, 0.0],
+            target_pos: [3.5, 0.0],
+            angle_rad: 0.0,
+            radius_m: 1.9,
+            step_index,
+            empowered: false,
+        }
+    }
+
+    fn camera() -> Camera2D {
+        Camera2D::screen_only(crate::RenderConfig::new(crate::AspectRatio::Widescreen16x9))
+    }
+
+    fn render_with(
+        eff: SignatureEffectSnapshot,
+        role: FighterRole,
+        eliminated: bool,
+        enemy_pos: Option<[f32; 2]>,
+    ) -> MeshBuilder {
+        let mut config = build_duel_match(48_209, "arcane_wand", "aegis_shield").unwrap();
+        for c in &mut config.contestants {
+            if c.id == "arcane_wand" {
+                c.role = role;
+            } else if role == FighterRole::Raider {
+                c.role = FighterRole::RaidBoss;
+            }
+        }
+        let compiled = CompiledMatch::try_new(&config).unwrap();
+        let mut snapshot = SimulationWorld::from_compiled(&compiled, 48_209)
+            .unwrap()
+            .snapshot();
+        if let Some(caster) = snapshot.bodies.iter_mut().find(|b| b.id == "arcane_wand") {
+            caster.position = [0.0, 0.0];
+            caster.role = role;
+            caster.eliminated = eliminated;
+        }
+        if let Some(pos) = enemy_pos {
+            if let Some(enemy) = snapshot.bodies.iter_mut().find(|b| b.id != "arcane_wand") {
+                enemy.position = pos;
+                enemy.eliminated = false;
+            }
+        } else {
+            snapshot.bodies.retain(|b| b.id == "arcane_wand");
+        }
+        snapshot.signature_effects = vec![eff];
+        let mut mesh = MeshBuilder::default();
+        build_scene_mesh_selected(
+            &mut mesh,
+            camera(),
+            &config.arena,
+            &config.contestants,
+            &snapshot,
+            &FxState::default(),
+            RenderTheme::Colosseum,
+            None,
+            None,
+            Some(&PreviewSelection {
+                runner_id: "arcane_wand",
+                context_runner_id: None,
+                mode: DiagnosticLayerMode::OverlayOnly,
+                draw_signature: true,
+                owner_projectiles: false,
+                global_fx: false,
+            }),
+        );
+        mesh
+    }
+
+    fn triangles(mesh: &MeshBuilder) -> Vec<[[f32; 2]; 3]> {
+        let cam = camera();
+        let vertices: Vec<_> = mesh
+            .vertex_bytes()
+            .as_chunks::<VERTEX_STRIDE_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| {
+                assert!(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|num| f32::from_le_bytes(*num).is_finite())
+                );
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()) * cam.width_px / 80.0,
+                    f32::from_le_bytes(bytes[4..8].try_into().unwrap()) * cam.height_px / 80.0,
+                ]
+            })
+            .collect();
+        mesh.index_bytes()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|bytes| {
+                std::array::from_fn(|i| {
+                    vertices
+                        [u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn starfall_discards_non_finite_and_degenerate_inputs() {
+        for invalid_radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut invalid = effect(SignaturePhase::Telegraph, 0.5, 0);
+            invalid.radius_m = invalid_radius;
+            assert_eq!(
+                render_with(invalid, FighterRole::Normal, false, None).index_count(),
+                0
+            );
+        }
+        let mut nan_angle = effect(SignaturePhase::Active, 0.25, 1);
+        nan_angle.angle_rad = f32::NAN;
+        assert_eq!(
+            render_with(nan_angle, FighterRole::Normal, false, None).index_count(),
+            0
+        );
+        let mut nan_origin = effect(SignaturePhase::Detonate, 0.2, 4);
+        nan_origin.origin = [f32::NAN, 0.0];
+        assert_eq!(
+            render_with(nan_origin, FighterRole::Normal, false, None).index_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn starfall_telegraph_is_directional_and_mirrors_aim() {
+        let mut cue = effect(SignaturePhase::Telegraph, 0.6, 0);
+        let forward_mesh = render_with(cue.clone(), FighterRole::Normal, false, None);
+        let forward_tris = triangles(&forward_mesh);
+        assert_ne!(forward_tris.as_slice(), &[] as &[[[f32; 2]; 3]]);
+        let forward_count = f32::from(u16::try_from(forward_tris.len() * 3).unwrap_or(u16::MAX));
+        let forward_mean_x: f32 =
+            forward_tris.iter().flatten().map(|p| p[0]).sum::<f32>() / forward_count;
+        assert!(
+            forward_mean_x > 0.05,
+            "telegraph sigil must orient forward along angle_rad (mean_x={forward_mean_x})"
+        );
+        cue.angle_rad = PI;
+        let reverse_mesh = render_with(cue, FighterRole::Normal, false, None);
+        let reverse_tris = triangles(&reverse_mesh);
+        let reverse_count = f32::from(u16::try_from(reverse_tris.len() * 3).unwrap_or(u16::MAX));
+        let reverse_mean_x: f32 =
+            reverse_tris.iter().flatten().map(|p| p[0]).sum::<f32>() / reverse_count;
+        assert!(
+            reverse_mean_x < -0.05 && (forward_mean_x + reverse_mean_x).abs() < 1e-3,
+            "reversing angle_rad must mirror telegraph direction (fwd={forward_mean_x}, rev={reverse_mean_x})"
+        );
+    }
+
+    #[test]
+    fn starfall_active_responds_to_step_index_repeats_on_hold_and_scales_for_raider() {
+        let step1 = effect(SignaturePhase::Active, 0.0, 1);
+        let step2 = effect(SignaturePhase::Active, 0.0, 2);
+        let mesh1 = render_with(step1.clone(), FighterRole::Normal, false, None);
+        let mesh2 = render_with(step2, FighterRole::Normal, false, None);
+        assert!(mesh1.index_count() > 0 && mesh2.index_count() > 0);
+        assert_ne!(
+            mesh1.vertex_bytes(),
+            mesh2.vertex_bytes(),
+            "different step_index fire facets must differ"
+        );
+        assert_eq!(
+            mesh1.vertex_bytes(),
+            render_with(step1.clone(), FighterRole::Normal, false, None).vertex_bytes(),
+            "held snapshot must repeat identical vertices"
+        );
+        let raider_mesh = render_with(step1, FighterRole::Raider, false, None);
+        assert!(raider_mesh.index_count() > 0);
+        assert!(
+            raider_mesh.index_count() < mesh1.index_count(),
+            "raider role must simplify sigil wedge density ({} vs {})",
+            raider_mesh.index_count(),
+            mesh1.index_count()
+        );
+    }
+
+    #[test]
+    fn starfall_detonate_fades_cleanly_and_clears_on_elimination() {
+        let early = effect(SignaturePhase::Detonate, 0.15, 4);
+        assert!(render_with(early.clone(), FighterRole::Normal, false, None).index_count() > 0);
+        assert_eq!(
+            render_with(early, FighterRole::Normal, true, None).index_count(),
+            0
+        );
+        assert_eq!(
+            render_with(
+                effect(SignaturePhase::Detonate, 1.0, 4),
+                FighterRole::Normal,
+                false,
+                None
+            )
+            .index_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn starfall_clears_living_bodies_and_boss_crown() {
+        let enemy_pos = [1.85, 0.0];
+        let cue = effect(SignaturePhase::Active, 0.0, 1);
+        let mesh = render_with(cue, FighterRole::Normal, false, Some(enemy_pos));
+        let tris = triangles(&mesh);
+        assert_ne!(tris.as_slice(), &[] as &[[[f32; 2]; 3]]);
+        let clearance = 0.65_f32;
+        for tri in tris {
+            for i in 0..3 {
+                let [ax, ay] = tri[i];
+                let [bx, by] = tri[(i + 1) % 3];
+                let (dx, dy) = (bx - ax, by - ay);
+                let (cx, cy) = (enemy_pos[0] - ax, enemy_pos[1] - ay);
+                let len_sq = dx * dx + dy * dy;
+                let t = if len_sq > 1e-10 {
+                    ((cx * dx + cy * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                assert!(
+                    (cx - t * dx).hypot(cy - t * dy) >= clearance - 1e-3,
+                    "sigil triangle encroached on enemy body clearance"
+                );
+            }
+        }
+    }
+}
+
 fn draw_sig_starfall_ricochet(
     mesh: &mut MeshBuilder,
     cam: Camera2D,
     eff: &SignatureEffectSnapshot,
-    primary: LinearColor,
-    secondary: LinearColor,
-    t_mult: f32,
+    [primary, secondary]: [LinearColor; 2],
+    thickness: f32,
+    bodies: &[BodySnapshot],
 ) {
-    let r = eff.radius_m.clamp(0.8, 2.8);
-    let fade = if eff.phase == SignaturePhase::Detonate {
-        (1.0 - eff.progress).clamp(0.0, 1.0)
+    if !eff.progress.is_finite()
+        || !eff.angle_rad.is_finite()
+        || !eff.radius_m.is_finite()
+        || eff.radius_m <= 0.1
+        || !eff.origin.into_iter().all(f32::is_finite)
+        || !(0.75..=1.45).contains(&thickness)
+        || !primary.into_iter().chain(secondary).all(f32::is_finite)
+    {
+        return;
+    }
+    let caster = bodies.iter().find(|body| body.id == eff.runner_id);
+    if caster.is_some_and(|body| body.eliminated || !body.position.into_iter().all(f32::is_finite))
+    {
+        return;
+    }
+    let center = caster.map_or(eff.origin, |body| body.position);
+    let caster_r = caster.map_or(0.55, |body| {
+        if body.body_radius.is_finite() && body.body_radius > 0.0 {
+            body.body_radius
+        } else {
+            0.55
+        }
+    });
+    let boss_pad = if caster.is_some_and(|body| body.role == FighterRole::RaidBoss) {
+        0.24
     } else {
-        0.82
+        0.0
     };
-    let rot = eff.angle_rad + eff.progress * 1.6;
-    let band = 0.09 * t_mult;
-    mesh.push_world_ring(
+    let progress = eff.progress.clamp(0.0, 1.0);
+    let inner_floor = caster_r + boss_pad + 0.14;
+    let base_r = eff.radius_m.clamp(inner_floor + 0.24, 3.0);
+    let body_tint = iaido_tint(ARENA_IRON_BASE, primary, 0.62);
+    let crystal_edge = iaido_tint(IMPACT_FLASH_IVORY, secondary, 0.28);
+    let wedge_count: u8 = if thickness < 1.0 { 4 } else { 6 };
+
+    match eff.phase {
+        SignaturePhase::Telegraph => {
+            draw_starfall_telegraph(
+                mesh,
+                cam,
+                eff,
+                center,
+                [progress, inner_floor, base_r, thickness],
+                [body_tint, crystal_edge],
+                wedge_count,
+                bodies,
+            );
+        }
+        SignaturePhase::Active => {
+            draw_starfall_active(
+                mesh,
+                cam,
+                eff,
+                center,
+                [progress, inner_floor, base_r, thickness],
+                [body_tint, crystal_edge],
+                wedge_count,
+                bodies,
+            );
+        }
+        SignaturePhase::Detonate => {
+            let fade = (1.0 - progress).powi(2);
+            if fade <= 0.01 {
+                return;
+            }
+            let cur_r = (base_r * (0.96 + 0.18 * progress)).max(inner_floor + 0.14);
+            let band = (0.12 * fade.sqrt() + 0.03) * thickness;
+            let inner_r = (cur_r - band).max(inner_floor);
+            let rot = eff.angle_rad + 1.15 + progress * 0.45;
+            let half_span = (TAU / f32::from(wedge_count)) * (0.24 * (0.55 + 0.45 * fade));
+            draw_starfall_ring(
+                mesh,
+                cam,
+                center,
+                [rot, half_span, inner_r, cur_r],
+                [
+                    with_alpha(ARENA_INK_OUTLINE, 0.68 * fade),
+                    with_alpha(body_tint, 0.60 * fade),
+                    with_alpha(crystal_edge, 0.72 * fade),
+                ],
+                wedge_count,
+                thickness,
+                bodies,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_starfall_telegraph(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    center: [f32; 2],
+    [progress, inner_floor, base_r, thickness]: [f32; 4],
+    [body_tint, crystal_edge]: [LinearColor; 2],
+    wedge_count: u8,
+    bodies: &[BodySnapshot],
+) {
+    let cur_r = (base_r * (1.12 - 0.18 * progress)).max(inner_floor + 0.16);
+    let band = (0.12 + 0.05 * progress) * thickness;
+    let inner_r = (cur_r - band).max(inner_floor);
+    let rot = eff.angle_rad + 0.22 * (1.0 - progress);
+    let alpha = 0.45 + 0.42 * progress;
+    draw_starfall_ring(
+        mesh,
         cam,
-        eff.origin,
-        (r - band - 0.035).max(0.15),
-        r + 0.035,
-        24,
-        with_alpha(ARENA_INK_OUTLINE, 0.55 * fade),
+        center,
+        [rot, (TAU / f32::from(wedge_count)) * 0.29, inner_r, cur_r],
+        [
+            with_alpha(ARENA_INK_OUTLINE, 0.78 * alpha),
+            with_alpha(body_tint, 0.72 * alpha),
+            with_alpha(crystal_edge, 0.62 * alpha),
+        ],
+        wedge_count,
+        thickness,
+        bodies,
     );
-    mesh.push_world_ring(
+    push_starfall_chevron(
+        mesh,
         cam,
-        eff.origin,
-        (r - band).max(0.15),
-        r,
-        24,
-        with_alpha(primary, 0.76 * fade),
+        center,
+        eff.angle_rad,
+        [
+            (cur_r - 0.04).max(inner_floor),
+            cur_r + (0.28 + 0.14 * progress) * thickness,
+        ],
+        (0.15 + 0.05 * progress) * thickness,
+        [
+            with_alpha(ARENA_INK_OUTLINE, 0.84 * alpha),
+            with_alpha(body_tint, 0.82 * alpha),
+            with_alpha(crystal_edge, 0.92 * alpha),
+        ],
+        bodies,
     );
-    for tick in 0..6_u8 {
-        let a = rot + f32::from(tick) * (TAU / 6.0);
-        let (s, c) = a.sin_cos();
-        let p0 = [
-            eff.origin[0] + c * (r * 0.72),
-            eff.origin[1] + s * (r * 0.72),
-        ];
-        let p1 = [
-            eff.origin[0] + c * (r * 1.18),
-            eff.origin[1] + s * (r * 1.18),
-        ];
-        mesh.push_world_segment(
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_starfall_ring(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    [rot, half_span, inner_r, outer_r]: [f32; 4],
+    colors: [LinearColor; 3],
+    wedge_count: u8,
+    thickness: f32,
+    bodies: &[BodySnapshot],
+) {
+    for idx in 0..wedge_count {
+        let angle = rot + f32::from(idx) * (TAU / f32::from(wedge_count));
+        push_starfall_wedge(
+            mesh,
             cam,
-            p0,
-            p1,
-            0.06 * t_mult,
-            with_alpha(secondary, 0.80 * fade),
+            center,
+            angle,
+            half_span,
+            [inner_r, outer_r],
+            colors,
+            thickness,
+            bodies,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_starfall_active(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    eff: &SignatureEffectSnapshot,
+    center: [f32; 2],
+    [progress, inner_floor, base_r, thickness]: [f32; 4],
+    [body_tint, crystal_edge]: [LinearColor; 2],
+    wedge_count: u8,
+    bodies: &[BodySnapshot],
+) {
+    let cur_r = (base_r * 0.96).max(inner_floor + 0.18);
+    let band = 0.14 * thickness;
+    let inner_r = (cur_r - band).max(inner_floor);
+    let step_idx = eff.step_index.saturating_sub(1).min(3);
+    let (spread, fire_mark) = match step_idx {
+        0 => (-0.16_f32, 0.0_f32),
+        1 => (0.16_f32, 8.0 / 34.0),
+        2 => (-0.06_f32, 16.0 / 34.0),
+        _ => (0.06_f32, 24.0 / 34.0),
+    };
+    let pulse = if eff.step_index == 0 {
+        0.35
+    } else if progress < fire_mark {
+        0.85
+    } else {
+        (1.0 - ((progress - fire_mark) * 34.0) / 6.0).clamp(0.18, 1.0)
+    };
+    let rot = eff.angle_rad + progress * 1.15 + f32::from(eff.step_index) * 0.18;
+    let half_span = (TAU / f32::from(wedge_count)) * 0.28;
+    let launch_angle = eff.angle_rad + spread;
+    let highlight_idx = step_idx % wedge_count;
+    for idx in 0..wedge_count {
+        let angle = rot + f32::from(idx) * (TAU / f32::from(wedge_count));
+        let highlight_boost = if idx == highlight_idx { 0.94 } else { 0.56 };
+        push_starfall_wedge(
+            mesh,
+            cam,
+            center,
+            angle,
+            half_span,
+            [inner_r, cur_r],
+            [
+                with_alpha(ARENA_INK_OUTLINE, 0.78),
+                with_alpha(body_tint, 0.74),
+                with_alpha(crystal_edge, highlight_boost),
+            ],
+            thickness,
+            bodies,
+        );
+    }
+    push_starfall_chevron(
+        mesh,
+        cam,
+        center,
+        launch_angle,
+        [
+            (cur_r - 0.06).max(inner_floor),
+            cur_r + (0.30 + 0.22 * pulse) * thickness,
+        ],
+        (0.14 + 0.08 * pulse) * thickness,
+        [
+            with_alpha(ARENA_INK_OUTLINE, 0.86 * (0.55 + 0.45 * pulse)),
+            with_alpha(body_tint, 0.84 * (0.55 + 0.45 * pulse)),
+            with_alpha(crystal_edge, 0.96 * (0.50 + 0.50 * pulse)),
+        ],
+        bodies,
+    );
+    if pulse > 0.30 && (thickness >= 1.0 || pulse > 0.50) {
+        for sign in [-1.0_f32, 1.0_f32] {
+            let shard_angle = launch_angle + sign * 0.18;
+            let shard_r0 = (cur_r + 0.04 * thickness).max(inner_floor);
+            let shard_r1 = shard_r0 + 0.24 * pulse * thickness;
+            push_starfall_chevron(
+                mesh,
+                cam,
+                center,
+                shard_angle,
+                [shard_r0, shard_r1],
+                0.065 * thickness,
+                [
+                    with_alpha(ARENA_INK_OUTLINE, 0.66 * pulse),
+                    with_alpha(body_tint, 0.62 * pulse),
+                    with_alpha(crystal_edge, 0.86 * pulse),
+                ],
+                bodies,
+            );
+        }
+    }
+}
+
+fn starfall_point(origin: [f32; 2], angle: f32, radius: f32) -> [f32; 2] {
+    let (s, c) = angle.sin_cos();
+    [origin[0] + c * radius, origin[1] + s * radius]
+}
+
+fn starfall_clear<const N: usize>(points: &[[f32; 2]; N], bodies: &[BodySnapshot]) -> bool {
+    if !points.iter().flatten().all(|coord| coord.is_finite()) {
+        return false;
+    }
+    bodies.iter().filter(|body| !body.eliminated).all(|body| {
+        if !body.position.into_iter().all(f32::is_finite)
+            || !body.body_radius.is_finite()
+            || body.body_radius <= 0.0
+        {
+            return false;
+        }
+        let crown = if body.role == FighterRole::RaidBoss {
+            0.22
+        } else {
+            0.0
+        };
+        let clearance = f64::from(body.body_radius) + crown + 0.10;
+        let [cx, cy] = body.position.map(f64::from);
+        let mut sides = [false; 2];
+        for (start, end) in points.iter().zip(points.iter().cycle().skip(1)) {
+            let [ax, ay] = start.map(f64::from);
+            let [bx, by] = end.map(f64::from);
+            let (dx, dy) = (bx - ax, by - ay);
+            let (x, y) = (cx - ax, cy - ay);
+            let cross = dx * y - dy * x;
+            sides[0] |= cross < 0.0;
+            sides[1] |= cross > 0.0;
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq == 0.0 {
+                0.0
+            } else {
+                ((x * dx + y * dy) / len_sq).clamp(0.0, 1.0)
+            };
+            let (near_x, near_y) = (x - t * dx, y - t * dy);
+            if near_x * near_x + near_y * near_y < clearance * clearance {
+                return false;
+            }
+        }
+        sides[0] && sides[1]
+    })
+}
+
+fn push_starfall_quad(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    quad: [[f32; 2]; 4],
+    color: LinearColor,
+    bodies: &[BodySnapshot],
+) {
+    if color[3] <= 0.005 || !starfall_clear(&quad, bodies) {
+        return;
+    }
+    let ndc = quad.map(|p| cam.world_to_ndc(p));
+    let area = (ndc[1][0] - ndc[0][0]) * (ndc[2][1] - ndc[0][1])
+        - (ndc[1][1] - ndc[0][1]) * (ndc[2][0] - ndc[0][0]);
+    if !area.is_finite() || area.abs() <= 1e-10 {
+        return;
+    }
+    let [a, b, c, d] = ndc.map(|p| mesh.push_ndc_vertex(p, color));
+    mesh.push_triangle(a, b, c);
+    mesh.push_triangle(a, c, d);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_starfall_wedge(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    angle: f32,
+    half_span: f32,
+    [inner_r, outer_r]: [f32; 2],
+    [ink_color, body_color, bevel_color]: [LinearColor; 3],
+    thickness: f32,
+    bodies: &[BodySnapshot],
+) {
+    if outer_r - inner_r < 0.03 || half_span < 0.02 {
+        return;
+    }
+    let ink_pad = 0.028 * thickness;
+    let bevel_w = ((outer_r - inner_r) * 0.34).max(0.024);
+    let build_half = |r0: f32, r1: f32, a0: f32, a1: f32, col: LinearColor, m: &mut MeshBuilder| {
+        let quad = [
+            starfall_point(center, a0, r0),
+            starfall_point(center, a0, r1),
+            starfall_point(center, a1, r1),
+            starfall_point(center, a1, r0),
+        ];
+        push_starfall_quad(m, cam, quad, col, bodies);
+    };
+    let mid_r = outer_r + 0.055 * thickness;
+    // Left and right faceted halves meeting at an outward crystal apex at `angle`.
+    for &(side_a, side_b) in &[(angle - half_span, angle), (angle, angle + half_span)] {
+        let (r0_a, r1_a, r0_b, r1_b) = if side_a < angle {
+            (inner_r, outer_r, inner_r + 0.02 * thickness, mid_r)
+        } else {
+            (inner_r + 0.02 * thickness, mid_r, inner_r, outer_r)
+        };
+        let ink_quad = [
+            starfall_point(center, side_a, (r0_a - ink_pad).max(0.05)),
+            starfall_point(center, side_a, r1_a + ink_pad),
+            starfall_point(center, side_b, r1_b + ink_pad),
+            starfall_point(center, side_b, (r0_b - ink_pad).max(0.05)),
+        ];
+        push_starfall_quad(mesh, cam, ink_quad, ink_color, bodies);
+        let body_quad = [
+            starfall_point(center, side_a, r0_a),
+            starfall_point(center, side_a, r1_a),
+            starfall_point(center, side_b, r1_b),
+            starfall_point(center, side_b, r0_b),
+        ];
+        push_starfall_quad(mesh, cam, body_quad, body_color, bodies);
+        build_half(
+            (r1_a - bevel_w).max(r0_a),
+            r1_a,
+            side_a,
+            side_b,
+            bevel_color,
+            mesh,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_starfall_chevron(
+    mesh: &mut MeshBuilder,
+    cam: Camera2D,
+    center: [f32; 2],
+    angle: f32,
+    [inner_r, outer_r]: [f32; 2],
+    half_width: f32,
+    [ink_color, body_color, edge_color]: [LinearColor; 3],
+    bodies: &[BodySnapshot],
+) {
+    if outer_r - inner_r < 0.04 || half_width < 0.01 {
+        return;
+    }
+    let (s, c) = angle.sin_cos();
+    let pt = |along: f32, across: f32| {
+        [
+            center[0] + c * along - s * across,
+            center[1] + s * along + c * across,
+        ]
+    };
+    let mid_r = inner_r + (outer_r - inner_r) * 0.38;
+    let ink_pad = 0.032;
+    let ink_diamond = [
+        pt((inner_r - ink_pad).max(0.05), 0.0),
+        pt(mid_r, -(half_width + ink_pad)),
+        pt(outer_r + ink_pad * 1.4, 0.0),
+        pt(mid_r, half_width + ink_pad),
+    ];
+    push_starfall_quad(mesh, cam, ink_diamond, ink_color, bodies);
+    let body_diamond = [
+        pt(inner_r, 0.0),
+        pt(mid_r, -half_width),
+        pt(outer_r, 0.0),
+        pt(mid_r, half_width),
+    ];
+    push_starfall_quad(mesh, cam, body_diamond, body_color, bodies);
+    let edge_diamond = [
+        pt(mid_r, 0.0),
+        pt(mid_r + (outer_r - mid_r) * 0.25, -half_width * 0.44),
+        pt(outer_r, 0.0),
+        pt(mid_r + (outer_r - mid_r) * 0.25, half_width * 0.44),
+    ];
+    push_starfall_quad(mesh, cam, edge_diamond, edge_color, bodies);
 }
 
 const AXE_DASH_END_PROGRESS: f32 = 0.35;
