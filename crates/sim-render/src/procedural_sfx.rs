@@ -110,6 +110,8 @@ pub enum SfxKind {
     IaidoFlashCut,
     /// Dragon Slayer Signature activation with loaded blade pressure and a dry stone accent.
     SeismicCleave,
+    /// Arcane Wand Signature activation with damped harmonic chime and crystalline sparkle.
+    StarfallRicochet,
 }
 
 impl SfxKind {
@@ -134,10 +136,11 @@ impl SfxKind {
     ];
 
     /// Weapon-specific Signature Ultimate procedural recipes (exposed via explicit slug).
-    pub const SIGNATURE_RECIPES: [Self; 3] = [
+    pub const SIGNATURE_RECIPES: [Self; 4] = [
         Self::GuillotineRampage,
         Self::IaidoFlashCut,
         Self::SeismicCleave,
+        Self::StarfallRicochet,
     ];
 
     /// Rendered voice length in milliseconds (includes the decay tail).
@@ -152,6 +155,7 @@ impl SfxKind {
             Self::ImpactPunch => 48,
             Self::BowRelease => 110,
             Self::MagicCast => 75,
+            Self::StarfallRicochet => 105,
             Self::HazardGrind => 150,
             Self::ShieldBlock => 190,
             Self::UltimateTrigger => 340,
@@ -202,6 +206,7 @@ impl SfxKind {
             Self::GuillotineRampage => "GuillotineRampage",
             Self::IaidoFlashCut => "IaidoFlashCut",
             Self::SeismicCleave => "SeismicCleave",
+            Self::StarfallRicochet => "StarfallRicochet",
             Self::KoFinish => "KoFinish",
             Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
@@ -226,6 +231,7 @@ impl SfxKind {
             Self::GuillotineRampage => "guillotine-rampage",
             Self::IaidoFlashCut => "iaido-flash-cut",
             Self::SeismicCleave => "seismic-cleave",
+            Self::StarfallRicochet => "starfall-ricochet",
             Self::KoFinish => "ko-finish",
             Self::MiniKo => "mini-ko",
             Self::WallTap => "wall-tap",
@@ -251,6 +257,7 @@ impl SfxKind {
             "guillotine-rampage" | "guillotinerampage" => Some(Self::GuillotineRampage),
             "iaido-flash-cut" | "iaidoflashcut" => Some(Self::IaidoFlashCut),
             "seismic-cleave" | "seismiccleave" => Some(Self::SeismicCleave),
+            "starfall-ricochet" | "starfallricochet" => Some(Self::StarfallRicochet),
             "ko-finish" | "kofinish" => Some(Self::KoFinish),
             "mini-ko" | "miniko" => Some(Self::MiniKo),
             "wall-tap" | "walltap" => Some(Self::WallTap),
@@ -581,6 +588,7 @@ fn synthesize_inner(
         SfxKind::GuillotineRampage => guillotine_rampage(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::IaidoFlashCut => iaido_flash_cut(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::SeismicCleave => seismic_cleave(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::StarfallRicochet => starfall_ricochet(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
         SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
@@ -1191,6 +1199,77 @@ fn seismic_cleave(
             };
             record_components(&mut tap, &[blade_pressure, loaded_air, stone_grain]);
             blade_pressure + loaded_air + stone_grain
+        })
+        .collect()
+}
+
+fn starfall_ricochet(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
+    // Arcane Wand Signature activation (105 ms / 5,040 samples): warm 528/792 Hz damped
+    // harmonic chime, restrained 1.32/1.98 kHz crystalline FM sparkle, and dry 1.1–2.45 kHz
+    // starlight air shimmer with zero sub-250 Hz buildup.
+    const CHIME_MODES: [(f32, f32, f32); 2] = [(528.0, 0.48, 0.086), (792.0, 0.36, 0.072)];
+    let chime_modes = CHIME_MODES.map(|(frequency, level, duration)| {
+        (
+            frequency * pitch * rng.next_bipolar().mul_add(0.004, 1.0),
+            level,
+            duration,
+            rng.next_unit() * TAU,
+        )
+    });
+    let sparkle_base = 1_320.0 * pitch * rng.next_bipolar().mul_add(0.005, 1.0);
+    let sparkle_overtone = 1_980.0 * pitch * rng.next_bipolar().mul_add(0.005, 1.0);
+    let sparkle_phase = rng.next_unit() * TAU;
+
+    let shimmer_lo = (1_100.0 * pitch).clamp(550.0, 4_500.0);
+    let shimmer_hi = (2_450.0 * pitch).clamp(shimmer_lo + 300.0, 8_000.0);
+    let mut shimmer_band = Biquad::band(shimmer_lo, shimmer_hi);
+    let mut shimmer_highpass = Biquad::highpass((950.0 * pitch).clamp(450.0, 3_600.0), 0.707);
+
+    let chime_gain = intensity.mul_add(0.14, 1.0);
+    let sparkle_gain = intensity.mul_add(0.18, 1.0);
+
+    push_component_samples(
+        &mut tap,
+        &["arcane_chime", "crystal_sparkle", "star_shimmer"],
+        n,
+    );
+
+    (0..n)
+        .map(|index| {
+            let t = time_at(index);
+            let arcane_chime = chime_modes
+                .iter()
+                .map(|&(frequency, level, duration, phase)| {
+                    (TAU * frequency * t + phase).sin()
+                        * level
+                        * decay((t - 0.008).max(0.0), duration)
+                })
+                .sum::<f32>()
+                * attack(t, 0.008)
+                * chime_gain;
+
+            let fm_index = 0.58 * decay(t, 0.025);
+            let mod1 = (TAU * sparkle_base * 2.5 * t).sin() * fm_index;
+            let mod2 = (TAU * sparkle_overtone * 2.5 * t).sin() * (fm_index * 0.55);
+            let crystal_sparkle = ((TAU * sparkle_base * t + sparkle_phase + mod1).sin() * 0.34
+                + (TAU * sparkle_overtone * t + sparkle_phase * 0.5 + mod2).sin() * 0.11)
+                * attack(t, 0.005)
+                * decay((t - 0.005).max(0.0), 0.058)
+                * sparkle_gain;
+
+            let star_shimmer = shimmer_highpass.process(shimmer_band.process(rng.next_bipolar()))
+                * attack(t, 0.010)
+                * decay((t - 0.010).max(0.0), 0.052)
+                * 0.52;
+
+            record_components(&mut tap, &[arcane_chime, crystal_sparkle, star_shimmer]);
+            arcane_chime + crystal_sparkle + star_shimmer
         })
         .collect()
 }
