@@ -108,6 +108,8 @@ pub enum SfxKind {
     GuillotineRampage,
     /// Demon Katana Signature activation, a short dry steel draw.
     IaidoFlashCut,
+    /// Dragon Slayer Signature activation with loaded blade pressure and a dry stone accent.
+    SeismicCleave,
 }
 
 impl SfxKind {
@@ -132,7 +134,11 @@ impl SfxKind {
     ];
 
     /// Weapon-specific Signature Ultimate procedural recipes (exposed via explicit slug).
-    pub const SIGNATURE_RECIPES: [Self; 2] = [Self::GuillotineRampage, Self::IaidoFlashCut];
+    pub const SIGNATURE_RECIPES: [Self; 3] = [
+        Self::GuillotineRampage,
+        Self::IaidoFlashCut,
+        Self::SeismicCleave,
+    ];
 
     /// Rendered voice length in milliseconds (includes the decay tail).
     #[must_use]
@@ -140,7 +146,7 @@ impl SfxKind {
         match self {
             Self::Parry => 220,
             Self::SlashLight | Self::IaidoFlashCut => 90,
-            Self::HitHeavy => 160,
+            Self::HitHeavy | Self::SeismicCleave => 160,
             Self::PierceThrust | Self::WallTap => 80,
             Self::WallClack => 36,
             Self::ImpactPunch => 48,
@@ -195,6 +201,7 @@ impl SfxKind {
             Self::UltimateTrigger => "UltimateTrigger",
             Self::GuillotineRampage => "GuillotineRampage",
             Self::IaidoFlashCut => "IaidoFlashCut",
+            Self::SeismicCleave => "SeismicCleave",
             Self::KoFinish => "KoFinish",
             Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
@@ -218,6 +225,7 @@ impl SfxKind {
             Self::UltimateTrigger => "ultimate-trigger",
             Self::GuillotineRampage => "guillotine-rampage",
             Self::IaidoFlashCut => "iaido-flash-cut",
+            Self::SeismicCleave => "seismic-cleave",
             Self::KoFinish => "ko-finish",
             Self::MiniKo => "mini-ko",
             Self::WallTap => "wall-tap",
@@ -242,6 +250,7 @@ impl SfxKind {
             "ultimate-trigger" | "ultimatetrigger" => Some(Self::UltimateTrigger),
             "guillotine-rampage" | "guillotinerampage" => Some(Self::GuillotineRampage),
             "iaido-flash-cut" | "iaidoflashcut" => Some(Self::IaidoFlashCut),
+            "seismic-cleave" | "seismiccleave" => Some(Self::SeismicCleave),
             "ko-finish" | "kofinish" => Some(Self::KoFinish),
             "mini-ko" | "miniko" => Some(Self::MiniKo),
             "wall-tap" | "walltap" => Some(Self::WallTap),
@@ -571,6 +580,7 @@ fn synthesize_inner(
         SfxKind::UltimateTrigger => ultimate_trigger(n, pitch, &mut rng, tap),
         SfxKind::GuillotineRampage => guillotine_rampage(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::IaidoFlashCut => iaido_flash_cut(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::SeismicCleave => seismic_cleave(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
         SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
@@ -1110,6 +1120,77 @@ fn iaido_flash_cut(
 
             record_components(&mut tap, &[unsheathe, steel_edge, metal_modes, air_slice]);
             unsheathe + steel_edge + metal_modes + air_slice
+        })
+        .collect()
+}
+
+fn seismic_cleave(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
+    const MODES: [(f32, f32, f32); 3] = [
+        (337.0, 0.42, 0.142),
+        (481.0, 0.24, 0.128),
+        (668.0, 0.11, 0.114),
+    ];
+    let modes = MODES.map(|(frequency, level, duration)| {
+        (
+            frequency * pitch * rng.next_bipolar().mul_add(0.006, 1.0),
+            level,
+            duration,
+            rng.next_unit() * TAU,
+        )
+    });
+    let mut blade_air = Biquad::bandpass(540.0 * pitch, 1.45);
+    let mut air_highpass = Biquad::highpass(380.0 * pitch, 0.707);
+    let mut air_lowpass = Biquad::lowpass(2_180.0 * pitch, 0.707);
+    let mut grain = Biquad::band(760.0 * pitch, 2_650.0 * pitch);
+    let phase = rng.next_unit() * TAU;
+    let pressure_gain = intensity.mul_add(0.18, 1.0);
+    push_component_samples(
+        &mut tap,
+        &["blade_pressure", "loaded_air", "stone_grain"],
+        n,
+    );
+
+    (0..n)
+        .map(|index| {
+            let t = time_at(index);
+            let blade_pressure = modes
+                .iter()
+                .map(|&(frequency, level, duration, phase)| {
+                    (TAU * frequency * t + phase).sin()
+                        * level
+                        * decay((t - 0.020).max(0.0), duration)
+                })
+                .sum::<f32>()
+                * attack(t, 0.020)
+                * pressure_gain;
+            if index % 16 == 0 {
+                blade_air.retune_bandpass(glide(t, 540.0, 1_540.0, 0.118) * pitch, 1.45);
+            }
+            let loaded_air = air_lowpass
+                .process(air_highpass.process(blade_air.process(rng.next_bipolar())))
+                * attack(t, 0.018)
+                * decay((t - 0.018).max(0.0), 0.125)
+                * 2.55;
+            let grain_time = t - 0.016;
+            let stone_grain = if grain_time >= 0.0 {
+                let texture = (TAU * 46.0 * grain_time + phase).sin().mul_add(0.32, 0.68);
+                grain.process(rng.next_bipolar())
+                    * texture
+                    * texture
+                    * attack(grain_time, 0.010)
+                    * decay((grain_time - 0.010).max(0.0), 0.097)
+                    * 0.77
+            } else {
+                0.0
+            };
+            record_components(&mut tap, &[blade_pressure, loaded_air, stone_grain]);
+            blade_pressure + loaded_air + stone_grain
         })
         .collect()
 }
