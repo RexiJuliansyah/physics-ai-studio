@@ -29,7 +29,9 @@ sim-cli sfx-preview `
 
 Valid `<SLUG>` values (also accepts `snake_case` or `UpperCamelCase`):
 - **Legacy 14-recipe core catalog (`SfxKind::ALL`, enumerated by `--recipe all`):** `parry`, `slash-light`, `hit-heavy`, `pierce-thrust`, `bow-release`, `magic-cast`, `shield-block`, `ultimate-trigger`, `ko-finish`, `mini-ko`, `wall-tap`, `wall-clack`, `hazard-grind`, `impact-punch`.
-- **Signature-only recipes (`SfxKind::SIGNATURE_RECIPES`, direct single-recipe access):** `guillotine-rampage` (`SfxKind::GuillotineRampage`, Executioner Axe Signature activation, `120 ms` / `5,760` samples, 4 in-pass components: `iron_edge`, `iron_modes`, `low_mid_weight`, `blade_air`).
+- **Signature-only recipes (`SfxKind::SIGNATURE_RECIPES`, direct single-recipe access)**
+  - `guillotine-rampage` is the Executioner Axe activation (`SfxKind::GuillotineRampage`, 120 ms, 5,760 samples). Its four in-pass components are `iron_edge`, `iron_modes`, `low_mid_weight` and `blade_air`.
+  - `iaido-flash-cut` is the Demon Katana activation (`SfxKind::IaidoFlashCut`, 90 ms, 4,320 samples). Its four in-pass components are `unsheathe`, `steel_edge`, `metal_modes` and `air_slice`.
 
 **Legacy catalog compatibility:** `SfxKind::ALL` intentionally retains the original 14 legacy recipes, `--recipe all` intentionally enumerates only those 14 legacy recipes in `CATALOG_COMPONENT_PRIORITY` order (`33` total components under the `32`-file cap, with `HazardGrind.grit` recorded as omitted), and the default legacy 19-cue reel (`sim-cli sfx-preview [--out ...] [--seed ...]`) remains unchanged and bit-identical. Inspect Signature-only recipes and all of their components directly via `--recipe <SLUG> --emit-components` (for example, `--recipe guillotine-rampage --emit-components`).
 
@@ -75,6 +77,8 @@ sim-cli sfx-preview --recipe hazard-grind --seed 48209 --emit-components --emit-
 # 3b. Audition Signature-only recipe directly with all 4 genuine components + diagnostic mastered audition
 sim-cli sfx-preview --recipe guillotine-rampage --seed 48209 --gain 0.9 --emit-components --emit-mastered-audition `
   --out-dir out/sfx-preview-demo/m7.1/guillotine-rampage-solo
+sim-cli sfx-preview --recipe iaido-flash-cut --seed 48209 --gain 0.9 --emit-components --emit-mastered-audition `
+  --out-dir out/sfx-preview-demo/m7.2/iaido-flash-cut-solo
 
 # 4. Empowered Executioner Axe occurrence (Enraged on Bus::Sfx ducked -6 dB + stems + components)
 sim-cli sfx-preview `

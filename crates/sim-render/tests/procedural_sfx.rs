@@ -42,6 +42,14 @@ fn peak(samples: &[f32]) -> f32 {
     samples.iter().copied().map(f32::abs).fold(0.0, f32::max)
 }
 
+#[track_caller]
+fn assert_samples_bit_identical(left: &[f32], right: &[f32]) {
+    assert_eq!(left.len(), right.len());
+    for (i, (a, b)) in left.iter().zip(right).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "sample {i}");
+    }
+}
+
 #[test]
 fn sfx_preview_is_deterministic_and_mastered_below_minus_1_dbfs() {
     let a = render_sfx_preview(48_209);
@@ -777,7 +785,7 @@ impl sim_render::audio_diag::AudioMixObserver for ActivationTestCollector {
     fn want_components(&self, detail: &sim_render::audio_diag::EmittedVoiceDetail) -> bool {
         matches!(
             detail.kind,
-            SfxKind::UltimateTrigger | SfxKind::GuillotineRampage
+            SfxKind::UltimateTrigger | SfxKind::GuillotineRampage | SfxKind::IaidoFlashCut
         )
     }
     fn on_voice(
@@ -889,9 +897,9 @@ fn signature_axe_activation_selects_guillotine_rampage_across_roles_and_preserve
         );
     }
 
-    // 3. All 7 other Signature starter weapons retain UltimateTrigger.
+    // 3. The six starter weapons without custom recipes retain UltimateTrigger.
     for weapon in starter_weapon_catalog() {
-        if weapon.id == "executioner_axe" {
+        if matches!(weapon.id.as_str(), "executioner_axe" | "demon_katana") {
             continue;
         }
         let duel = build_duel_match(48_209, &weapon.id, "executioner_axe")?;
@@ -910,9 +918,61 @@ fn signature_axe_activation_selects_guillotine_rampage_across_roles_and_preserve
         assert_eq!(
             obs.voices[0].0.kind,
             SfxKind::UltimateTrigger,
-            "non-Axe Signature weapon `{}` must retain UltimateTrigger",
+            "Signature weapon `{}` without a custom recipe must retain UltimateTrigger",
             weapon.id
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn signature_katana_activation_uses_authoritative_roster_and_preserves_classic()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sim_core::{FighterRole, UltimateMode};
+    use sim_render::hitstop::HitstopTier;
+
+    let duel = build_duel_match(48_209, "demon_katana", "aegis_shield")?;
+    let katana = &duel.contestants[0];
+    let mut raider = katana.clone();
+    raider.id = String::from("raider_2_demon_katana");
+    raider.role = FighterRole::Raider;
+    let mut duplicate = raider.clone();
+    duplicate.id = String::from("second_blade");
+    let mut custom = katana.clone();
+    custom.id = String::from("custom_blade");
+    custom.weapon.id = String::from("custom_rapid_slash");
+    let mut wrong_archetype = katana.clone();
+    wrong_archetype.id = String::from("wrong_archetype");
+    wrong_archetype.weapon.archetype = duel.contestants[1].weapon.archetype;
+
+    let batch = [
+        ult_event(1, &katana.id, "Iaido Flash Cut", -2.0),
+        ult_event(1, &raider.id, "Iaido Flash Cut", -1.0),
+        ult_event(1, &duplicate.id, "Misleading name", 0.0),
+        ult_event(1, &custom.id, "Iaido Flash Cut", 1.0),
+        ult_event(1, &wrong_archetype.id, "Iaido Flash Cut", 2.0),
+        ult_event(1, "raider_3_demon_katana", "Iaido Flash Cut", 3.0),
+    ];
+    let roster = [katana.clone(), raider, duplicate, custom, wrong_archetype];
+    for (mode, expected) in [
+        (
+            UltimateMode::Signature,
+            [
+                "iaido-flash-cut",
+                "iaido-flash-cut",
+                "iaido-flash-cut",
+                "ultimate-trigger",
+                "ultimate-trigger",
+                "ultimate-trigger",
+            ],
+        ),
+        (UltimateMode::Classic, ["ultimate-trigger"; 6]),
+    ] {
+        let mut track = AudioTrack::for_match(40, 48_209, &roster).with_ultimate_mode(mode);
+        let mut obs = ActivationTestCollector::default();
+        mix_batch(&mut track, &mut obs, 0, 0, &batch, HitstopTier::None);
+        let actual: Vec<_> = obs.voices.iter().map(|(d, _, _)| d.kind.slug()).collect();
+        assert_eq!(actual, expected, "{mode:?}");
     }
     Ok(())
 }
@@ -999,7 +1059,7 @@ fn signature_axe_activation_resolves_duplicate_misleading_and_unresolved_identit
     dup1.id = String::from("raider_1_axe");
     let mut dup2 = axe_duel.contestants[0].clone();
     dup2.id = String::from("raider_2_axe");
-    // Misleading runner ID: named "executioner_axe" but actually equipped with demon_katana!
+    // Misleading runner ID: named "executioner_axe" but actually equipped with demon_katana.
     let mut spoof_name = axe_duel.contestants[1].clone();
     spoof_name.id = String::from("executioner_axe");
     // Misleading runner ID: named "raider_2_demon_katana" but actually equipped with executioner_axe!
@@ -1016,7 +1076,7 @@ fn signature_axe_activation_resolves_duplicate_misleading_and_unresolved_identit
     // Duplicate contestant ID where a later non-Axe entry overrides an earlier Axe entry.
     let mut overridden_first = axe_duel.contestants[0].clone();
     overridden_first.id = String::from("overridden_runner");
-    let mut overridden_second = axe_duel.contestants[1].clone();
+    let mut overridden_second = custom_axe.clone();
     overridden_second.id = String::from("overridden_runner");
 
     let roster = vec![
@@ -1049,11 +1109,11 @@ fn signature_axe_activation_resolves_duplicate_misleading_and_unresolved_identit
         vec![
             SfxKind::GuillotineRampage, // raider_1_axe (authoritative executioner_axe)
             SfxKind::GuillotineRampage, // raider_2_axe (duplicate authoritative executioner_axe)
-            SfxKind::UltimateTrigger,   // "executioner_axe" runner actually wielding demon_katana
+            SfxKind::IaidoFlashCut,     // "executioner_axe" runner wielding Demon Katana
             SfxKind::GuillotineRampage, // "raider_2_demon_katana" actually wielding executioner_axe
             SfxKind::UltimateTrigger,   // custom weapon.id with BattleAxe archetype
             SfxKind::UltimateTrigger,   // executioner_axe weapon.id with wrong archetype
-            SfxKind::UltimateTrigger,   // overridden duplicate ID now wielding demon_katana
+            SfxKind::UltimateTrigger,   // overridden duplicate ID now wielding a custom axe
             SfxKind::UltimateTrigger,   // unknown runner absent from roster
         ]
     );
@@ -1136,6 +1196,7 @@ fn assert_w6_voice_invariants(
         assert_eq!(sd.params, cd.params);
         assert_eq!(sd.variation, cd.variation);
         assert_eq!(sd.gain, cd.gain);
+        assert_eq!(sd.output_gain_trim, cd.output_gain_trim);
         assert_eq!(sd.pan, cd.pan);
         assert_eq!(sd.stereo_gains, cd.stereo_gains);
         assert_eq!(sd.parry_combo_stacks, cd.parry_combo_stacks);
@@ -1144,19 +1205,20 @@ fn assert_w6_voice_invariants(
             assert_eq!(sd.kind, SfxKind::GuillotineRampage);
             assert_eq!(cd.kind, SfxKind::UltimateTrigger);
             assert_eq!(sd.bus, AudioBusKind::Ultimate);
+        } else if idx == 3 || idx == 8 {
+            assert_eq!(sd.kind.slug(), "iaido-flash-cut");
+            assert_eq!(cd.kind, SfxKind::UltimateTrigger);
+            assert_eq!(sd.duration_samples, 4_320);
+            assert_eq!(sd.bus, AudioBusKind::Ultimate);
         } else {
-            assert_eq!(sd.kind, cd.kind, "voice {idx} kind must stay unchanged");
-            assert_eq!(
-                smono, cmono,
-                "voice {idx} ({:?}) waveform must stay bit-identical",
-                sd.kind
-            );
+            assert_eq!(sd, cd, "voice {idx} metadata must stay unchanged");
+            assert_samples_bit_identical(smono, cmono);
         }
     }
 }
 
 #[test]
-fn signature_axe_activation_preserves_w6_order_cooldown_bus_ducking_and_seed_semantics()
+fn signature_activation_preserves_w6_order_cooldown_bus_ducking_and_seed_semantics()
 -> Result<(), Box<dyn std::error::Error>> {
     use sim_core::UltimateMode;
     use sim_render::audio_diag::EventAudioOutcome;
@@ -1186,9 +1248,13 @@ fn signature_axe_activation_preserves_w6_order_cooldown_bus_ducking_and_seed_sem
         // Same-frame duplicate activation for boss -> must be cooldown suppressed!
         ult_event(1, &boss_id, "Guillotine Rampage", -1.2),
     ];
-    let frame1_dup = [ult_event(2, &boss_id, "Guillotine Rampage", -1.2)];
+    let frame1_dup = [
+        ult_event(2, &boss_id, "Guillotine Rampage", -1.2),
+        ult_event(2, &r_ids[1], "Iaido Flash Cut", 0.5),
+    ];
     let frame2_allowed = [
         ult_event(3, &boss_id, "Guillotine Rampage", -1.2),
+        ult_event(3, &r_ids[1], "Iaido Flash Cut", 0.5),
         impact(&r_ids[1], 10.0),
     ];
 
@@ -1218,11 +1284,11 @@ fn signature_axe_activation_preserves_w6_order_cooldown_bus_ducking_and_seed_sem
     unobserved_sig.mix_frame_events_with_tier(0, &opening, 6.0, HitstopTier::None);
     unobserved_sig.mix_frame_events_with_tier(1, &frame1_dup, 6.0, HitstopTier::None);
     unobserved_sig.mix_frame_events_with_tier(2, &frame2_allowed, 6.0, HitstopTier::None);
-    assert_eq!(unobserved_sig.samples(), sig_track.samples());
-    assert_eq!(unobserved_sig.ult_bus(), sig_track.ult_bus());
-    assert_eq!(
-        unobserved_sig.mastered_samples(),
-        sig_track.mastered_samples()
+    assert_samples_bit_identical(unobserved_sig.samples(), sig_track.samples());
+    assert_samples_bit_identical(unobserved_sig.ult_bus(), sig_track.ult_bus());
+    assert_samples_bit_identical(
+        &unobserved_sig.mastered_samples(),
+        &sig_track.mastered_samples(),
     );
 
     // Exact event count, outcomes, and cooldown rejections (cooldown key stays UltimateTrigger).
@@ -1242,6 +1308,17 @@ fn signature_axe_activation_preserves_w6_order_cooldown_bus_ducking_and_seed_sem
                 && rej.source_key == boss_id
                 && rej.delta_samples == SAMPLES_PER_TICK
     ));
+    assert!(matches!(
+        &sig_obs.events[9].outcome,
+        EventAudioOutcome::CooldownSuppressed(rej)
+            if rej.kind == SfxKind::UltimateTrigger
+                && rej.source_key == r_ids[1]
+                && rej.delta_samples == SAMPLES_PER_TICK
+    ));
+    assert_eq!(
+        sig_obs.events[11].outcome,
+        EventAudioOutcome::Emitted { voice_count: 1 }
+    );
 
     assert_eq!(sig_track.duck_starts(), cls_track.duck_starts());
     assert_eq!(
@@ -1251,6 +1328,52 @@ fn signature_axe_activation_preserves_w6_order_cooldown_bus_ducking_and_seed_sem
     assert_eq!(sig_track.sfx_bus_raw(), cls_track.sfx_bus_raw());
     assert_w6_voice_invariants(&sig_obs, &cls_obs);
     Ok(())
+}
+
+#[test]
+fn iaido_flash_cut_components_are_deterministic_and_reconstruct() {
+    use sim_render::procedural_sfx::{SfxParams, synthesize, synthesize_with_components};
+
+    let kind = SfxKind::from_slug("iaido-flash-cut").expect("registered Signature recipe");
+    assert!(SfxKind::SIGNATURE_RECIPES.contains(&kind));
+    assert!(!SfxKind::ALL.contains(&kind));
+    assert_eq!(kind.duration_ms(), 90);
+    let names = ["unsheathe", "steel_edge", "metal_modes", "air_slice"];
+    for seed in [1, 42, 48_209, 76_003, u64::MAX] {
+        for pitch in [0.5, 1.0, 2.0] {
+            for intensity in [0.0, 1.0] {
+                let params = SfxParams { pitch, intensity };
+                let plain = synthesize(kind, params, seed);
+                let detailed = synthesize_with_components(kind, params, seed);
+                assert_samples_bit_identical(&plain, &synthesize(kind, params, seed));
+                assert_samples_bit_identical(&plain, &detailed.composite);
+                assert_eq!(plain.len(), 4_320);
+                assert!(plain.iter().all(|s| s.is_finite()));
+                assert_eq!(plain.last().copied(), Some(0.0));
+                assert_eq!(detailed.components.len(), names.len());
+                for (comp, name) in detailed.components.iter().zip(names) {
+                    assert_eq!(comp.name, name);
+                    assert_eq!(comp.samples.len(), plain.len());
+                    assert!(comp.samples.iter().all(|s| s.is_finite()));
+                    assert!(peak(&comp.samples) > 1e-3, "{name} must contribute");
+                    assert_eq!(comp.samples.last().copied(), Some(0.0));
+                }
+                let max_error = plain
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &sample)| {
+                        let sum: f64 = detailed
+                            .components
+                            .iter()
+                            .map(|c| f64::from(c.samples[i]))
+                            .sum();
+                        (f64::from(sample) - sum).abs()
+                    })
+                    .fold(0.0_f64, f64::max);
+                assert!(max_error <= 1e-6, "seed={seed}, {params:?}: {max_error}");
+            }
+        }
+    }
 }
 
 fn band_energy_ratio(samples: &[f32], lo_hz: f32, hi_hz: f32) -> f64 {

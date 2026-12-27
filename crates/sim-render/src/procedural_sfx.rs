@@ -106,6 +106,8 @@ pub enum SfxKind {
     ImpactPunch,
     /// Executioner Axe Signature Ultimate activation (`120 ms` heavy iron rampage cue).
     GuillotineRampage,
+    /// Demon Katana Signature activation, a short dry steel draw.
+    IaidoFlashCut,
 }
 
 impl SfxKind {
@@ -130,14 +132,14 @@ impl SfxKind {
     ];
 
     /// Weapon-specific Signature Ultimate procedural recipes (exposed via explicit slug).
-    pub const SIGNATURE_RECIPES: [Self; 1] = [Self::GuillotineRampage];
+    pub const SIGNATURE_RECIPES: [Self; 2] = [Self::GuillotineRampage, Self::IaidoFlashCut];
 
     /// Rendered voice length in milliseconds (includes the decay tail).
     #[must_use]
     pub const fn duration_ms(self) -> u32 {
         match self {
             Self::Parry => 220,
-            Self::SlashLight => 90,
+            Self::SlashLight | Self::IaidoFlashCut => 90,
             Self::HitHeavy => 160,
             Self::PierceThrust | Self::WallTap => 80,
             Self::WallClack => 36,
@@ -192,6 +194,7 @@ impl SfxKind {
             Self::ShieldBlock => "ShieldBlock",
             Self::UltimateTrigger => "UltimateTrigger",
             Self::GuillotineRampage => "GuillotineRampage",
+            Self::IaidoFlashCut => "IaidoFlashCut",
             Self::KoFinish => "KoFinish",
             Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
@@ -214,6 +217,7 @@ impl SfxKind {
             Self::ShieldBlock => "shield-block",
             Self::UltimateTrigger => "ultimate-trigger",
             Self::GuillotineRampage => "guillotine-rampage",
+            Self::IaidoFlashCut => "iaido-flash-cut",
             Self::KoFinish => "ko-finish",
             Self::MiniKo => "mini-ko",
             Self::WallTap => "wall-tap",
@@ -237,6 +241,7 @@ impl SfxKind {
             "shield-block" | "shieldblock" => Some(Self::ShieldBlock),
             "ultimate-trigger" | "ultimatetrigger" => Some(Self::UltimateTrigger),
             "guillotine-rampage" | "guillotinerampage" => Some(Self::GuillotineRampage),
+            "iaido-flash-cut" | "iaidoflashcut" => Some(Self::IaidoFlashCut),
             "ko-finish" | "kofinish" => Some(Self::KoFinish),
             "mini-ko" | "miniko" => Some(Self::MiniKo),
             "wall-tap" | "walltap" => Some(Self::WallTap),
@@ -565,6 +570,7 @@ fn synthesize_inner(
         SfxKind::ShieldBlock => shield_block(n, pitch, &mut rng, tap),
         SfxKind::UltimateTrigger => ultimate_trigger(n, pitch, &mut rng, tap),
         SfxKind::GuillotineRampage => guillotine_rampage(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::IaidoFlashCut => iaido_flash_cut(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
         SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
@@ -1014,6 +1020,96 @@ fn guillotine_rampage(
                 &[iron_edge, iron_modes, low_mid_weight, blade_air],
             );
             iron_edge + iron_modes + low_mid_weight + blade_air
+        })
+        .collect()
+}
+
+fn iaido_flash_cut(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
+    const DRAW_DURATION: f32 = 0.038;
+    const EDGE_DURATION: f32 = 0.016;
+    const AIR_START: f32 = 0.003;
+    const AIR_DURATION: f32 = 0.028;
+    const MODES: [(f32, f32, f32); 4] = [
+        (1_120.0, 0.18, 0.069),
+        (1_753.0, 0.26, 0.053),
+        (2_389.0, 0.14, 0.042),
+        (3_071.0, 0.08, 0.032),
+    ];
+
+    let modes = MODES.map(|(frequency, amplitude, duration)| {
+        let detune = rng.next_bipolar().mul_add(0.005, 1.0);
+        (
+            frequency * pitch * detune,
+            amplitude,
+            duration,
+            rng.next_unit() * 0.7,
+        )
+    });
+    let mut draw = Biquad::bandpass(1_430.0 * pitch, 2.1);
+    let mut draw_highpass = Biquad::highpass(1_180.0 * pitch, 0.707);
+    let mut draw_lowpass = Biquad::lowpass(3_380.0 * pitch, 0.707);
+    let mut edge = Biquad::band(2_450.0 * pitch, 4_320.0 * pitch);
+    let mut edge_focus = edge;
+    let mut air = Biquad::band(730.0 * pitch, 2_700.0 * pitch);
+    let mut air_lowpass = Biquad::lowpass(2_800.0 * pitch, 0.707);
+    let friction_level = intensity.mul_add(0.16, 1.0);
+
+    push_component_samples(
+        &mut tap,
+        &["unsheathe", "steel_edge", "metal_modes", "air_slice"],
+        n,
+    );
+    (0..n)
+        .map(|i| {
+            let t = time_at(i);
+            let unsheathe = if t < DRAW_DURATION {
+                if i % 16 == 0 {
+                    let center = glide(t, 1_430.0, 2_820.0, DRAW_DURATION) * pitch;
+                    draw.retune_bandpass(center, 2.1);
+                }
+                let friction =
+                    draw_lowpass.process(draw_highpass.process(draw.process(rng.next_bipolar())));
+                friction
+                    * attack(t, 0.005)
+                    * decay((t - 0.005).max(0.0), DRAW_DURATION - 0.005)
+                    * 4.4
+                    * friction_level
+            } else {
+                0.0
+            };
+            let steel_edge = if t < EDGE_DURATION {
+                edge_focus.process(edge.process(rng.next_bipolar()))
+                    * attack(t, 0.002)
+                    * decay(t, EDGE_DURATION)
+                    * 1.95
+            } else {
+                0.0
+            };
+            let metal_modes = modes
+                .iter()
+                .map(|&(frequency, amplitude, duration, phase)| {
+                    (TAU * frequency * t + phase).sin() * amplitude * decay(t, duration)
+                })
+                .sum::<f32>()
+                * attack(t, 0.0035);
+            let air_time = t - AIR_START;
+            let air_slice = if (0.0..AIR_DURATION).contains(&air_time) {
+                air_lowpass.process(air.process(rng.next_bipolar()))
+                    * attack(air_time, 0.006)
+                    * decay(air_time, AIR_DURATION)
+                    * 0.68
+            } else {
+                0.0
+            };
+
+            record_components(&mut tap, &[unsheathe, steel_edge, metal_modes, air_slice]);
+            unsheathe + steel_edge + metal_modes + air_slice
         })
         .collect()
 }

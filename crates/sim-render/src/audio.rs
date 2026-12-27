@@ -10,7 +10,7 @@
 // conversions are exact.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use sim_core::{
@@ -223,7 +223,7 @@ pub struct AudioTrack {
     /// Ultimate bus (never ducked).
     ult_bus: Vec<f32>,
     weapons: BTreeMap<String, WeaponArchetype>,
-    axe_signature_runners: BTreeSet<String>,
+    signature_recipes: BTreeMap<String, SfxKind>,
     physics: PhysicsProfile,
     ultimate_mode: UltimateMode,
     combo: ParryCombo,
@@ -260,7 +260,7 @@ impl AudioTrack {
             sfx_bus: vec![0.0; len],
             ult_bus: vec![0.0; len],
             weapons,
-            axe_signature_runners: BTreeSet::new(),
+            signature_recipes: BTreeMap::new(),
             physics: PhysicsProfile::default(),
             ultimate_mode: UltimateMode::Classic,
             combo: ParryCombo::default(),
@@ -272,7 +272,7 @@ impl AudioTrack {
     }
 
     /// Allocates a track for a concrete match: contestant IDs resolve to their configured
-    /// weapon archetypes (overriding the starter catalog defaults).
+    /// weapon archetypes and, where supported, Signature activation recipes.
     #[must_use]
     pub fn for_match(
         video_frame_count: u64,
@@ -284,12 +284,17 @@ impl AudioTrack {
             track
                 .weapons
                 .insert(contestant.id.clone(), contestant.weapon.archetype);
-            if contestant.weapon.id == "executioner_axe"
-                && contestant.weapon.archetype == WeaponArchetype::BattleAxe
-            {
-                track.axe_signature_runners.insert(contestant.id.clone());
+            let recipe = match (contestant.weapon.id.as_str(), contestant.weapon.archetype) {
+                ("executioner_axe", WeaponArchetype::BattleAxe) => Some(SfxKind::GuillotineRampage),
+                ("demon_katana", WeaponArchetype::RapidSlash) => Some(SfxKind::IaidoFlashCut),
+                _ => None,
+            };
+            if let Some(recipe) = recipe {
+                track
+                    .signature_recipes
+                    .insert(contestant.id.clone(), recipe);
             } else {
-                track.axe_signature_runners.remove(&contestant.id);
+                track.signature_recipes.remove(&contestant.id);
             }
         }
         track
@@ -803,10 +808,11 @@ impl AudioTrack {
                 {
                     return EventAudioOutcome::CooldownSuppressed(rej);
                 }
-                let kind = if self.ultimate_mode == UltimateMode::Signature
-                    && self.axe_signature_runners.contains(runner_id)
-                {
-                    SfxKind::GuillotineRampage
+                let kind = if self.ultimate_mode == UltimateMode::Signature {
+                    self.signature_recipes
+                        .get(runner_id)
+                        .copied()
+                        .unwrap_or(SfxKind::UltimateTrigger)
                 } else {
                     SfxKind::UltimateTrigger
                 };
