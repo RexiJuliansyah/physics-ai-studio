@@ -65,6 +65,9 @@ pub struct AudioEventObservation {
 pub trait CaptureObserver {
     /// Identifies the adapter selected for this export.
     fn adapter(&mut self, _name: &str, _backend: &str) {}
+    /// Observes the initialized tick-0 snapshot before the first preparation step.
+    /// This snapshot has no source index, presentation frame, or audio anchor.
+    fn initial_pre_step(&mut self, _snapshot: &RenderSnapshot) {}
     /// Observes one actual simulation step from the preparation pass.
     fn simulation(&mut self, _source_index: u64, _snapshot: &RenderSnapshot) {}
     /// Observes the production presentation schedule after trimming and expansion.

@@ -512,19 +512,35 @@ def _initial_checks(a, b, policy):
     legacy = policy["initial_state_policy"] == "legacy_tick1" and all(
         side["manifest"]["capture_schema_version"] == 1 for side in (a, b)
     )
-    hashes = [side.get("initial_pre_step_sha256") for side in (a, b)]
-    # These values are only supplied by an independently validated stronger contract.
-    if all(_is_sha256(value) for value in hashes):
-        pre = _exact("initial_pre_step", group, *hashes)
-        pre["full_initialization_state_verified"] = pre["status"] == "PASS"
+    observations = [side.get("initial_pre_step") for side in (a, b)]
+    if all(record is not None for record in observations):
+        pre = _exact("initial_pre_step", group, *observations)
+        pre.update(policy=policy["initial_state_policy"], legacy_tick1_applied=False,
+                   simulation_tick=0, pre_step_render_snapshot_verified=pre["status"] == "PASS",
+                   full_initialization_state_verified=False)
         return [initial, pre]
     required = policy["acceptance_profile"] != "diagnostic" and not legacy
-    reason = ("capture schema v1 starts recording after the first simulation step; no tick-0 hash is available"
-              if all(side["manifest"]["capture_schema_version"] == 1 for side in (a, b))
-              else "verified pre-step state evidence is unavailable")
+    reason = "at least one capture has no pre-step render snapshot"
     return [initial, gate("initial_pre_step", group, "NOT_EVALUATED", required,
                            reason, policy=policy["initial_state_policy"], legacy_tick1_applied=legacy,
+                           pre_step_render_snapshot_verified=False,
                            full_initialization_state_verified=False)]
+
+
+def _ordered_evidence(gate_id, group, baseline, candidate):
+    check = _exact(gate_id, group, baseline, candidate)
+    difference = check["first_difference"]
+    if difference is not None:
+        row_index = difference["path"][0] if difference["path"] else min(len(baseline), len(candidate))
+        for label, rows in (("baseline_row", baseline), ("candidate_row", candidate)):
+            if row_index < len(rows):
+                row = rows[row_index]
+                context = {key: row[key] for key in ("source_index", "simulation_tick", "output_frame",
+                                                    "original_event_ordinal", "kind") if key in row}
+                if "simulation_tick" not in context and _index(context.get("source_index")):
+                    context["simulation_tick"] = context["source_index"] + 1
+                difference[label] = context
+    return check
 
 
 def _preview_identity(package):
@@ -725,7 +741,7 @@ def compare_engineering(a, b, policy):
                            reason="lossless configuration fingerprint equivalence was not established"))
         return checks
     checks.extend(_initial_checks(a, b, policy))
-    checks.extend(_exact(id, group, a[key], b[key]) for id, key in (
+    checks.extend(_ordered_evidence(id, group, a[key], b[key]) for id, key in (
         ("ordered_simulation", "simulation"), ("ordered_events", "events"),
         ("ordered_presentation", "presentation"),
     ))

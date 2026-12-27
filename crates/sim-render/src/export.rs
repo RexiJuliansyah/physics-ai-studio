@@ -1887,6 +1887,9 @@ fn prepare_timeline_and_audio_inner(
 ) -> Result<PreparedTimeline, RenderError> {
     let mut world = SimulationWorld::from_compiled(compiled, seed)?;
     let initial_snapshot = world.snapshot();
+    if let Some(observer) = observer.as_deref_mut() {
+        observer.initial_pre_step(&initial_snapshot);
+    }
     let ordered_ids = hud_contestant_order(&initial_snapshot, &config.contestants);
 
     let effective_post_ko_ticks = if let Some(secs) = options.post_ko_secs {

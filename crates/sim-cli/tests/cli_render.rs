@@ -1290,12 +1290,48 @@ fn verify_capture_timelines_and_manifest_accounting(
     Ok(())
 }
 
+fn verify_initial_snapshot(
+    capture_dir: &Path,
+    manifest: &Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config: sim_core::MatchConfig =
+        serde_json::from_slice(&fs::read(capture_dir.join("resolved-config.json"))?)?;
+    config.seed = manifest
+        .get("effective_seed")
+        .and_then(Value::as_u64)
+        .ok_or("missing effective seed")?;
+    let world = sim_core::SimulationWorld::try_new(&config)?;
+    let initial = world.snapshot();
+    assert_eq!(
+        manifest
+            .pointer("/initial_pre_step/simulation_tick")
+            .and_then(Value::as_u64),
+        Some(0),
+        "missing pre-step observation"
+    );
+    assert_eq!(
+        manifest
+            .pointer("/initial_pre_step/state_hash_sha256")
+            .and_then(Value::as_str),
+        Some(initial.state_hash_sha256().as_str())
+    );
+    let observed_snapshot: sim_core::RenderSnapshot = serde_json::from_value(
+        manifest
+            .pointer("/initial_pre_step/snapshot")
+            .cloned()
+            .ok_or("missing initial snapshot")?,
+    )?;
+    assert_eq!(observed_snapshot, initial);
+    Ok(())
+}
+
 fn verify_capture_sidecar(
     capture_dir: &Path,
     expected_hash: &str,
     expected_frames: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let manifest: Value = serde_json::from_slice(&fs::read(capture_dir.join("manifest.json"))?)?;
+    verify_initial_snapshot(capture_dir, &manifest)?;
     assert_eq!(
         manifest
             .get("capture_schema_version")

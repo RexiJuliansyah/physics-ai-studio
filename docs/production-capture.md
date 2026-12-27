@@ -17,6 +17,8 @@ Finalized publication uses same-directory staging (`*.part`), `flush()` + `sync_
 
 `capture_schema_version` is `1`. Because M7.0A.3 is finalized before any downstream AV Lab consumer (M7.0A.4+), the hardened v1 contract finalizes `export_settings.procedural_sfx_enabled`, `effective_export_settings`, `result.final_export_audio_enabled`, `warnings`, `retained_staging_files`, `configuration_fingerprint.{version, path_identity_lossless}`, and `audio_event.batch_kind` under version `1`. Any future breaking metadata change after M7.0A.3 commit must increment `capture_schema_version` (and `configuration_fingerprint.version` if fingerprint inputs change).
 
+M8 adds `initial_pre_step` to the manifest. Its `simulation_tick` is `0`, `snapshot` is the initialized `RenderSnapshot`, and `state_hash_sha256` uses that snapshot's canonical hash. Historical v1 manifests omit the field. The exporter observes the same immutable snapshot it already obtains after world construction, before the first `step_tick()`. `initial_pre_step` has no source index, video frame, or audio sample offset. The snapshot describes observable state and cannot restore a physics world. If serialization fails, the observation is missing, or the observation exceeds 256 KiB, the new capture reports `PARTIAL` on successful export. A failed export may have no initial observation.
+
 `status` is:
 
 - `COMPLETE` only when the production export succeeds, `timeline` and frame-selection callbacks ran (non-empty selection whenever `output_frames > 0`), all required artifacts, selected frames, and expected procedural SFX sample-frame counts are complete, and `errors_and_truncation` is empty.

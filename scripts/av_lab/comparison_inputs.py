@@ -1015,6 +1015,47 @@ def _load_analysis(value, base: Path, sfx: dict, relocations: dict) -> dict:
     return package
 
 
+def _initial_observation(manifest, config):
+    if "initial_pre_step" not in manifest:
+        return None
+    initial = _object(manifest["initial_pre_step"], "initial pre-step observation")
+    snapshot = _object(initial.get("snapshot"), "initial pre-step snapshot")
+    if (_uint(initial.get("simulation_tick"), "initial pre-step simulation_tick") != 0
+            or _uint(snapshot.get("tick"), "initial pre-step snapshot tick") != 0):
+        raise InvalidInput("initial pre-step observation must record tick 0")
+    if {"source_index", "output_frame", "audio_sample_frame_offset"} & initial.keys():
+        raise InvalidInput("initial pre-step observation must have no timeline anchor")
+    digest_value(initial.get("state_hash_sha256"), "initial pre-step snapshot hash")
+    elapsed = snapshot.get("elapsed_secs")
+    if (type(elapsed) not in (int, float) or elapsed != 0
+            or _uint(snapshot.get("hit_stop_ticks"), "initial hit-stop ticks") != 0):
+        raise InvalidInput("initial pre-step snapshot has elapsed time or hit stop")
+    if any(_list(snapshot.get(name), f"initial pre-step {name}") for name in (
+            "events", "projectiles", "script_warnings", "signature_effects")):
+        raise InvalidInput("initial pre-step snapshot has post-step activity")
+    _list(snapshot.get("prefabs"), "initial pre-step prefabs")
+    stats = _object(snapshot.get("stats"), "initial pre-step stats")
+    if stats.get("is_finished") is not False:
+        raise InvalidInput("initial pre-step snapshot must show an unfinished match")
+    rules = _object(config.get("rules", {}), "resolved match rules")
+    if snapshot.get("ultimate_mode") != rules.get("ultimate_mode", "classic"):
+        raise InvalidInput("initial pre-step ultimate mode disagrees with resolved configuration")
+    contestants = _list(config.get("contestants"), "resolved contestants")
+    runner_ids = [_object(contestant, "resolved contestant").get("id") for contestant in contestants]
+    bodies = _list(snapshot.get("bodies"), "initial pre-step bodies")
+    body_ids = [_object(body, "initial pre-step body").get("id") for body in bodies]
+    if not runner_ids or not all(isinstance(runner, str) for runner in runner_ids) or body_ids != sorted(runner_ids):
+        raise InvalidInput("initial pre-step bodies disagree with resolved runner identities")
+    for body in bodies:
+        if any(type(body.get(key)) not in (int, float) for key in ("rotation_rad", "weapon_angle", "hp", "max_hp")):
+            raise InvalidInput("initial pre-step body is missing numeric pose or health fields")
+        for key in ("position", "velocity"):
+            pair = _list(body.get(key), f"initial pre-step body {key}")
+            if len(pair) != 2 or any(type(component) not in (int, float) for component in pair):
+                raise InvalidInput(f"initial pre-step body {key} must contain two numeric coordinates")
+    return initial
+
+
 def load_side(spec: dict, base: Path) -> dict:
     """Independently validate a supplied production and diagnostic artifact graph."""
     spec = _object(spec, "comparison side")
@@ -1027,6 +1068,7 @@ def load_side(spec: dict, base: Path) -> dict:
     manifest = _object_manifest(manifest_path, "capture_schema_version")
     config_path = safe_path(capture, manifest.get("resolved_configuration"))
     config = _object(strict_json(config_path), "resolved capture configuration")
+    initial = _initial_observation(manifest, config)
     fingerprint = _object(manifest.get("configuration_fingerprint"), "capture fingerprint")
     if type(fingerprint.get("version")) is not int or fingerprint["version"] != 1 or fingerprint.get("algorithm") != "sha256":
         raise InvalidInput("unsupported capture configuration fingerprint")
@@ -1079,6 +1121,7 @@ def load_side(spec: dict, base: Path) -> dict:
         "capture_manifest_sha256": checked_sha256(manifest_path, MAX_INDEX_BYTES),
         "video": video, "video_sha256": inventory.get(video) or checked_sha256(video),
         "manifest": manifest, "config": config, "semantic": _semantic_fields(config, manifest, spec, base),
+        "initial_pre_step": initial,
         "provenance": _provenance(manifest, prov_doc, prov_path),
         "invocation": invocation, "invocation_path": invocation_path,
         "raw_frames": raw_frames, "pcm": pcm, **records, "vfx": {}, "sfx": {}, "analysis": {},

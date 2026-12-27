@@ -17,6 +17,7 @@ use sim_render::{
 
 const QUOTA: u64 = 256 * 1024 * 1024;
 const MANIFEST_RESERVE: u64 = 1024 * 1024;
+const INITIAL_SNAPSHOT_LIMIT: usize = 256 * 1024;
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
 const RECORD_LIMIT: u64 = 100_000;
 const FRAME_LIMIT: usize = 16;
@@ -778,6 +779,11 @@ fn init_capture_layout(dir: &Path, errors: &mut Vec<String>) -> [Option<std::fs:
 }
 
 fn validate_completed_capture(production: &mut ProductionCapture, summary: &ExportSummary) {
+    if production.manifest.get("initial_pre_step").is_none() {
+        production
+            .errors
+            .push(String::from("initial pre-step snapshot was not captured"));
+    }
     if !production.timeline_observed {
         production.errors.push(String::from(
             "presentation timeline callback was not received",
@@ -1085,6 +1091,38 @@ impl CaptureObserver for CaptureSink {
                 "renderer",
                 json!({"adapter": name, "backend": backend}),
             );
+        }
+    }
+
+    fn initial_pre_step(&mut self, snapshot: &RenderSnapshot) {
+        let Some(production) = self.production.as_mut() else {
+            return;
+        };
+        if snapshot.tick != 0 || production.manifest.get("initial_pre_step").is_some() {
+            self.error(String::from("invalid or duplicate pre-step snapshot"));
+            return;
+        }
+        let snapshot_value = match serde_json::to_value(snapshot) {
+            Ok(value) => value,
+            Err(error) => {
+                self.error(format!("serialize initial pre-step snapshot: {error}"));
+                return;
+            }
+        };
+        let observation = json!({
+            "simulation_tick": snapshot.tick,
+            "state_hash_sha256": snapshot.state_hash_sha256(),
+            "snapshot": snapshot_value,
+        });
+        // Keep the optional snapshot within a bounded portion of the manifest reserve.
+        match serde_json::to_vec_pretty(&observation) {
+            Ok(bytes) if bytes.len() <= INITIAL_SNAPSHOT_LIMIT => {
+                set_manifest(&mut production.manifest, "initial_pre_step", observation);
+            }
+            Ok(_) => self.error(format!(
+                "initial pre-step snapshot exceeds {INITIAL_SNAPSHOT_LIMIT} bytes"
+            )),
+            Err(error) => self.error(format!("serialize initial pre-step snapshot: {error}")),
         }
     }
 
@@ -2045,6 +2083,7 @@ mod tests {
         let mut sink =
             CaptureSink::create_production_with_ops(&dir, &config, 48_209, &options, ops)?;
         let mut world = sim_core::SimulationWorld::try_new(&config)?;
+        sink.initial_pre_step(&world.snapshot());
         let snap = world.step_tick();
         sink.simulation(0, &snap);
         let timeline = sim_render::build_expanded_timeline(&[snap], 0, None);
@@ -2345,6 +2384,7 @@ mod tests {
         options.pre_contact_lead_secs = Some(0.05);
         let mut sink = CaptureSink::create_production(&dir, &config, 48_209, &options)?;
         let mut world = sim_core::SimulationWorld::try_new(&config)?;
+        sink.initial_pre_step(&world.snapshot());
         let mut snapshots = Vec::new();
         for idx in 0_u64..80 {
             let snap = world.step_tick();
@@ -2539,6 +2579,7 @@ mod tests {
         options.voice_bank_dir = Some(PathBuf::from("assets/voice_bank_kuro"));
         let mut sink = CaptureSink::create_production(&dir, &config, 48_209, &options)?;
         let mut world = sim_core::SimulationWorld::try_new(&config)?;
+        sink.initial_pre_step(&world.snapshot());
         let snap = world.step_tick();
         sink.simulation(0, &snap);
         let timeline = sim_render::build_expanded_timeline(&[snap], 0, None);
@@ -2584,6 +2625,7 @@ mod tests {
         opts2.bgm_path = Some(PathBuf::from("assets/bgm.wav"));
         let mut sink2 = CaptureSink::create_production(&dir2, &config, 48_209, &opts2)?;
         let mut world2 = sim_core::SimulationWorld::try_new(&config)?;
+        sink2.initial_pre_step(&world2.snapshot());
         let snap2 = world2.step_tick();
         sink2.simulation(0, &snap2);
         let tl2 = sim_render::build_expanded_timeline(&[snap2], 0, None);

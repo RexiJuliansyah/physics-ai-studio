@@ -124,7 +124,7 @@ $py = '.\.venv-av\Scripts\python.exe'
 
 | Profile | Minimum Required Evidence |
 | --- | --- |
-| `diagnostic` | Source graph integrity, semantic comparability, ordered simulation/event/presentation timelines, PCM contract, full media decode, and declared scope checks. `initial_pre_step`, `external_inventory`, repeatability, and control packages remain non-blocking (`required: false`) and explicitly reported. |
+| `diagnostic` | Source graph integrity, semantic comparability, ordered simulation/event/presentation timelines, PCM contract, full media decode, and declared scope checks. Paired tick-0 observations must match. Missing tick-0 evidence, `external_inventory`, repeatability, and control packages remain non-blocking (`required: false`) and explicitly reported. |
 | `weapon` | All `diagnostic` gates plus required `external_inventory`, `initial_pre_step` (unless explicit `legacy_tick1` on capture v1), full cue-horizon `sfx_observer_coverage`, valid `scope` roster identity, verified `repeatability` (`repeat`) and `unaffected_control` report bindings (each verified against its external `manifest_sha256`, candidate executable/build profile/target, intended fixture/scope, required comparison mode, and required `PASS` gates in `engineering-gates.json`, rejecting `baseline_self`, unrelated fixtures, and missing engineering checks), and verified audio analysis on both sides for `sfx-only`/`combined`. |
 | `integration` | All `weapon` gates plus required `capture_observer`, `dsp_observer` (comparator `dsp-observer` repeatability package **or** typed `dsp_observer_release_test_evidence`), `classic`, `tournament` & `raid` (comparator fixture control **or** typed `aggregate_production_export_evidence`), `landscape`, `final_ko`, and `automix` verified bindings. Whole-roster `w6_power_ratio_provisional` is evaluated as an advisory objective target (`required: false`). |
 
@@ -145,10 +145,10 @@ Where production interfaces genuinely differ from `capture_schema_version: 1` or
 
 ### Legacy Tick-1 Policy (`initial_state_policy: "legacy_tick1"`)
 
-Historical `capture_schema_version: 1` records start at simulation tick 1 (post-step) and contain no tick-0 pre-step hash:
+Historical `capture_schema_version: 1` manifests omit `initial_pre_step`. For M8 captures the field contains an initialized render snapshot and its producer-reported canonical hash. The comparator validates the observation's tick, structure, and roster and compares both capture observations exactly when both are available. The `initial_pre_step` gate reports `pre_step_render_snapshot_verified`, with `full_initialization_state_verified: false`. A matching pair establishes equality of captured observations and producer-reported hashes. Per-tick, ordered-event, and presentation mismatches retain the first differing field path and include the applicable source, tick, frame, or event ordinal.
 
 - Under `initial_state_policy: "legacy_tick1"` on capture v1, the comparator requires equivalent resolved configuration, exact `initial_observed` tick-1 state hash, exact ordered per-tick state hashes through the final tick, exact final state hash, exact event sequence, and exact presentation mapping.
-- It always records `initial_pre_step: NOT_EVALUATED`, `legacy_tick1_applied: true`, `full_initialization_state_verified: false`, and the explicit reason tick-0 evidence is unavailable.
+- If either capture lacks tick 0, this policy records `initial_pre_step: NOT_EVALUATED`, `legacy_tick1_applied: true`, `full_initialization_state_verified: false`, and the explicit reason tick-0 evidence is unavailable. A pair with both observations is checked even under this policy.
 - It **never** fabricates tick-0 hashes, **never** ignores missing timeline records, and **never** applies `legacy_tick1` silently to newer capture schema versions.
 - Default policy is `require_tick0`, which marks `initial_pre_step` as `required: true` (`NOT_EVALUATED` -> exit `3`) on `weapon` and `integration` profiles unless `legacy_tick1` is explicitly declared.
 

@@ -695,8 +695,58 @@ class SyntheticGateMatrixTests(unittest.TestCase):
         self.assertEqual(m["statuses"]["engineering_invariants"], "FAIL")
         by_id = {r["id"]: r for r in checks}
         self.assertEqual(by_id["ordered_simulation"]["status"], "FAIL")
-        self.assertIsNotNone(by_id["ordered_simulation"]["first_difference"])
+        self.assertEqual(by_id["ordered_simulation"]["first_difference"]["path"], [1, "state_hash_sha256"])
+        self.assertEqual(by_id["ordered_simulation"]["first_difference"].get("baseline_row", {}).get("simulation_tick"), 2)
         self.assertEqual(verify_package(out)[1], 0)
+
+    def test_tick_zero_compares_the_observed_snapshot_and_rejects_post_step_metadata(self):
+        from scripts.av_lab.comparison_gates import compare_engineering
+        from scripts.av_lab.comparison_inputs import InvalidInput, load_side
+
+        def with_initial(name, *, tick=0, hp=100.0, malformed=False):
+            def mutate(dst):
+                path = dst / "capture" / "manifest.json"
+                manifest = json.loads(path.read_bytes())
+                config = json.loads(path.with_name("resolved-config.json").read_bytes())
+                runners = sorted(contestant["id"] for contestant in config["contestants"])
+                snapshot = {
+                    "tick": tick, "elapsed_secs": 0.0, "hit_stop_ticks": 0,
+                    "bodies": [{"id": runner, "hp": hp, "max_hp": 100.0, "rotation_rad": 0.0,
+                                "weapon_angle": 0.0, "position": [0.0, 0.0], "velocity": [0.0, 0.0]}
+                               for runner in runners],
+                    "ultimate_mode": "signature", "stats": {"is_finished": False},
+                    "events": [], "projectiles": [], "script_warnings": [], "signature_effects": [], "prefabs": [],
+                }
+                if malformed:
+                    snapshot["bodies"][0].pop("velocity")
+                manifest["initial_pre_step"] = {
+                    "simulation_tick": tick,
+                    "state_hash_sha256": "a" * 64,
+                    "snapshot": snapshot,
+                }
+                _write_json(path, manifest)
+
+            return self.clone_base(name, mutate_fn=mutate)
+
+        baseline = load_side(with_initial("tick0-a"), self.tmp)
+        policy = {"acceptance_profile": "weapon", "initial_state_policy": "require_tick0"}
+        passes = {row["id"]: row for row in compare_engineering(
+            baseline, load_side(with_initial("tick0-b"), self.tmp), policy
+        )}["initial_pre_step"]
+        self.assertEqual(passes["status"], "PASS")
+        self.assertTrue(passes["pre_step_render_snapshot_verified"])
+        self.assertFalse(passes["full_initialization_state_verified"])
+
+        differs = {row["id"]: row for row in compare_engineering(
+            baseline, load_side(with_initial("tick0-mut", hp=99.0), self.tmp), policy
+        )}["initial_pre_step"]
+        self.assertEqual(differs["status"], "FAIL")
+        self.assertEqual(differs["first_difference"]["path"], ["snapshot", "bodies", 0, "hp"])
+
+        with self.assertRaisesRegex(InvalidInput, "tick 0"):
+            load_side(with_initial("post-step", tick=1), self.tmp)
+        with self.assertRaisesRegex(InvalidInput, "body velocity"):
+            load_side(with_initial("incomplete-snapshot", malformed=True), self.tmp)
 
     def test_missing_duplicate_reordered_and_additional_records_fail(self):
         # 1. Missing simulation record (with updated record_counts)
