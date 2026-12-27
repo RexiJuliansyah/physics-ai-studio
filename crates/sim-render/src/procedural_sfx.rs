@@ -118,6 +118,8 @@ pub enum SfxKind {
     AegisBastionNova,
     /// Primal Spear Signature activation with lean aerodynamic draw tension and tip friction.
     TripleSkewer,
+    /// Colosseum Gladius Signature activation with damped bronze modes and compact metallic gleam.
+    GladiatorCrescent,
 }
 
 impl SfxKind {
@@ -142,7 +144,7 @@ impl SfxKind {
     ];
 
     /// Weapon-specific Signature Ultimate procedural recipes (exposed via explicit slug).
-    pub const SIGNATURE_RECIPES: [Self; 7] = [
+    pub const SIGNATURE_RECIPES: [Self; 8] = [
         Self::GuillotineRampage,
         Self::IaidoFlashCut,
         Self::SeismicCleave,
@@ -150,6 +152,7 @@ impl SfxKind {
         Self::CycloneVolley,
         Self::AegisBastionNova,
         Self::TripleSkewer,
+        Self::GladiatorCrescent,
     ];
 
     /// Rendered voice length in milliseconds (includes the decay tail).
@@ -165,7 +168,7 @@ impl SfxKind {
             Self::BowRelease => 110,
             Self::MagicCast => 75,
             Self::TripleSkewer => 70,
-            Self::CycloneVolley => 85,
+            Self::CycloneVolley | Self::GladiatorCrescent => 85,
             Self::StarfallRicochet => 105,
             Self::AegisBastionNova => 115,
             Self::HazardGrind => 150,
@@ -222,6 +225,7 @@ impl SfxKind {
             Self::CycloneVolley => "CycloneVolley",
             Self::AegisBastionNova => "AegisBastionNova",
             Self::TripleSkewer => "TripleSkewer",
+            Self::GladiatorCrescent => "GladiatorCrescent",
             Self::KoFinish => "KoFinish",
             Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
@@ -250,6 +254,7 @@ impl SfxKind {
             Self::CycloneVolley => "cyclone-volley",
             Self::AegisBastionNova => "aegis-bastion-nova",
             Self::TripleSkewer => "triple-skewer",
+            Self::GladiatorCrescent => "gladiator-crescent",
             Self::KoFinish => "ko-finish",
             Self::MiniKo => "mini-ko",
             Self::WallTap => "wall-tap",
@@ -279,6 +284,7 @@ impl SfxKind {
             "cyclone-volley" | "cyclonevolley" => Some(Self::CycloneVolley),
             "aegis-bastion-nova" | "aegisbastionnova" => Some(Self::AegisBastionNova),
             "triple-skewer" | "tripleskewer" => Some(Self::TripleSkewer),
+            "gladiator-crescent" | "gladiatorcrescent" => Some(Self::GladiatorCrescent),
             "ko-finish" | "kofinish" => Some(Self::KoFinish),
             "mini-ko" | "miniko" => Some(Self::MiniKo),
             "wall-tap" | "walltap" => Some(Self::WallTap),
@@ -613,6 +619,7 @@ fn synthesize_inner(
         SfxKind::CycloneVolley => cyclone_volley(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::AegisBastionNova => aegis_bastion_nova(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::TripleSkewer => triple_skewer(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::GladiatorCrescent => gladiator_crescent(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
         SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
@@ -1511,6 +1518,83 @@ fn triple_skewer(
 
             record_components(&mut tap, &[spear_tension, tip_friction, shaft_reed]);
             spear_tension + tip_friction + shaft_reed
+        })
+        .collect()
+}
+
+fn gladiator_crescent(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
+    // Colosseum Gladius Signature activation (85 ms / 4,080 samples): disciplined warm bronze
+    // modal resonance (680 / 1,035 / 1,460 Hz), compact metallic edge gleam (1.35–2.8 kHz),
+    // and controlled crescent sweep air (620–1,850 Hz) with zero sub-250 Hz buildup.
+    const MODES: [(f32, f32, f32); 3] = [
+        (680.0, 0.36, 0.068),
+        (1_035.0, 0.28, 0.056),
+        (1_460.0, 0.16, 0.044),
+    ];
+    const EDGE_DURATION: f32 = 0.030;
+    const AIR_DURATION: f32 = 0.046;
+
+    let modes = MODES.map(|(frequency, level, duration)| {
+        (
+            frequency * pitch * rng.next_bipolar().mul_add(0.005, 1.0),
+            level,
+            duration,
+            rng.next_unit() * TAU,
+        )
+    });
+    let edge_lo = (1_350.0 * pitch).clamp(650.0, 4_800.0);
+    let edge_hi = (2_800.0 * pitch).clamp(edge_lo + 300.0, 8_200.0);
+    let mut edge_band = Biquad::band(edge_lo, edge_hi);
+    let air_lo = (620.0 * pitch).clamp(360.0, 2_800.0);
+    let air_hi = (1_850.0 * pitch).clamp(air_lo + 250.0, 6_400.0);
+    let mut air_band = Biquad::band(air_lo, air_hi);
+    let mut air_highpass = Biquad::highpass((520.0 * pitch).clamp(300.0, 2_400.0), 0.707);
+
+    let bronze_gain = intensity.mul_add(0.14, 1.0);
+    let edge_gain = intensity.mul_add(0.16, 1.0);
+
+    push_component_samples(&mut tap, &["bronze_modes", "gladius_edge", "bronze_air"], n);
+
+    (0..n)
+        .map(|index| {
+            let t = time_at(index);
+            let modes_raw: f32 = modes
+                .iter()
+                .map(|&(frequency, level, duration, phase)| {
+                    (TAU * frequency * t + phase).sin()
+                        * level
+                        * decay((t - 0.007).max(0.0), duration)
+                })
+                .sum();
+            let bronze_modes = saturate(modes_raw, 1.12) * attack(t, 0.007) * bronze_gain;
+
+            let gladius_edge = if t < EDGE_DURATION {
+                edge_band.process(rng.next_bipolar())
+                    * attack(t, 0.003)
+                    * decay((t - 0.003).max(0.0), EDGE_DURATION)
+                    * 0.92
+                    * edge_gain
+            } else {
+                0.0
+            };
+
+            let bronze_air = if t < AIR_DURATION {
+                air_highpass.process(air_band.process(rng.next_bipolar()))
+                    * attack(t, 0.008)
+                    * decay((t - 0.008).max(0.0), AIR_DURATION)
+                    * 0.54
+            } else {
+                0.0
+            };
+
+            record_components(&mut tap, &[bronze_modes, gladius_edge, bronze_air]);
+            bronze_modes + gladius_edge + bronze_air
         })
         .collect()
 }
