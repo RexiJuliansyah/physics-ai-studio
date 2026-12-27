@@ -112,6 +112,8 @@ pub enum SfxKind {
     SeismicCleave,
     /// Arcane Wand Signature activation with damped harmonic chime and crystalline sparkle.
     StarfallRicochet,
+    /// Titan Bow Signature activation with drawn bowstring tension and aerodynamic wind vane.
+    CycloneVolley,
 }
 
 impl SfxKind {
@@ -136,11 +138,12 @@ impl SfxKind {
     ];
 
     /// Weapon-specific Signature Ultimate procedural recipes (exposed via explicit slug).
-    pub const SIGNATURE_RECIPES: [Self; 4] = [
+    pub const SIGNATURE_RECIPES: [Self; 5] = [
         Self::GuillotineRampage,
         Self::IaidoFlashCut,
         Self::SeismicCleave,
         Self::StarfallRicochet,
+        Self::CycloneVolley,
     ];
 
     /// Rendered voice length in milliseconds (includes the decay tail).
@@ -155,6 +158,7 @@ impl SfxKind {
             Self::ImpactPunch => 48,
             Self::BowRelease => 110,
             Self::MagicCast => 75,
+            Self::CycloneVolley => 85,
             Self::StarfallRicochet => 105,
             Self::HazardGrind => 150,
             Self::ShieldBlock => 190,
@@ -207,6 +211,7 @@ impl SfxKind {
             Self::IaidoFlashCut => "IaidoFlashCut",
             Self::SeismicCleave => "SeismicCleave",
             Self::StarfallRicochet => "StarfallRicochet",
+            Self::CycloneVolley => "CycloneVolley",
             Self::KoFinish => "KoFinish",
             Self::MiniKo => "MiniKo",
             Self::WallTap => "WallTap",
@@ -232,6 +237,7 @@ impl SfxKind {
             Self::IaidoFlashCut => "iaido-flash-cut",
             Self::SeismicCleave => "seismic-cleave",
             Self::StarfallRicochet => "starfall-ricochet",
+            Self::CycloneVolley => "cyclone-volley",
             Self::KoFinish => "ko-finish",
             Self::MiniKo => "mini-ko",
             Self::WallTap => "wall-tap",
@@ -258,6 +264,7 @@ impl SfxKind {
             "iaido-flash-cut" | "iaidoflashcut" => Some(Self::IaidoFlashCut),
             "seismic-cleave" | "seismiccleave" => Some(Self::SeismicCleave),
             "starfall-ricochet" | "starfallricochet" => Some(Self::StarfallRicochet),
+            "cyclone-volley" | "cyclonevolley" => Some(Self::CycloneVolley),
             "ko-finish" | "kofinish" => Some(Self::KoFinish),
             "mini-ko" | "miniko" => Some(Self::MiniKo),
             "wall-tap" | "walltap" => Some(Self::WallTap),
@@ -589,6 +596,7 @@ fn synthesize_inner(
         SfxKind::IaidoFlashCut => iaido_flash_cut(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::SeismicCleave => seismic_cleave(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::StarfallRicochet => starfall_ricochet(n, pitch, params.intensity, &mut rng, tap),
+        SfxKind::CycloneVolley => cyclone_volley(n, pitch, params.intensity, &mut rng, tap),
         SfxKind::KoFinish => ko_finish(n, pitch, &mut rng, tap),
         SfxKind::MiniKo => mini_ko(n, pitch, &mut rng, tap),
         SfxKind::WallTap => wall_tap(n, pitch, &mut rng, tap),
@@ -1270,6 +1278,68 @@ fn starfall_ricochet(
 
             record_components(&mut tap, &[arcane_chime, crystal_sparkle, star_shimmer]);
             arcane_chime + crystal_sparkle + star_shimmer
+        })
+        .collect()
+}
+
+fn cyclone_volley(
+    n: usize,
+    pitch: f32,
+    intensity: f32,
+    rng: &mut SfxRng,
+    mut tap: Option<&mut Vec<SynthesizedComponent>>,
+) -> Vec<f32> {
+    // Titan Bow Signature activation (85 ms / 4,080 samples): taut rising bowstring
+    // tension (460->540 Hz & 700->820 Hz), dry bow fiber creak/click (1.5–2.35 kHz), and
+    // short aerodynamic wind vane sweep (900->2.6 kHz) with zero sub-250 Hz buildup.
+    let mut primary_osc = Osc::default();
+    let mut harmonic_osc = Osc::default();
+    let detune = rng.next_bipolar().mul_add(0.005, 1.0);
+    let fiber_lo = (1_500.0 * pitch).clamp(700.0, 4_800.0);
+    let fiber_hi = (2_350.0 * pitch).clamp(fiber_lo + 250.0, 7_600.0);
+    let mut fiber_band = Biquad::band(fiber_lo, fiber_hi);
+    let mut wind_sweep = Biquad::bandpass((900.0 * pitch).clamp(450.0, 3_600.0), 1.75);
+    let mut wind_highpass = Biquad::highpass((650.0 * pitch).clamp(320.0, 2_800.0), 0.707);
+    let mut wind_lowpass = Biquad::lowpass((3_400.0 * pitch).clamp(1_600.0, 8_200.0), 0.707);
+
+    let tension_gain = intensity.mul_add(0.15, 1.0);
+    let wind_gain = intensity.mul_add(0.18, 1.0);
+
+    push_component_samples(&mut tap, &["string_tension", "bow_fibers", "wind_vane"], n);
+
+    (0..n)
+        .map(|index| {
+            let t = time_at(index);
+            let f1 = glide(t, 460.0, 540.0, 0.068) * pitch * detune;
+            let f2 = glide(t, 700.0, 820.0, 0.068) * pitch * detune;
+            let string_tension = (primary_osc.tick(f1) * 0.44 + harmonic_osc.tick(f2) * 0.28)
+                * attack(t, 0.007)
+                * decay((t - 0.007).max(0.0), 0.062)
+                * tension_gain;
+
+            let click_t = t - 0.005;
+            let click_env = if click_t >= 0.0 {
+                attack(click_t, 0.002) * decay(click_t, 0.014)
+            } else {
+                0.0
+            };
+            let fiber_env = attack(t, 0.005) * decay((t - 0.005).max(0.0), 0.050);
+            let bow_fibers =
+                fiber_band.process(rng.next_bipolar()) * (fiber_env * 0.72 + click_env * 1.15);
+
+            if index % 16 == 0 {
+                let center = (glide(t, 900.0, 2_600.0, 0.070) * pitch).clamp(450.0, 7_200.0);
+                wind_sweep.retune_bandpass(center, 1.75);
+            }
+            let wind_vane = wind_lowpass
+                .process(wind_highpass.process(wind_sweep.process(rng.next_bipolar())))
+                * attack(t, 0.011)
+                * decay((t - 0.011).max(0.0), 0.056)
+                * 1.45
+                * wind_gain;
+
+            record_components(&mut tap, &[string_tension, bow_fibers, wind_vane]);
+            string_tension + bow_fibers + wind_vane
         })
         .collect()
 }

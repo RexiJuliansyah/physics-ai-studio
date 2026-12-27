@@ -289,6 +289,7 @@ impl AudioTrack {
                 ("demon_katana", WeaponArchetype::RapidSlash) => Some(SfxKind::IaidoFlashCut),
                 ("dragon_slayer", WeaponArchetype::HeavyCrush) => Some(SfxKind::SeismicCleave),
                 ("arcane_wand", WeaponArchetype::Wand) => Some(SfxKind::StarfallRicochet),
+                ("titan_bow", WeaponArchetype::Bow) => Some(SfxKind::CycloneVolley),
                 _ => None,
             };
             if let Some(recipe) = recipe {
